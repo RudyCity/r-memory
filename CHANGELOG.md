@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file. The format 
 
 ---
 
+## [1.3.1] - 2026-08-26
+
+### Fixed
+*   **Git installs now ship a compiled dist/**: added "prepare": "npm run build" to package scripts. Previously, installing from git+https produced raw TypeScript source with no dist/index.js / dist/index.d.ts, breaking both runtime imports (Cannot find module r-memory) and TypeScript compilation in consuming projects (TS2307), because main/types point at the never-built dist/ output.
+*   **Added ambient module declaration for better-sqlite3** in src/declarations.d.ts. The package own build (tsc) failed with TS7016 for consumers that do not hoist @types/better-sqlite3 (npm skips devDependencies of git dependencies).
+
 ## [1.3.0] - 2026-07-17
 
 ### Added
