@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file. The format 
 
 ---
 
+## [1.3.2] - 2026-10-22
+
+### Fixed
+* SQLite-vec native upserts now use the canonical rowid selected after INSERT/UPDATE, rather than lastInsertRowid, fixing updates to existing memories and semantic cache keys.
+* Collection names and metadata JSON-filter keys are validated, and JSON paths are SQL parameters rather than interpolated SQL, preventing malformed input and SQL injection.
+* The SQLite fallback performs true cosine distance (including non-normalized embeddings and zero-vector handling), and safely decodes BLOBs with unaligned buffer offsets.
+* Reject invalid vector dimensions and non-finite embeddings before writes, preserving database state on bad input.
+
+### Tested
+* Regression cases cover repeated upserts, FTS sync, cache replacement, rollback on vector-write failure, hybrid retrieval, filter safety, vector validation, and portable fallback ranking.
+* Git installation builds with Bun as part of the prepare lifecycle.
+
 ## [1.3.1] - 2026-08-26
 
 ### Fixed

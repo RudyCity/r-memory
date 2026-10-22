@@ -46,6 +46,41 @@ if (typeof Bun !== 'undefined') {
 import * as sqliteVec from 'sqlite-vec';
 import type { Memory, QueryResult, DatabaseAdapter } from '../types.js';
 
+/** Restrict collection and JSON-filter identifiers before assembling SQLite statements. */
+function validateIdentifier(value: string, kind: string): string {
+  if (typeof value !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(value)) {
+    throw new TypeError('Invalid ' + kind + ': only letters, digits and underscores are allowed');
+  }
+  return value;
+}
+
+function metadataJsonPath(key: string): string {
+  return '$.' + validateIdentifier(key, 'metadata filter key');
+}
+
+/** Correct cosine distance regardless of whether embeddings are normalized. */
+export function cosineDistance(a: ArrayLike<number>, b: ArrayLike<number>): number {
+  if (!a.length || a.length !== b.length) return 1;
+  let dot = 0, normA = 0, normB = 0;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i], y = b[i];
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return 1;
+    dot += x * y;
+    normA += x * x;
+    normB += y * y;
+  }
+  if (normA <= 0 || normB <= 0) return 1;
+  return Math.max(0, Math.min(2, 1 - dot / Math.sqrt(normA * normB)));
+}
+
+function decodeVector(value: Buffer | Uint8Array | ArrayBuffer): Float32Array {
+  const bytes = value instanceof ArrayBuffer ? new Uint8Array(value) : value;
+  if (bytes.byteLength % 4 !== 0) throw new Error('Invalid SQLite embedding byte length');
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return new Float32Array(copy.buffer);
+}
+
 export class SQLiteAdapter implements DatabaseAdapter {
   private db: any;
   private isVectorExtensionLoaded = false;
@@ -56,26 +91,31 @@ export class SQLiteAdapter implements DatabaseAdapter {
   private vecCacheTableName: string;
   private dimensions: number;
 
-  constructor(dbPath: string, collectionName = 'memories', dimensions: number) {
+  constructor(dbPath: string, collectionName = 'memories', dimensions: number, options: { disableNativeVector?: boolean } = {}) {
+    validateIdentifier(collectionName, 'collection name');
+    if (!Number.isSafeInteger(dimensions) || dimensions < 1 || dimensions > 8192) {
+      throw new RangeError('Embedding dimensions must be an integer between 1 and 8192');
+    }
     this.tableName = `memories_${collectionName}`;
     this.vecTableName = `vec_memories_${collectionName}`;
     this.ftsTableName = `fts_${collectionName}`;
     this.cacheTableName = `cache_memories_${collectionName}`;
     this.vecCacheTableName = `vec_cache_memories_${collectionName}`;
     this.dimensions = dimensions;
-    
+
     // Initialize database connection
     this.db = new Database(dbPath);
-    
+
     // Set journal mode to WAL for better performance
     this.db.pragma('journal_mode = WAL');
-    
-    this.initialize();
+
+    this.initialize(options.disableNativeVector === true);
   }
 
-  private initialize(): void {
-    // Attempt to load sqlite-vec extension
+  private initialize(disableNativeVector = false): void {
+    // A portable fallback is required when sqlite-vec cannot be loaded.
     try {
+      if (disableNativeVector) throw new Error('Native vector disabled by caller');
       if (typeof this.db.loadExtension === 'function') {
         this.db.loadExtension(sqliteVec.getLoadablePath());
       } else {
@@ -101,7 +141,7 @@ export class SQLiteAdapter implements DatabaseAdapter {
           metadata TEXT NOT NULL, -- JSON stringified metadata
           created_at INTEGER NOT NULL
         );
-        
+
         CREATE UNIQUE INDEX IF NOT EXISTS idx_${this.tableName}_id ON ${this.tableName}(id);
       `);
 
@@ -139,7 +179,7 @@ export class SQLiteAdapter implements DatabaseAdapter {
           embedding BLOB NOT NULL, -- Serialized Float32Array
           created_at INTEGER NOT NULL
         );
-        
+
         CREATE UNIQUE INDEX IF NOT EXISTS idx_${this.tableName}_id ON ${this.tableName}(id);
       `);
 
@@ -156,23 +196,11 @@ export class SQLiteAdapter implements DatabaseAdapter {
       `);
 
       // Register the cosine similarity function
-      this.db.function('vec_distance_cosine', (a: unknown, b: unknown) => {
-        if (!Buffer.isBuffer(a) || !Buffer.isBuffer(b)) {
-          return 1.0;
-        }
-        
-        // Map buffer to Float32Array
-        const arrA = new Float32Array(a.buffer, a.byteOffset, a.byteLength / 4);
-        const arrB = new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4);
-        
-        let dotProduct = 0;
-        const len = Math.min(arrA.length, arrB.length);
-        for (let i = 0; i < len; i++) {
-          dotProduct += arrA[i] * arrB[i];
-        }
-        
-        return 1.0 - dotProduct;
-      });
+      if (typeof this.db.function === 'function') {
+        this.db.function('vec_distance_cosine', (first: Buffer, second: Buffer) =>
+          first && second ? cosineDistance(decodeVector(first), decodeVector(second)) : 1
+        );
+      }
     }
 
     // Initialize FTS5 Virtual Table for Lexical Search
@@ -207,7 +235,15 @@ export class SQLiteAdapter implements DatabaseAdapter {
     `);
   }
 
+  private requireEmbedding(embedding: number[]): void {
+    if (!Array.isArray(embedding) || embedding.length !== this.dimensions ||
+        !embedding.every((value) => Number.isFinite(value))) {
+      throw new RangeError('Expected a finite embedding of ' + this.dimensions + ' dimensions');
+    }
+  }
+
   insert(id: string, content: string, embedding: number[], metadata: Record<string, any>): void {
+    this.requireEmbedding(embedding);
     const floatArray = new Float32Array(embedding);
     const buffer = Buffer.from(floatArray.buffer, floatArray.byteOffset, floatArray.byteLength);
     const metadataStr = JSON.stringify(metadata);
@@ -222,7 +258,7 @@ export class SQLiteAdapter implements DatabaseAdapter {
           metadata = excluded.metadata,
           created_at = excluded.created_at
       `);
-      
+
       const insertVec = this.db.prepare(`
         INSERT INTO ${this.vecTableName} (rowid, embedding)
         VALUES (?, ?)
@@ -234,10 +270,11 @@ export class SQLiteAdapter implements DatabaseAdapter {
           this.db.prepare(`DELETE FROM ${this.vecTableName} WHERE rowid = ?`).run(BigInt(existing.rowid));
         }
 
-        const info = insertMeta.run(id, content, metadataStr, createdAt);
-        const rowid = info.lastInsertRowid;
-        
-        insertVec.run(BigInt(rowid), buffer);
+        insertMeta.run(id, content, metadataStr, createdAt);
+        const actual = this.db.prepare("SELECT rowid FROM " + this.tableName + " WHERE id = ?")
+          .get(id) as { rowid: number | bigint } | undefined;
+        if (!actual) throw new Error('Failed to resolve memory rowid after upsert');
+        insertVec.run(BigInt(actual.rowid), buffer);
       });
 
       runTx();
@@ -256,39 +293,41 @@ export class SQLiteAdapter implements DatabaseAdapter {
   }
 
   query(queryEmbedding: number[], limit = 5, filter?: Record<string, any>): QueryResult[] {
+    this.requireEmbedding(queryEmbedding);
     const floatArray = new Float32Array(queryEmbedding);
     const buffer = Buffer.from(floatArray.buffer, floatArray.byteOffset, floatArray.byteLength);
-    
+
     const whereClauses: string[] = [];
     const params: any[] = [];
 
     if (filter) {
       for (const [key, value] of Object.entries(filter)) {
-        whereClauses.push(`json_extract(m.metadata, '$.${key}') = ?`);
+        whereClauses.push("json_extract(m.metadata, ?) = ?");
+        params.push(metadataJsonPath(key));
         params.push(value);
       }
     }
 
     if (this.isVectorExtensionLoaded) {
       let sql = `
-        SELECT 
-          m.id, 
-          m.content, 
-          m.metadata, 
+        SELECT
+          m.id,
+          m.content,
+          m.metadata,
           m.created_at,
           v.distance
         FROM ${this.vecTableName} v
         JOIN ${this.tableName} m ON m.rowid = v.rowid
         WHERE v.embedding MATCH ? AND k = ?
       `;
-      
+
       const queryParams: any[] = [buffer, limit];
-      
+
       if (whereClauses.length > 0) {
         sql += ` AND ${whereClauses.map(c => c.replace('m.', 'm.')).join(' AND ')}`;
         queryParams.push(...params);
       }
-      
+
       const stmt = this.db.prepare(sql);
       const rows = stmt.all(...queryParams) as any[];
 
@@ -303,10 +342,10 @@ export class SQLiteAdapter implements DatabaseAdapter {
       }));
     } else if (typeof this.db.function === 'function') {
       let sql = `
-        SELECT 
-          id, 
-          content, 
-          metadata, 
+        SELECT
+          id,
+          content,
+          metadata,
           created_at,
           vec_distance_cosine(embedding, ?) as distance
         FROM ${this.tableName} m
@@ -338,10 +377,10 @@ export class SQLiteAdapter implements DatabaseAdapter {
     } else {
       // JS-side fallback mode when db.function is not available (like bun:sqlite fallback)
       let sql = `
-        SELECT 
-          id, 
-          content, 
-          metadata, 
+        SELECT
+          id,
+          content,
+          metadata,
           created_at,
           embedding
         FROM ${this.tableName} m
@@ -358,23 +397,16 @@ export class SQLiteAdapter implements DatabaseAdapter {
       const stmt = this.db.prepare(sql);
       const rows = stmt.all(...queryParams) as any[];
 
-      const computeDistance = (a: Float32Array, b: Float32Array) => {
-        let dotProduct = 0;
-        const len = Math.min(a.length, b.length);
-        for (let i = 0; i < len; i++) {
-          dotProduct += a[i] * b[i];
-        }
-        return 1.0 - dotProduct;
-      };
+
 
       const queryArr = new Float32Array(queryEmbedding);
 
       const results = rows.map(row => {
-        const rowBuf = Buffer.isBuffer(row.embedding) 
-          ? row.embedding 
+        const rowBuf = Buffer.isBuffer(row.embedding)
+          ? row.embedding
           : Buffer.from(row.embedding);
-        const arr = new Float32Array(rowBuf.buffer, rowBuf.byteOffset, rowBuf.byteLength / 4);
-        const dist = computeDistance(arr, queryArr);
+        const arr = decodeVector(rowBuf);
+        const dist = cosineDistance(arr, queryArr);
         return {
           memory: {
             id: row.id,
@@ -397,16 +429,17 @@ export class SQLiteAdapter implements DatabaseAdapter {
 
     if (filter) {
       for (const [key, value] of Object.entries(filter)) {
-        whereClauses.push(`json_extract(m.metadata, '$.${key}') = ?`);
+        whereClauses.push("json_extract(m.metadata, ?) = ?");
+        params.push(metadataJsonPath(key));
         params.push(value);
       }
     }
 
     let sql = `
-      SELECT 
-        m.id, 
-        m.content, 
-        m.metadata, 
+      SELECT
+        m.id,
+        m.content,
+        m.metadata,
         m.created_at,
         bm25(${this.ftsTableName}) as score
       FROM ${this.ftsTableName} f
@@ -447,12 +480,12 @@ export class SQLiteAdapter implements DatabaseAdapter {
       const stmt = this.db.prepare(`SELECT rowid, id, content, metadata, created_at FROM ${this.tableName} WHERE id = ?`);
       const row = stmt.get(id) as any;
       if (!row) return null;
-      
+
       let embedding: number[] | undefined;
       try {
         const vecRow = this.db.prepare(`SELECT embedding FROM ${this.vecTableName} WHERE rowid = ?`).get(BigInt(row.rowid)) as any;
         if (vecRow && vecRow.embedding) {
-          const arr = new Float32Array(vecRow.embedding.buffer, vecRow.embedding.byteOffset, vecRow.embedding.byteLength / 4);
+          const arr = decodeVector(vecRow.embedding);
           embedding = Array.from(arr);
         }
       } catch (e) {}
@@ -468,10 +501,10 @@ export class SQLiteAdapter implements DatabaseAdapter {
       const stmt = this.db.prepare(`SELECT id, content, metadata, embedding, created_at FROM ${this.tableName} WHERE id = ?`);
       const row = stmt.get(id) as any;
       if (!row) return null;
-      
+
       let embedding: number[] | undefined;
       if (row.embedding) {
-        const arr = new Float32Array(row.embedding.buffer, row.embedding.byteOffset, row.embedding.byteLength / 4);
+        const arr = decodeVector(row.embedding);
         embedding = Array.from(arr);
       }
 
@@ -491,7 +524,8 @@ export class SQLiteAdapter implements DatabaseAdapter {
 
     if (filter) {
       for (const [key, value] of Object.entries(filter)) {
-        whereClauses.push(`json_extract(metadata, '$.${key}') = ?`);
+        whereClauses.push("json_extract(metadata, ?) = ?");
+        params.push(metadataJsonPath(key));
         params.push(value);
       }
     }
@@ -517,7 +551,7 @@ export class SQLiteAdapter implements DatabaseAdapter {
       const getRowid = this.db.prepare(`SELECT rowid FROM ${this.tableName} WHERE id = ?`);
       const deleteMeta = this.db.prepare(`DELETE FROM ${this.tableName} WHERE id = ?`);
       const deleteVec = this.db.prepare(`DELETE FROM ${this.vecTableName} WHERE rowid = ?`);
-      
+
       const runTx = this.db.transaction(() => {
         const row = getRowid.get(id) as any;
         if (row) {
@@ -534,6 +568,7 @@ export class SQLiteAdapter implements DatabaseAdapter {
 
   // Semantic Cache Implementation
   setCache(queryText: string, responseText: string, embedding: number[], ttlSeconds: number): void {
+    this.requireEmbedding(embedding);
     const floatArray = new Float32Array(embedding);
     const buffer = Buffer.from(floatArray.buffer, floatArray.byteOffset, floatArray.byteLength);
     const createdAt = Math.floor(Date.now() / 1000);
@@ -547,7 +582,7 @@ export class SQLiteAdapter implements DatabaseAdapter {
           created_at = excluded.created_at,
           ttl_seconds = excluded.ttl_seconds
       `);
-      
+
       const insertVec = this.db.prepare(`
         INSERT OR REPLACE INTO ${this.vecCacheTableName} (rowid, embedding)
         VALUES (?, ?)
@@ -559,8 +594,11 @@ export class SQLiteAdapter implements DatabaseAdapter {
           this.db.prepare(`DELETE FROM ${this.vecCacheTableName} WHERE rowid = ?`).run(BigInt(existing.rowid));
         }
 
-        const info = insertMeta.run(queryText, responseText, createdAt, ttlSeconds);
-        insertVec.run(BigInt(info.lastInsertRowid), buffer);
+        insertMeta.run(queryText, responseText, createdAt, ttlSeconds);
+        const actual = this.db.prepare("SELECT rowid FROM " + this.cacheTableName + " WHERE query_text = ?")
+          .get(queryText) as { rowid: number | bigint } | undefined;
+        if (!actual) throw new Error('Failed to resolve cache rowid after upsert');
+        insertVec.run(BigInt(actual.rowid), buffer);
       });
       runTx();
     } else {
@@ -578,13 +616,14 @@ export class SQLiteAdapter implements DatabaseAdapter {
   }
 
   getCache(queryEmbedding: number[], threshold: number): string | null {
+    this.requireEmbedding(queryEmbedding);
     const floatArray = new Float32Array(queryEmbedding);
     const buffer = Buffer.from(floatArray.buffer, floatArray.byteOffset, floatArray.byteLength);
     const now = Math.floor(Date.now() / 1000);
 
     if (this.isVectorExtensionLoaded) {
       const stmt = this.db.prepare(`
-        SELECT 
+        SELECT
           c.response_text,
           c.created_at,
           c.ttl_seconds,
@@ -593,7 +632,7 @@ export class SQLiteAdapter implements DatabaseAdapter {
         JOIN ${this.cacheTableName} c ON c.rowid = v.rowid
         WHERE v.embedding MATCH ? AND k = 1
       `);
-      
+
       try {
         const row = stmt.get(buffer) as any;
         if (row && row.distance <= threshold && (row.created_at + row.ttl_seconds > now)) {
@@ -603,7 +642,7 @@ export class SQLiteAdapter implements DatabaseAdapter {
       return null;
     } else if (typeof this.db.function === 'function') {
       const stmt = this.db.prepare(`
-        SELECT 
+        SELECT
           response_text,
           created_at,
           ttl_seconds,
@@ -613,7 +652,7 @@ export class SQLiteAdapter implements DatabaseAdapter {
         ORDER BY distance ASC
         LIMIT 1
       `);
-      
+
       try {
         const row = stmt.get(buffer, now) as any;
         if (row && row.distance <= threshold) {
@@ -624,7 +663,7 @@ export class SQLiteAdapter implements DatabaseAdapter {
     } else {
       // JS-side fallback mode for cache (like bun:sqlite fallback)
       const stmt = this.db.prepare(`
-        SELECT 
+        SELECT
           response_text,
           created_at,
           ttl_seconds,
@@ -632,28 +671,21 @@ export class SQLiteAdapter implements DatabaseAdapter {
         FROM ${this.cacheTableName}
         WHERE (created_at + ttl_seconds > ?)
       `);
-      
+
       try {
         const rows = stmt.all(now) as any[];
-        const computeDistance = (a: Float32Array, b: Float32Array) => {
-          let dotProduct = 0;
-          const len = Math.min(a.length, b.length);
-          for (let i = 0; i < len; i++) {
-            dotProduct += a[i] * b[i];
-          }
-          return 1.0 - dotProduct;
-        };
+
 
         const queryArr = new Float32Array(queryEmbedding);
         let bestRow: any = null;
         let minDistance = Infinity;
 
         for (const row of rows) {
-          const rowBuf = Buffer.isBuffer(row.embedding) 
-            ? row.embedding 
+          const rowBuf = Buffer.isBuffer(row.embedding)
+            ? row.embedding
             : Buffer.from(row.embedding);
-          const arr = new Float32Array(rowBuf.buffer, rowBuf.byteOffset, rowBuf.byteLength / 4);
-          const dist = computeDistance(arr, queryArr);
+          const arr = decodeVector(rowBuf);
+          const dist = cosineDistance(arr, queryArr);
           if (dist < minDistance) {
             minDistance = dist;
             bestRow = row;
@@ -682,15 +714,15 @@ export class SQLiteAdapter implements DatabaseAdapter {
     const runTx = this.db.transaction(() => {
       // 1. Delete memories (triggers FTS sync)
       this.db.exec(`DELETE FROM ${this.tableName}`);
-      
+
       // 2. Clear vectors
       if (this.isVectorExtensionLoaded) {
         this.db.exec(`DELETE FROM ${this.vecTableName}`);
       }
-      
+
       // 3. Clear cache
       this.clearCache();
-      
+
       // 4. Reset sequences
       this.db.exec(`DELETE FROM sqlite_sequence WHERE name='${this.tableName}'`);
       this.db.exec(`DELETE FROM sqlite_sequence WHERE name='${this.cacheTableName}'`);

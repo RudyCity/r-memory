@@ -49,6 +49,18 @@ bun add r-memory better-sqlite3 sqlite-vec @huggingface/transformers sharp pdf-p
 
 ---
 
+### SQL safety and upsert behavior
+
+Version 1.3.2 accepts collection names and metadata-filter keys using letters,
+digits, and underscores (starting with a letter or underscore). Invalid names
+are rejected instead of being interpolated into a SQL statement. Embeddings
+must have exactly the configured number of finite dimensions.
+
+Calling `addMemory({ id, ... })` with an existing ID updates its content,
+metadata, full-text-search entry, and vector atomically. A repeated semantic
+cache key also updates in place. Direct SQLite fallback scoring uses cosine
+distance even if embeddings are not unit-normalized.
+
 ## 🚀 Quick Start
 
 ### 1. Local Text Memory (Quantized & Accelerated)
