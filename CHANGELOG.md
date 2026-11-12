@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file. The format 
 
 ---
 
+## [1.3.3] - 2026-11-12
+
+### Fixed
+* `better-sqlite3` is now an optional peer dependency for Node.js consumers, avoiding native addon installation for Bun users already using `bun:sqlite`.
+* Updated installation guidance for Bun versus Node.js SQLite drivers.
+
 ## [1.3.2] - 2026-10-22
 
 ### Fixed

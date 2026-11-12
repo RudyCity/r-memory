@@ -39,13 +39,21 @@ A high-performance, light-weight TypeScript memory agent library. It equips AI a
 
 ## 📦 Installation
 
-Install the package and its peer dependencies using Bun:
+Bun (no native SQLite compiler or Visual Studio C++ Build Tools needed):
 
 ```bash
-bun add r-memory better-sqlite3 sqlite-vec @huggingface/transformers sharp pdf-parse mammoth xlsx
+bun add r-memory
 ```
 
-> **Note**: `bun:sqlite` is automatically used as the database engine under the Bun runtime. Native vector capabilities are enabled by loading the `sqlite-vec` extension via `loadExtension()`. Under Node.js, `better-sqlite3` is used instead. `sharp` is required for local image decoding. `pdf-parse`, `mammoth`, and `xlsx` are required only if you use the document ingestion feature.
+Bun uses its built-in `bun:sqlite` driver and loads the `sqlite-vec` extension when available. `better-sqlite3` is an optional peer dependency for Node.js users only; do not install it for Bun.
+
+Node.js (install the native driver explicitly):
+
+```bash
+npm install r-memory better-sqlite3
+```
+
+The Node.js addon requires a compatible prebuilt binary or C++ build tools. `sharp` is required for local image decoding; `pdf-parse`, `mammoth`, and `xlsx` are needed only for document ingestion.
 
 ---
 
