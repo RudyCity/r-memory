@@ -173,6 +173,15 @@ export interface EmbeddingProvider {
    * silently truncated by the model tokenizer.
    */
   readonly maxSeqLen?: number;
+  /**
+   * Releases native resources held by the provider (ONNX sessions, GPU
+   * buffers, thread pools). Optional: providers without native state
+   * omit it. `RMemory.close()` invokes it; standalone users should call
+   * it when discarding a provider. Local providers reload lazily on
+   * the next embed after disposal, so disposing a provider that is
+   * shared with another engine is safe (it simply reloads).
+   */
+  dispose?: () => Promise<void> | void;
 }
 
 export interface PrivacyConfig {
@@ -239,7 +248,7 @@ export interface RMemoryConfig {
    * native module is unavailable. Default: false (exact).
    */
   ann?: boolean | 'auto';
-  /** Row threshold for `ann: 'auto'` (default: 20000 embedded memories). */
+  /** Row threshold for `ann: 'auto'` (default: 2000 embedded memories). */
   annAutoThreshold?: number;
   /** ANN vector quantization (default: `i8`). Ignored when ANN is off. */
   annQuantization?: AnnQuantization;
@@ -736,7 +745,7 @@ export interface DocumentIngestOptions {
 
 export interface LocalEmbeddingConfig {
   modelName?: string;
-  device?: 'cpu' | 'gpu' | 'webgpu';
+  device?: 'cpu' | 'gpu' | 'webgpu' | 'dml';
   dtype?: 'fp32' | 'fp16' | 'q8' | 'q4';
   /** Embedding size of the chosen model (defaults: 768 text / 768 image). */
   dimensions?: number;

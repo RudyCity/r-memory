@@ -245,7 +245,26 @@ async function main(): Promise<number> {
   const size = (await stat(dataPath)).size;
   console.log(`dataset: ${dataPath} (${size} bytes)`);
   const instances = JSON.parse(readFileSync(dataPath, 'utf8')) as Instance[];
-  const dataSha256 = await sha256File(dataPath);
+  let dataSha256: string;
+  const shaSidecar = join(outputDir, '.data-sha256.json');
+  const cachedSha = (() => {
+    try {
+      const parsed = JSON.parse(readFileSync(shaSidecar, 'utf8')) as { size?: number; sha256?: string };
+      return parsed.size === size && typeof parsed.sha256 === 'string' ? parsed.sha256 : null;
+    } catch {
+      return null;
+    }
+  })();
+  if (cachedSha) {
+    dataSha256 = cachedSha;
+  } else {
+    dataSha256 = await sha256File(dataPath);
+    try {
+      Bun.write(shaSidecar, JSON.stringify({ size, sha256: dataSha256 }));
+    } catch {
+      /* sidecar is an optimization only */
+    }
+  }
   console.log(`sha256: ${dataSha256}`);
 
   const offset = num(args, 'offset', 0);
@@ -258,9 +277,22 @@ async function main(): Promise<number> {
   const granularity = str(args, 'granularity') ?? 'session';
   const turnLimit = Math.floor(num(args, 'turn-limit', 500));
   const providerKind = str(args, 'provider') ?? 'local';
+  const device = (str(args, 'device') ?? process.env.RMEM_DEVICE ?? 'cpu') as 'cpu' | 'dml';
   const onnxThreads = Number(process.env.RMEM_ONNX_THREADS ?? '') || undefined;
   const provider: EmbeddingProvider =
-    providerKind === 'fake' ? fakeProvider() : new LocalTextEmbeddingProvider(onnxThreads ? { threads: onnxThreads } : {});
+    providerKind === 'fake'
+      ? fakeProvider()
+      : new LocalTextEmbeddingProvider({
+          ...(onnxThreads ? { threads: onnxThreads } : {}),
+          ...(device !== 'cpu' ? { device } : {}),
+        });
+  // Persistent per-run embedding cache: repeated filler sessions across
+  // questions (and re-embeds after a killed shard) hit the cache instead
+  // of ONNX. Vectors are identical to uncached embeds (same provider).
+  const embeddingCachePath =
+    args['no-embedding-cache'] === true
+      ? undefined
+      : (str(args, 'embedding-cache') ?? join(outputDir, `embed-cache-shard${shardIndex}.db`));
 
   const done = new Set<string>();
   if (args.resume === true && existsSync(resultsPath)) {
@@ -285,6 +317,7 @@ async function main(): Promise<number> {
     const mem = new RMemory({
       dbPath,
       embeddingProvider: provider,
+      embeddingCachePath,
       privacy: 'off',
       recall: { salienceWeight: 0, recencyWeight: 0 },
     });
@@ -350,7 +383,8 @@ async function main(): Promise<number> {
         error: error instanceof Error ? error.message : String(error),
       };
     } finally {
-      mem.close();
+      // The provider is shared across all questions: keep its session loaded.
+      mem.close({ disposeProvider: false });
       rmSync(dbPath, { force: true });
       rmSync(`${dbPath}-wal`, { force: true });
       rmSync(`${dbPath}-shm`, { force: true });
@@ -358,6 +392,7 @@ async function main(): Promise<number> {
     appendFileSync(resultsPath, JSON.stringify(row) + '\n');
     console.log(`[${idx + 1}/${selected.length}] ${q.question_id} ${q.question_type} ${((Date.now() - t0) / 1000).toFixed(1)}s`);
   }
+  await provider.dispose?.();
 
   const rows = readFileSync(resultsPath, 'utf8')
     .split(/\r?\n/)
@@ -367,6 +402,7 @@ async function main(): Promise<number> {
     strategy,
     granularity,
     provider: providerKind,
+    device,
     offset,
     limit: limit || selected.length + offset,
     selected: selected.length,
