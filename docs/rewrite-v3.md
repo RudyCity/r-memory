@@ -524,3 +524,67 @@ strict tsc clean; Node smoke PASS. One real bug caught by the new
 tests: the recall candidate-cache key omitted the new scope fields,
 so a `minTrust`/`entities` recall could be served another scope's
 cached candidates — fixed in the cache key.
+
+## v3.9 distribution + resilience pass
+
+Remaining parity gaps closed in code (full-500 LongMemEval run
+launched as 4 shards, results land incrementally):
+
+- **Embed fallback**: `FallbackEmbeddingProvider` (primary -> supplied
+  or hash fallback, dimension-checked, `onFallback` observer); engine
+  `embeddingFallback` config; surfaces `RMEM_EMBED_FALLBACK=hash`.
+  Hash embedder extracted to `embeddings/hash.ts`.
+- **Server scheduler**: `RMEM_SCHEDULER=1` / `scheduler` option —
+  unref'd timers for capture extraction, lifecycle, dream; failures
+  logged, never fatal; stopped on server close.
+- **ANN quantization**: `annQuantization: i8|f16|b1` plumbed
+  engine->store->usearch, persisted+validated via sidecar metadata;
+  binary 1-bit is the smallest-index option (distances stay exact
+  after rescoring). A threads experiment (`RMEM_ONNX_THREADS`) showed
+  no gain on this machine and is not used by the full run.
+- **Code chunking**: declaration-aware `chunkCodeDetailed` for source
+  files (.ts/.py/.rs/.go/...), routed automatically on ingest.
+- **Structured content**: object/array content stored as JSON with
+  `metadata._contentType='json'` (remember + update).
+- **Consolidate controls**: `minTrust` provenance policy (excluded
+  from seeds, clusters, and deletion), `decidePair` per-pair veto,
+  `segmentChars` segment-aware summarizer input.
+- **Timeline hash chain**: per-memory SHA-256 chain
+  (prev|memoryId|type|metadata|createdAt) in `chain_hash`;
+  `provenance().timelineHashChainValid` verifies oldest-first.
+  Legacy rows carry null and count as the empty prev-link.
+- **File hardening**: owner-only 0600 best-effort on db/WAL/ANN
+  sidecars (`secureFilePermissions`, default on).
+- **Distribution**: multi-stage `Dockerfile` (Bun runtime, /data
+  volume, non-root; `--ignore-scripts` because better-sqlite3's
+  native build is unneeded under bun:sqlite and fails against Bun's
+  V8 headers) — **verified by building the image and smoke-testing
+  health/remember/recall/MCP (42 tools)**; `docker-build` CI job.
+  Release workflow attaches a cosign-keyless-signed tarball +
+  `SHA256SUMS.txt` + bundle (verified on the v3.9.0 release page).
+  `install.sh`/`install.ps1` (syntax-verified) install from the
+  signed release tarball with checksum verification.
+- **Viewer/onboard/connect/upgrade**: token-guarded read-only
+  browser viewer (`r-memory view`); `connect`/`disconnect` for
+  Claude Code/Cursor/Codex configs with backups; `onboard` wires all
+  detected agents; `upgrade` checks the latest GitHub release and
+  `--apply` installs via bun/npm -g.
+- **LoCoMo harness**: `scripts/locomo.ts` (judge-free evidence-turn
+  recall). Pilot on 2 conversations (302 scored QA): any@5 57.9%,
+  strict@5 49.7%, coverage@5 53.7%, miss@50 34; temporal strongest
+  (79.4% any@5), multi-hop coverage weakest (26.3%). Raw committed
+  under `benchmarks/locomo/results/pilot-2/`.
+- **Mutation-lite**: `scripts/mutation.ts` textual operator mutation
+  on `src/core/scoring.ts`: 35/40 killed (87.5%) after test
+  hardening; remaining survivors are equivalent mutants behind `>0`
+  guards in `applyBoosts` (one further survivor was a script
+  artifact, manually verified killed). Log:
+  `benchmarks/mutation-scoring.log`.
+- Governance: `SECURITY.md`, `CONTRIBUTING.md`, issue/PR templates.
+
+Suite: 250 tests pass; strict tsc clean; Node smoke PASS; CI matrix
+(incl. new docker-build job) green; v3.9.0 Release green incl.
+cosign signing. Still open by design/user action: npm publish
+(needs `npm login` or trusted-publisher setup) and the full-500
+LongMemEval run (4 shards in progress; ~450 s/question/shard under
+4-way CPU contention on this machine).
