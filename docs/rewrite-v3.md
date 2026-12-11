@@ -467,4 +467,8 @@ is still per-corpus manual configuration; the bench harness
   version check even when the entry count is unchanged.
 - CI matrix widened to Windows/macOS runners for the native-dependency
   surface; release workflow gained an opt-in npm trusted-publishing job
-  (repo variable gated, no stored token).
+  (repo variable gated, no stored token). First matrix run found that
+  Bun's macOS sqlite build cannot load extensions at all, so macOS
+  exercises the JS-fallback paths (doctor correctly reports `warn`);
+  native-vec0 fixtures now skip capability-aware there, and the two
+  Windows timing-sensitive tests use CI-realistic budgets/timeouts.

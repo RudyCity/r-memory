@@ -21,6 +21,18 @@ function row(id: string, embedding: number[], extra: Partial<MemoryInsert> = {})
   return { id, content: `content-${id}`, embedding, metadata: {}, ...extra };
 }
 
+/** Native vec0 fixtures need extension loading, which some bun:sqlite
+ * builds lack (macOS CI: "does not support dynamic extension loading").
+ * Returns false when the fixture cannot be created on this platform. */
+function vecLoadable(raw: ReturnType<typeof openDatabase>): boolean {
+  try {
+    raw.loadExtension(sqliteVec.getLoadablePath());
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 describe('SQLiteStore hardening', () => {
   it('updates stable ID, vector, metadata, tags and FTS without duplicate memory', () => {
     const store = new SQLiteStore(tempDb(), 'memories', 4);
@@ -229,7 +241,10 @@ describe('schema migration', () => {
   it('migrates a pre-v2 vec-only database, recovering embeddings into BLOBs', () => {
     const path = tempDb();
     const raw = openDatabase(path);
-    raw.loadExtension(sqliteVec.getLoadablePath());
+    if (!vecLoadable(raw)) {
+      raw.close();
+      return;
+    }
     raw.exec(`
       CREATE TABLE memories_xk (rowid INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, content TEXT NOT NULL, metadata TEXT NOT NULL, created_at INTEGER NOT NULL);
       CREATE VIRTUAL TABLE vec_memories_xk USING vec0(rowid INTEGER PRIMARY KEY, embedding float[4]);
@@ -252,7 +267,10 @@ describe('schema migration', () => {
   it('migrates v2 document rows into documents/chunks and backfills tags/types', () => {
     const path = tempDb();
     const raw = openDatabase(path);
-    raw.loadExtension(sqliteVec.getLoadablePath());
+    if (!vecLoadable(raw)) {
+      raw.close();
+      return;
+    }
     raw.exec(`
       CREATE TABLE rmemory_schema_versions (collection TEXT PRIMARY KEY, version INTEGER NOT NULL);
       INSERT INTO rmemory_schema_versions VALUES ('xd', 2);

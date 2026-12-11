@@ -107,6 +107,13 @@ describe('quantized vector search (store)', () => {
     const { store, dir, dbPath, rows } = seedStore();
     try {
       const counts = store.verifyCounts();
+      if (!store.getIsVectorExtensionLoaded()) {
+        // bun:sqlite builds without extension loading (macOS CI) cannot
+        // maintain vec0 indexes: counts report null and JS search is used.
+        expect(counts.quantizedVectorRows).toBeNull();
+        expect(counts.vectorRows).toBeNull();
+        return;
+      }
       expect(counts.quantizedVectorRows).toBe(rows.length);
       expect(counts.vectorRows).toBe(rows.length);
       const raw = openRaw(dbPath);
@@ -206,7 +213,11 @@ describe('quantized vector search (store)', () => {
       let store = new SQLiteStore(dbPath, 'memories', DIMS);
       const { rows } = buildCorpus();
       store.insertMemories(rows.slice(0, 40));
+      const loaded = store.getIsVectorExtensionLoaded();
       store.close();
+      // Downgrading the schema version and dropping the shadow table
+      // needs raw vec0 access; skip where extension loading is unavailable.
+      if (!loaded) return;
 
       const raw = openRaw(dbPath);
       raw.prepare('UPDATE rmemory_schema_versions SET version=7 WHERE collection=?').run('memories');
@@ -263,5 +274,5 @@ describe('quantized recall option (engine)', () => {
     } finally {
       engine.cleanup();
     }
-  });
+  }, 30_000);
 });

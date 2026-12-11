@@ -24,7 +24,10 @@ describe('doctor / verify / repair', () => {
       await mem.remember({ content: 'health check subject one' });
       await mem.remember({ content: 'health check subject two' });
       const doctor = mem.doctor();
-      expect(doctor.status).toBe('ok');
+      // Without sqlite-vec (e.g. Bun builds that cannot load extensions,
+      // such as macOS CI) doctor reports 'warn' for the JS fallback by
+      // design; with the extension loaded a healthy store is 'ok'.
+      expect(doctor.status).toBe(mem.isVectorExtensionLoaded() ? 'ok' : 'warn');
       expect(doctor.checks.map((c) => c.name)).toContain('schema_version');
       expect(doctor.vectorExtensionLoaded).toBe(mem.isVectorExtensionLoaded());
 

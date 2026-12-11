@@ -446,7 +446,9 @@ describe('consolidate', () => {
         const started = Date.now();
         const result = await mem.consolidate(async (texts) => texts.join(' '));
         const elapsed = Date.now() - started;
-        expect(elapsed).toBeLessThan(2000);
+        // Generous bound on slow CI runners (Windows GH runners measured
+        // ~2.2s); still catches pathological regressions.
+        expect(elapsed).toBeLessThan(process.platform === 'win32' ? 5000 : 2000);
         expect(result.memoriesRemoved).toBeLessThan(300);
       },
       { provider: hashProvider(64) },
