@@ -181,6 +181,13 @@ export interface RMemoryConfig {
    * `ReadOnlyError`. Requires an existing database file.
    */
   readOnly?: boolean;
+  /**
+   * Enable the HNSW approximate vector index (usearch) for recall and
+   * auto-link neighbour search. Results are rescored exactly; candidate
+   * generation is approximate. Falls back to exact search when the
+   * native module is unavailable. Default: false (exact).
+   */
+  ann?: boolean;
 }
 
 /** Input for `remember()`. Omitted fields get typed defaults (type is inferred). */
@@ -714,6 +721,8 @@ export interface StoreStats {
   tombstones: number;
   cacheEntries: number;
   vectorExtensionLoaded: boolean;
+  /** True when the HNSW ANN index is active (opt-in via `ann: true`). */
+  annEnabled?: boolean;
 }
 
 export interface DoctorCheck {

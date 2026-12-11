@@ -181,7 +181,10 @@ export class RMemory {
       this.provider = this.embeddingCache;
     }
     this.readOnlyFlag = config.readOnly === true;
-    this.store = new SQLiteStore(config.dbPath, this.collectionName, this.provider.dimensions, { readOnly: this.readOnlyFlag });
+    this.store = new SQLiteStore(config.dbPath, this.collectionName, this.provider.dimensions, {
+      readOnly: this.readOnlyFlag,
+      ann: config.ann === true,
+    });
   }
 
   private assertWritable(operation: string): void {

@@ -401,3 +401,31 @@ Remaining known scale gap: recall/write neighbour scans are still exact
 brute-force over vec0 (100k fusion recall ~400ms at 384d in the extended
 bench; write auto-link is the dominant bulk cost when enabled in `full`
 mode). ANN remains future work pending measurements at larger scale.
+
+## v3.6 ANN (feat/ann-usearch)
+
+Opt-in HNSW via usearch (`src/core/ann.ts`), integrated behind the existing
+store boundary so exact behaviour is unchanged when disabled:
+
+- Index lifecycle mirrors the vec0 design: embedding BLOBs are the source
+  of truth; the usearch file (`<db>.<collection>.usearch`) is a rebuildable
+  derivative, loaded on open when its size matches the embedded-row count,
+  otherwise rebuilt from BLOBs (corrupt-file rebuild is tested). Writes
+  dual-write (upsert/update/delete/clear); saves are batched (every 16k
+  mutations and on close) via tmp+rename.
+- Quantization `i8` chosen by measurement: insert ~1,627/s vs ~657/s for
+  f32 at 384d in isolation, with near-identical top candidates; all
+  returned rows are rescored with exact cosine from BLOBs, so distances
+  are exact for returned rows and only candidate generation approximates.
+- Measured at 100k (extended bench, 384d fake embedder): vector recall
+  ~341ms -> ~32ms avg, single-remember p95 ~389ms -> ~43ms (auto-link
+  neighbour scan now HNSW), bulk store insert ~2,100/s -> ~625/s with
+  ANN dual-write (the explicit trade-off). RSS also dropped with i8
+  (~570MB -> ~352MB in the bench process).
+- Fallback: when the native module fails to load, or search throws, the
+  exact vec0/JS paths run unchanged. Default remains exact (`ann: false`)
+  to preserve the library's exact-distance contract for existing users;
+  surfaces enable it via `RMEM_ANN=1`.
+- usearch validated under both Bun and Node on Windows in this
+  environment (add/search/remove/save/load); CI exercises it via the
+  ann test suite's runtime-availability guard.

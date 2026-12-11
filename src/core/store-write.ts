@@ -9,6 +9,7 @@ import type { PreparedStatement, SqlParam, SqliteDriver } from '../database/driv
 import { assertEmbeddingDimensions, contentValueHash, encodeVector, toRowid } from './store-support.js';
 import type { MemoryPatch } from './store.js';
 import type { StoreTables } from './store-schema.js';
+import type { AnnIndex } from './ann.js';
 
 export class MemoryWriteStore {
   constructor(
@@ -17,6 +18,7 @@ export class MemoryWriteStore {
     private dimensions: number,
     private vecLoaded: () => boolean,
     private stmtFn: (sql: string) => PreparedStatement,
+    private annRef: { current: AnnIndex | null },
   ) {}
 
   private stmt(sql: string): PreparedStatement {
@@ -101,10 +103,18 @@ insertMemory(row: MemoryInsert): void {
       (row.tags ?? []).join(' '),
     );
 
+    let actualRowid: number | bigint | null = null;
     if (this.vecLoaded()) {
       const actual = this.stmt(`SELECT rowid FROM ${t.memories} WHERE id = ?`).get<{ rowid: number | bigint }>(row.id);
       if (!actual) throw new Error('Failed to resolve memory rowid after upsert');
+      actualRowid = actual.rowid;
       this.stmt(`INSERT INTO ${t.vec} (rowid, embedding) VALUES (?, ?)`).run(toRowid(actual.rowid), buffer);
+    }
+    if (this.annRef.current) {
+      const rowid = actualRowid ?? this.stmt(`SELECT rowid FROM ${t.memories} WHERE id = ?`).get<{ rowid: number | bigint }>(row.id)?.rowid;
+      if (rowid !== undefined && rowid !== null) {
+        this.annRef.current.add(BigInt(rowid), new Float32Array(row.embedding));
+      }
     }
 
     this.replaceTags(row.id, row.tags ?? []);
@@ -190,6 +200,9 @@ insertMemory(row: MemoryInsert): void {
       this.stmt(`UPDATE ${this.t.memories} SET ${sets.join(', ')} WHERE id = ?`).run(...params, id);
       if (patch.embedding !== undefined && this.vecLoaded()) {
         this.stmt(`INSERT INTO ${this.t.vec} (rowid, embedding) VALUES (?, ?)`).run(toRowid(existing.rowid), encodeVector(patch.embedding));
+      }
+      if (patch.embedding !== undefined) {
+        this.annRef.current?.add(BigInt(existing.rowid), new Float32Array(patch.embedding));
       }
       if (patch.tags !== undefined) this.replaceTags(id, patch.tags);
     });

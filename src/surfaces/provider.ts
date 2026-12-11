@@ -76,6 +76,7 @@ export interface SurfaceOpenOptions {
   dbPath?: string;
   collectionName?: string;
   provider?: string;
+  ann?: boolean;
 }
 
 /** Opens an RMemory configured from flags/env for a surface process. */
@@ -84,6 +85,7 @@ export function openSurfaceMemory(options: SurfaceOpenOptions = {}): RMemory {
     dbPath: options.dbPath ?? process.env.RMEM_DB ?? 'r-memory.db',
     collectionName: options.collectionName ?? process.env.RMEM_COLLECTION ?? 'memories',
     embeddingProvider: makeSurfaceProvider(options.provider),
+    ann: options.ann ?? process.env.RMEM_ANN === '1',
   });
 }
 
