@@ -44,3 +44,15 @@ Pilot runs and full runs land in `results/<run-name>/` with committed
 raw output. Numbers here are for the exact subset in each run's
 `summary.json` config — subset pilots are not comparable to full-500
 figures.
+
+**Pilot (offset 0, limit 5, session granularity, fusion, local
+EmbeddingGemma Q4, 2026-12-12)** — `results/pilot-5/`:
+
+| Basis | n | recall_any@5 | recall_any@10 | strict@5 | strict@10 | coverage@5 | miss@50 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| full (subset) | 5 | 80.0% | 100.0% | 80.0% | 100.0% | 80.0% | 0 |
+
+All five pilot questions are `single-session-user` (the dataset's
+first slice). ~200 s/question serial on this machine (long-session
+embedding dominates). A second offset-250 slice is in
+`results/pilot-250/` when complete.
