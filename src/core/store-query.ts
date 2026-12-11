@@ -134,47 +134,99 @@ export class QueryStore {
     for (const result of results) result.memory.tags = tags.get(result.memory.id) ?? [];
   }
 
+  private toExportEntry(
+    memory: Memory,
+    room: string | null,
+    embeddingBytes: Uint8Array | null | undefined,
+    withEmbeddings: boolean,
+  ): ExportEntry {
+    const entry: ExportEntry = {
+      id: memory.id,
+      content: memory.content,
+      tags: memory.tags,
+      metadata: memory.metadata,
+      memoryType: memory.memoryType,
+      importance: memory.importance,
+      pinned: memory.pinned,
+      author: memory.author,
+      authorType: memory.authorType,
+      source: memory.source,
+      sourceType: memory.sourceType,
+      slug: memory.slug,
+      room,
+      validFrom: memory.validFrom,
+      validUntil: memory.validUntil,
+      createdAt: memory.createdAt,
+      updatedAt: memory.updatedAt,
+    };
+    if (withEmbeddings && embeddingBytes) {
+      try {
+        entry.embedding = Array.from(decodeVector(embeddingBytes));
+      } catch {
+        /* omit corrupt vectors from exports */
+      }
+    }
+    return entry;
+  }
+
+  /** First room (by room_memories rowid) for each id; chunked to stay under SQLite bound-parameter limits. */
+  private firstRoomsFor(ids: string[]): Map<string, string> {
+    const firstRoom = new Map<string, string>();
+    for (let base = 0; base < ids.length; base += 500) {
+      const chunk = ids.slice(base, base + 500);
+      const roomRows = this.db
+        .prepare(`SELECT memory_id, room_slug FROM ${this.t.roomMemories} WHERE memory_id IN (${chunk.map(() => '?').join(', ')}) ORDER BY rowid ASC`)
+        .all<{ memory_id: string; room_slug: string }>(...chunk);
+      for (const row of roomRows) {
+        if (!firstRoom.has(row.memory_id)) firstRoom.set(row.memory_id, row.room_slug);
+      }
+    }
+    return firstRoom;
+  }
+
   exportRows(options: { withEmbeddings?: boolean } = {}): ExportEntry[] {
     const t = this.t;
     const embeddingCol = options.withEmbeddings ? ', m.embedding' : '';
     const rows = this.stmt(
-      `SELECT ${MEMORY_COLUMNS.split(', ').map((c) => `m.${c}`).join(', ')}${embeddingCol} FROM ${t.memories} m WHERE m.deprecated_at IS NULL ORDER BY m.created_at ASC`,
+      `SELECT ${MEMORY_COLUMNS.split(', ').map((c) => `m.${c}`).join(', ')}${embeddingCol} FROM ${t.memories} m WHERE m.deprecated_at IS NULL ORDER BY m.created_at ASC, m.rowid ASC`,
     ).all<MemoryRow>();
     const memories = this.attachTags(rows);
-    const roomRows = this.db.prepare(`SELECT memory_id, room_slug FROM ${t.roomMemories} ORDER BY rowid ASC`).all<{ memory_id: string; room_slug: string }>();
-    const firstRoom = new Map<string, string>();
-    for (const row of roomRows) {
-      if (!firstRoom.has(row.memory_id)) firstRoom.set(row.memory_id, row.room_slug);
+    const firstRoom = this.firstRoomsFor(memories.map((m) => m.id));
+    return memories.map((memory, i) =>
+      this.toExportEntry(memory, firstRoom.get(memory.id) ?? null, rows[i].embedding, options.withEmbeddings === true),
+    );
+  }
+
+  /**
+   * Streaming `exportRows`: yields entries one batch at a time
+   * (created_at/rowid keyset) so peak memory stays bounded by
+   * `batchSize` instead of the whole active set.
+   */
+  *iterateExportEntries(options: { withEmbeddings?: boolean; batchSize?: number } = {}): Generator<ExportEntry> {
+    const batchSize = options.batchSize ?? 500;
+    if (!Number.isSafeInteger(batchSize) || batchSize < 1 || batchSize > 10000) {
+      throw new RangeError('batchSize must be an integer between 1 and 10000');
     }
-    return memories.map((memory, i) => {
-      const entry: ExportEntry = {
-        id: memory.id,
-        content: memory.content,
-        tags: memory.tags,
-        metadata: memory.metadata,
-        memoryType: memory.memoryType,
-        importance: memory.importance,
-        pinned: memory.pinned,
-        author: memory.author,
-        authorType: memory.authorType,
-        source: memory.source,
-        sourceType: memory.sourceType,
-        slug: memory.slug,
-        room: firstRoom.get(memory.id) ?? null,
-        validFrom: memory.validFrom,
-        validUntil: memory.validUntil,
-        createdAt: memory.createdAt,
-        updatedAt: memory.updatedAt,
-      };
-      if (options.withEmbeddings && rows[i].embedding) {
-        try {
-          entry.embedding = Array.from(decodeVector(rows[i].embedding));
-        } catch {
-          /* omit corrupt vectors from exports */
-        }
+    const t = this.t;
+    const embeddingCol = options.withEmbeddings ? ', m.embedding' : '';
+    const columns = MEMORY_COLUMNS.split(', ').map((c) => `m.${c}`).join(', ');
+    let cursorCreated = -Infinity;
+    let cursorRowid = -1;
+    for (;;) {
+      const rows = this.stmt(
+        `SELECT m.rowid AS rowid, ${columns}${embeddingCol} FROM ${t.memories} m WHERE m.deprecated_at IS NULL AND (m.created_at > ? OR (m.created_at = ? AND m.rowid > ?)) ORDER BY m.created_at ASC, m.rowid ASC LIMIT ?`,
+      ).all<MemoryRow>(cursorCreated, cursorCreated, cursorRowid, batchSize);
+      if (rows.length === 0) return;
+      const memories = this.attachTags(rows);
+      const firstRoom = this.firstRoomsFor(memories.map((m) => m.id));
+      for (let i = 0; i < rows.length; i++) {
+        yield this.toExportEntry(memories[i], firstRoom.get(memories[i].id) ?? null, rows[i].embedding, options.withEmbeddings === true);
       }
-      return entry;
-    });
+      const last = rows[rows.length - 1];
+      cursorCreated = last.created_at;
+      cursorRowid = Number(last.rowid);
+      if (rows.length < batchSize) return;
+    }
   }
 
   stats(): StoreStats {

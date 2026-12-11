@@ -84,6 +84,8 @@ export type {
   LifecycleResult,
   ListOptions,
   ListOrder,
+  ListPageOptions,
+  ListPageResult,
   LocalEmbeddingConfig,
   Memory,
   MemoryEdge,

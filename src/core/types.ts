@@ -394,6 +394,32 @@ export interface ListOptions {
   includeDeprecated?: boolean;
 }
 
+/**
+ * Cursor (keyset) pagination options. Unlike `offset`, page cost stays
+ * flat at any depth: pass the previous page's `nextCursor` back in.
+ * Cursors are opaque and bound to the `order` they were minted with.
+ */
+export interface ListPageOptions {
+  /** Opaque cursor from a previous `ListPageResult.nextCursor`; null/undefined starts at the first page. */
+  cursor?: string | null;
+  /** Page size (1..10000, default 100). */
+  limit?: number;
+  order?: ListOrder;
+  room?: string;
+  tags?: string[];
+  type?: MemoryType;
+  memoryType?: MemoryType;
+  filter?: Record<string, unknown>;
+  includeDeprecated?: boolean;
+}
+
+export interface ListPageResult {
+  items: Memory[];
+  /** Cursor for the next page, or null when this is the last page. */
+  nextCursor: string | null;
+  hasMore: boolean;
+}
+
 /** A named shared-memory space that memories are filed into with author attribution. */
 export interface Room {
   slug: string;

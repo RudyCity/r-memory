@@ -38,6 +38,8 @@ import type {
   LifecycleOptions,
   LifecycleResult,
   ListOptions,
+  ListPageOptions,
+  ListPageResult,
   Memory,
   MemoryEdge,
   OrphanInfo,
@@ -149,7 +151,9 @@ import {
   applyFullImport,
   buildFullExport,
   exportMemoriesJSONL,
+  exportMemoriesJSONLStream,
   importMemoriesJSONL,
+  importMemoriesJSONLStream,
   type PortabilityDeps,
 } from './portability.js';
 
@@ -429,6 +433,58 @@ export class RMemory {
   /** Counts active memories, optionally narrowed by a metadata filter. */
   count(filter?: Record<string, unknown>): number {
     return this.store.countMemories({ filter });
+  }
+
+  /**
+   * Cursor (keyset) page over the same scope/order contract as `list()`.
+   * Page cost stays flat at any depth; feed `nextCursor` back in for the
+   * following page. Identical result sequence to offset-walking `list()`.
+   */
+  listPage(options: ListPageOptions = {}): ListPageResult {
+    const limit = options.limit ?? 100;
+    assertLimit(limit);
+    return this.store.listPageMemories(
+      {
+        filter: options.filter,
+        room: options.room !== undefined ? validateRoomSlug(options.room) : undefined,
+        tags: options.tags !== undefined ? validateTags(options.tags) : undefined,
+        type: options.memoryType ?? options.type,
+        includeDeprecated: options.includeDeprecated === true,
+        order: options.order,
+      },
+      { cursor: options.cursor ?? null, limit },
+    );
+  }
+
+  /**
+   * Streaming iteration over a scope (one keyset page at a time);
+   * peak memory stays bounded by `batchSize` at any collection size.
+   */
+  async *iterateMemories(options: Omit<ListOptions, 'limit' | 'offset'> & { batchSize?: number } = {}): AsyncGenerator<Memory> {
+    const scope = {
+      filter: options.filter,
+      room: options.room !== undefined ? validateRoomSlug(options.room) : undefined,
+      tags: options.tags !== undefined ? validateTags(options.tags) : undefined,
+      type: options.memoryType ?? options.type,
+      includeDeprecated: options.includeDeprecated === true,
+      order: options.order,
+    };
+    for (const memory of this.store.iterateMemories(scope, options.batchSize ?? 500)) {
+      yield memory;
+    }
+  }
+
+  /**
+   * Streaming batched embeddings scan (active memories, rowid order) for
+   * maintenance jobs that must not load the whole vector set into RAM.
+   */
+  async *iterateWithEmbeddings(
+    filter?: Record<string, unknown>,
+    batchSize = 500,
+  ): AsyncGenerator<Memory[]> {
+    for (const batch of this.store.iterateWithEmbeddings(filter, batchSize)) {
+      yield batch;
+    }
   }
 
   /** Store-wide counters (active + deprecated memories, tags, edges, rooms, documents, cache). */
@@ -941,6 +997,24 @@ export class RMemory {
 
   exportJSONL(options: { withEmbeddings?: boolean } = {}): string {
     return exportMemoriesJSONL(this.portabilityDeps(), options);
+  }
+
+  /**
+   * Streaming JSONL export: yields one line at a time from a batched
+   * scan; peak memory stays bounded by `batchSize` (default 500).
+   */
+  async *exportJSONLStream(
+    options: { withEmbeddings?: boolean; batchSize?: number } = {},
+  ): AsyncGenerator<string> {
+    yield* exportMemoriesJSONLStream(this.portabilityDeps(), options);
+  }
+
+  /** Streaming JSONL import from any sync/async line iterable (see portability layer). */
+  async importJSONLStream(lines: Iterable<string> | AsyncIterable<string>): Promise<ImportResult> {
+    this.assertWritable('import memories');
+    const result = await importMemoriesJSONLStream(this.portabilityDeps(), lines);
+    if (result.imported > 0) this.invalidateRecallCache();
+    return result;
   }
 
   async importJSONL(text: string): Promise<ImportResult> {

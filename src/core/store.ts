@@ -26,6 +26,8 @@ import type {
   MemoryEdge,
   MemoryInsert,
   MemoryType,
+  ListOrder,
+  ListPageResult,
   Observation,
   ObservationStatus,
   QueryResult,
@@ -121,7 +123,55 @@ export interface MemoryPatch {
   validUntil?: number | null;
 }
 
+/** Decoded keyset cursor payload: sort-key values of the last row of a page. */
+interface ListCursorPayload {
+  v: 1;
+  o: ListOrder;
+  /** created_at of the last row. */
+  c: number;
+  /** rowid of the last row (final tie-breaker in every order). */
+  r: number;
+  /** pinned flag (importance order only). */
+  p?: number;
+  /** importance (importance order only). */
+  i?: number;
+}
 
+function encodeListCursor(payload: ListCursorPayload): string {
+  return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+}
+
+function decodeListCursor(cursor: string, order: ListOrder): ListCursorPayload {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+  } catch {
+    throw new TypeError('Invalid list cursor');
+  }
+  if (!parsed || typeof parsed !== 'object') throw new TypeError('Invalid list cursor');
+  const p = parsed as Record<string, unknown>;
+  if (p.v !== 1 || typeof p.o !== 'string' || !Number.isSafeInteger(p.c) || !Number.isSafeInteger(p.r)) {
+    throw new TypeError('Invalid list cursor');
+  }
+  if (p.o !== order) {
+    throw new RangeError(`List cursor was created for order '${p.o}'; this query uses '${order}'`);
+  }
+  const payload: ListCursorPayload = { v: 1, o: order, c: p.c as number, r: p.r as number };
+  if (order === 'importance') {
+    if ((p.p !== 0 && p.p !== 1) || typeof p.i !== 'number' || !Number.isFinite(p.i)) {
+      throw new TypeError('Invalid list cursor');
+    }
+    payload.p = p.p as number;
+    payload.i = p.i as number;
+  }
+  return payload;
+}
+
+function validateBatchSize(batchSize: number): void {
+  if (!Number.isSafeInteger(batchSize) || batchSize < 1 || batchSize > 10000) {
+    throw new RangeError('batchSize must be an integer between 1 and 10000');
+  }
+}
 
 
 export class SQLiteStore {
@@ -465,7 +515,7 @@ export class SQLiteStore {
       scope.order === 'oldest'
         ? 'm.created_at ASC, m.rowid ASC'
         : scope.order === 'importance'
-          ? 'm.pinned DESC, m.importance DESC, m.created_at DESC'
+          ? 'm.pinned DESC, m.importance DESC, m.created_at DESC, m.rowid DESC'
           : 'm.created_at DESC, m.rowid DESC';
     const limit = scope.limit ?? 100;
     this.requireLimit(limit);
@@ -475,6 +525,118 @@ export class SQLiteStore {
       `SELECT ${MEMORY_COLUMNS.split(', ').map((c) => `m.${c}`).join(', ')} FROM ${this.t.memories} m ${where} ORDER BY ${order} LIMIT ? OFFSET ?`,
     ).all<MemoryRow>(...params, limit, offset);
     return this.attachTags(rows);
+  }
+
+  /**
+   * Keyset (cursor) pagination over the same scope/order contract as
+   * `listMemories`. Page cost is flat at any depth (no OFFSET scan);
+   * the cursor carries the last row's sort key plus rowid tie-breaker.
+   * Results are identical to walking `listMemories` with limit/offset.
+   */
+  listPageMemories(
+    scope: MemoryScope & { order?: ListOrder } = {},
+    options: { cursor?: string | null; limit?: number } = {},
+  ): ListPageResult {
+    const order: ListOrder = scope.order ?? 'recent';
+    const limit = options.limit ?? 100;
+    this.requireLimit(limit);
+    const { clauses, params } = this.scopeWhere(scope, 'm.');
+    const allParams: SqlParam[] = [...params];
+    if (options.cursor !== undefined && options.cursor !== null) {
+      const cur = decodeListCursor(options.cursor, order);
+      if (order === 'oldest') {
+        clauses.push('(m.created_at > ? OR (m.created_at = ? AND m.rowid > ?))');
+        allParams.push(cur.c, cur.c, cur.r);
+      } else if (order === 'importance') {
+        clauses.push(
+          '(m.pinned < ?'
+          + ' OR (m.pinned = ? AND m.importance < ?)'
+          + ' OR (m.pinned = ? AND m.importance = ? AND m.created_at < ?)'
+          + ' OR (m.pinned = ? AND m.importance = ? AND m.created_at = ? AND m.rowid < ?))',
+        );
+        allParams.push(cur.p!, cur.p!, cur.i!, cur.p!, cur.i!, cur.c, cur.p!, cur.i!, cur.c, cur.r);
+      } else {
+        clauses.push('(m.created_at < ? OR (m.created_at = ? AND m.rowid < ?))');
+        allParams.push(cur.c, cur.c, cur.r);
+      }
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const orderBy =
+      order === 'oldest'
+        ? 'm.created_at ASC, m.rowid ASC'
+        : order === 'importance'
+          ? 'm.pinned DESC, m.importance DESC, m.created_at DESC, m.rowid DESC'
+          : 'm.created_at DESC, m.rowid DESC';
+    // limit+1 probe: hasMore without a COUNT(*) over the whole scope.
+    const rows = this.stmt(
+      `SELECT m.rowid AS rowid, ${MEMORY_COLUMNS.split(', ').map((c) => `m.${c}`).join(', ')} FROM ${this.t.memories} m ${where} ORDER BY ${orderBy} LIMIT ?`,
+    ).all<MemoryRow>(...allParams, limit + 1);
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const items = this.attachTags(pageRows);
+    let nextCursor: string | null = null;
+    if (hasMore && pageRows.length > 0) {
+      const last = pageRows[pageRows.length - 1];
+      const payload: ListCursorPayload = {
+        v: 1,
+        o: order,
+        c: last.created_at,
+        r: Number(toRowid(last.rowid)),
+      };
+      if (order === 'importance') {
+        payload.p = last.pinned === 1 ? 1 : 0;
+        payload.i = last.importance;
+      }
+      nextCursor = encodeListCursor(payload);
+    }
+    return { items, nextCursor, hasMore };
+  }
+
+  /**
+   * Streaming iteration over a scope in stable (created_at, rowid) order,
+   * one keyset page at a time. Memory stays bounded by `batchSize`
+   * regardless of collection size; rows inserted mid-iteration may or
+   * may not appear (each page is its own query).
+   */
+  *iterateMemories(scope: MemoryScope & { order?: ListOrder } = {}, batchSize = 500): Generator<Memory> {
+    validateBatchSize(batchSize);
+    let cursor: string | null = null;
+    for (;;) {
+      const page = this.listPageMemories(scope, { cursor, limit: batchSize });
+      yield* page.items;
+      if (!page.hasMore) return;
+      cursor = page.nextCursor;
+    }
+  }
+
+  /**
+   * Batched streaming version of `getAllWithEmbeddings`: yields pages of
+   * memories (rowid order) instead of materializing the whole set.
+   */
+  *iterateWithEmbeddings(filter?: Record<string, unknown>, batchSize = 500): Generator<Memory[]> {
+    validateBatchSize(batchSize);
+    const { clauses, params } = buildFilter(filter, 'm.');
+    const where = [`m.deprecated_at IS NULL`, ...clauses];
+    let afterRowid = 0;
+    for (;;) {
+      const rows = this.stmt(
+        `SELECT m.rowid AS rowid, ${MEMORY_COLUMNS.split(', ').map((c) => `m.${c}`).join(', ')}, m.embedding FROM ${this.t.memories} m WHERE ${[...where, 'm.rowid > ?'].join(' AND ')} ORDER BY m.rowid ASC LIMIT ?`,
+      ).all<MemoryRow>(...params, afterRowid, batchSize);
+      if (rows.length === 0) return;
+      const memories = this.attachTags(rows);
+      rows.forEach((row, i) => {
+        if (row.embedding) {
+          try {
+            memories[i].embedding = Array.from(decodeVector(row.embedding));
+          } catch {
+            /* leave undefined */
+          }
+        }
+      });
+      yield memories;
+      afterRowid = Number(toRowid(rows[rows.length - 1].rowid));
+      if (rows.length < batchSize) return;
+    }
   }
 
   /** Active memories carrying embeddings (consolidation candidate pool). */
@@ -845,6 +1007,11 @@ export class SQLiteStore {
 
   exportRows(options: { withEmbeddings?: boolean } = {}): ExportEntry[] {
     return this.query.exportRows(options);
+  }
+
+  /** Streaming `exportRows` (see QueryStore.iterateExportEntries). */
+  *iterateExportEntries(options: { withEmbeddings?: boolean; batchSize?: number } = {}): Generator<ExportEntry> {
+    yield* this.query.iterateExportEntries(options);
   }
 
   stats(): StoreStats {
