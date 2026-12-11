@@ -247,17 +247,19 @@ export class QueryStore {
   }
 
   /** Integrity snapshot for the dream `verify` phase. */
-  verifyCounts(): { activeMemories: number; vectorRows: number | null; chunkVectorRows: number | null } {
+  verifyCounts(): { activeMemories: number; vectorRows: number | null; quantizedVectorRows: number | null; chunkVectorRows: number | null } {
     const activeScope = this.scopeWhere({}, '');
     const activeWhere = activeScope.clauses.length > 0 ? `WHERE ${activeScope.clauses.join(' AND ')}` : '';
     const active = this.stmt(`SELECT COUNT(*) AS c FROM ${this.t.memories} ${activeWhere}`).get<{ c: number }>(...activeScope.params)?.c ?? 0;
     let vectorRows: number | null = null;
+    let quantizedVectorRows: number | null = null;
     let chunkVectorRows: number | null = null;
     if (this.vecLoaded()) {
       vectorRows = this.stmt(`SELECT COUNT(*) AS c FROM ${this.t.vec}`).get<{ c: number }>()?.c ?? 0;
+      quantizedVectorRows = this.stmt(`SELECT COUNT(*) AS c FROM ${this.t.vecQuantized}`).get<{ c: number }>()?.c ?? 0;
       chunkVectorRows = this.stmt(`SELECT COUNT(*) AS c FROM ${this.t.vecChunks}`).get<{ c: number }>()?.c ?? 0;
     }
-    return { activeMemories: active, vectorRows, chunkVectorRows };
+    return { activeMemories: active, vectorRows, quantizedVectorRows, chunkVectorRows };
   }
 
 }

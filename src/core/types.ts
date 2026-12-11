@@ -245,6 +245,17 @@ export interface RecallOptions {
   /** Keep only hits whose vector similarity is at least `strictMinScore` (default 0.5). */
   strict?: boolean;
   strictMinScore?: number;
+  /**
+   * Generate vector candidates from the int8-quantized shadow index and
+   * rescore them with exact float32 cosine (approximate candidate
+   * generation; returned distances are exact). Default false = exact
+   * vec0 search. Falls back to exact search when no quantized index is
+   * available. Recall@k vs exact is measured in
+   * `tests/quantized-recall.test.ts` and `docs/scaling.md`.
+   */
+  quantized?: boolean;
+  /** Candidate pool size before rescoring in quantized mode (default: max(limit*8, 256) at the store layer). */
+  quantizedCandidates?: number;
   /** Point-in-time recall: memories as they existed at this epoch-ms instant. */
   at?: number;
   /** Creation-time window (epoch ms, inclusive). */
@@ -553,6 +564,24 @@ export interface ConsolidateOptions {
   maxNeighbors?: number;
   /** Called when a cluster fails to consolidate; sources are kept intact. */
   onError?: (error: unknown) => void;
+  /** Streaming page size over the corpus (default: 500, max 10000). Memory stays bounded by this. */
+  batchSize?: number;
+  /** Called after each processed batch with cumulative counters. */
+  onProgress?: (progress: ConsolidateProgress) => void;
+  /** AbortSignal: cooperative cancellation between seeds; checkpoints (if enabled) are persisted before the AbortError propagates. */
+  signal?: AbortSignal;
+  /** Persist a resumable checkpoint under this job name after each batch; cleared on successful completion. */
+  checkpointJob?: string;
+  /** Start after the stored checkpoint for `checkpointJob` instead of from the beginning. */
+  resume?: boolean;
+}
+
+export interface ConsolidateProgress {
+  /** Seeds examined so far (including skipped summaries). */
+  processed: number;
+  clustersMerged: number;
+  memoriesRemoved: number;
+  memoriesAdded: number;
 }
 
 export interface ConsolidateResult {

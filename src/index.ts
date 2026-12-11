@@ -63,6 +63,7 @@ export type {
   CaptureStatus,
   CaptureTurnInput,
   ConsolidateOptions,
+  ConsolidateProgress,
   ConsolidateResult,
   DoctorCheck,
   DoctorReport,

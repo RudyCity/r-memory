@@ -159,12 +159,20 @@ for (const count of counts) {
       await mem.search(q.split(' ').slice(0, 3).join(' '), { limit: 5 });
       searchTimes.push(performance.now() - t0);
     }
+    const quantizedSupported = typeof store.queryVectorQuantized === 'function';
+    const quantizedTimes = [];
+    if (quantizedSupported) {
+      for (const q of queries) {
+        quantizedTimes.push(await timeIt(() => mem.recall({ query: q, limit: 5, strategy: 'vector', quantized: true })));
+      }
+    }
     const r = stats(recallTimes);
     const v = stats(vectorTimes);
     const s = stats(searchTimes);
+    const qz = quantizedTimes.length ? stats(quantizedTimes) : null;
     const perSec = Math.round(count / (insertMs / 1000));
     console.log(
-      `${count} | ${perSec} | ${r.avg.toFixed(2)} | ${r.p95.toFixed(2)} | ${v.avg.toFixed(2)} | ${s.avg.toFixed(2)}`,
+      `${count} | ${perSec} | ${r.avg.toFixed(2)} | ${r.p95.toFixed(2)} | ${v.avg.toFixed(2)} | ${s.avg.toFixed(2)}${qz ? ` | quantized avg ${qz.avg.toFixed(2)} p95 ${qz.p95.toFixed(2)}` : ''}`,
     );
 
     // Deep-offset list pages (1000/page) at growing depths.

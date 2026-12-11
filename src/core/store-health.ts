@@ -9,7 +9,7 @@
 
 import type { DoctorCheck, DoctorReport, RepairReport, VerifyReport } from './types.js';
 import type { PreparedStatement, SqliteDriver } from '../database/driver.js';
-import { backfillVecIndex, schemaVersionOf, type StoreTables } from './store-schema.js';
+import { backfillQuantizedIndex, backfillVecIndex, schemaVersionOf, type StoreTables } from './store-schema.js';
 
 interface IndexCounts {
   vectorRows: number | null;
@@ -64,7 +64,10 @@ export class HealthStore {
     }
     const vectorRows = this.count(`SELECT COUNT(*) AS c FROM ${t.vec}`);
     const chunkVectorRows = this.count(`SELECT COUNT(*) AS c FROM ${t.vecChunks}`);
-    const orphanVectorRows = this.count(`SELECT COUNT(*) AS c FROM ${t.vec} v LEFT JOIN ${t.memories} m ON m.rowid = v.rowid WHERE m.rowid IS NULL`);
+    // Quantized shadow orphans count as vector orphans for doctor/repair purposes.
+    const orphanVectorRows =
+      this.count(`SELECT COUNT(*) AS c FROM ${t.vec} v LEFT JOIN ${t.memories} m ON m.rowid = v.rowid WHERE m.rowid IS NULL`)
+      + this.count(`SELECT COUNT(*) AS c FROM ${t.vecQuantized} v LEFT JOIN ${t.memories} m ON m.rowid = v.rowid WHERE m.rowid IS NULL`);
     const orphanChunkVectorRows = this.count(`SELECT COUNT(*) AS c FROM ${t.vecChunks} v LEFT JOIN ${t.chunks} c ON c.rowid = v.rowid WHERE c.rowid IS NULL`);
     const missingVectorRows = this.count(
       `SELECT COUNT(*) AS c FROM ${t.memories} m LEFT JOIN ${t.vec} v ON v.rowid = m.rowid WHERE m.embedding IS NOT NULL AND v.rowid IS NULL`,
@@ -217,10 +220,13 @@ export class HealthStore {
       if (this.vecLoaded()) {
         orphanVectorRowsRemoved =
           this.stmt(`DELETE FROM ${t.vec} WHERE rowid NOT IN (SELECT rowid FROM ${t.memories})`).run() as number;
+        orphanVectorRowsRemoved +=
+          this.stmt(`DELETE FROM ${t.vecQuantized} WHERE rowid NOT IN (SELECT rowid FROM ${t.memories})`).run() as number;
         orphanChunkVectorRowsRemoved =
           this.stmt(`DELETE FROM ${t.vecChunks} WHERE rowid NOT IN (SELECT rowid FROM ${t.chunks})`).run() as number;
         backfillVecIndex(this.db, t.memories, t.vec);
         backfillVecIndex(this.db, t.chunks, t.vecChunks);
+        backfillQuantizedIndex(this.db, t);
       }
       this.db.exec(`INSERT INTO ${t.fts}(${t.fts}) VALUES('rebuild')`);
       this.db.exec(`INSERT INTO ${t.chunksFts}(${t.chunksFts}) VALUES('rebuild')`);

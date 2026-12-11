@@ -125,9 +125,11 @@ function cacheKeyFor(
   limit: number,
   query: string | Buffer | Uint8Array,
   scope: MemoryScope,
+  quantizedMode = '',
 ): string {
   const material = [
     strategy,
+    quantizedMode,
     String(limit),
     queryKeyMaterial(query),
     stableStringify({
@@ -186,7 +188,8 @@ export async function executeRecall(deps: RecallDeps, options: RecallOptions): P
   const needsVector = strategy !== 'fts5';
   const needsLexical = strategy !== 'vector' && isTextQuery;
   if (deps.getDataVersion) deps.cache.syncDataVersion(deps.getDataVersion());
-  const key = cacheKeyFor(strategy, totalWanted, options.query, scope);
+  const quantizedMode = options.quantized === true ? `quantized:${options.quantizedCandidates ?? 'default'}` : '';
+  const key = cacheKeyFor(strategy, totalWanted, options.query, scope, quantizedMode);
 
   let candidateSet = deps.cache.get(key);
   if (!candidateSet) {
@@ -196,7 +199,11 @@ export async function executeRecall(deps: RecallDeps, options: RecallOptions): P
         ? await deps.provider.embedText(options.query as string, 'query')
         : await deps.provider.embedImage(options.query as Buffer | Uint8Array);
     }
-    const vectorHits: CachedHit[] = needsVector && queryEmbedding ? deps.store.queryVector(queryEmbedding, candidateLimit, scope).map(toCachedHit) : [];
+    const vectorHits: CachedHit[] = needsVector && queryEmbedding
+      ? (options.quantized === true
+          ? deps.store.queryVectorQuantized(queryEmbedding, candidateLimit, scope, { candidateK: options.quantizedCandidates })
+          : deps.store.queryVector(queryEmbedding, candidateLimit, scope)).map(toCachedHit)
+      : [];
     const lexicalHits: CachedHit[] = needsLexical ? deps.store.queryLexical(options.query as string, candidateLimit, scope, 'and').map(toCachedHit) : [];
     candidateSet = { vectorHits, lexicalHits };
     deps.cache.set(key, candidateSet);

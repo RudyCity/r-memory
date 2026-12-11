@@ -95,12 +95,34 @@ function assertLimit(limit: number): void {
 }
 
 
+  function maintenanceAbortError(job: string): Error {
+    const error = new Error(`${job} aborted`);
+    error.name = 'AbortError';
+    return error;
+  }
+
   /**
    * Clusters overlapping memories and merges each cluster via the
    * summarizer. The summary is stored before its sources are deleted, so
    * a summarizer/embedding failure never loses data. Sources get a
    * `derived_from` edge to the summary and a `consolidated` timeline
    * event before removal.
+   *
+   * Streaming (WS5): seeds are paged through the corpus in rowid order
+   * (`batchSize` at a time) instead of materializing every embedding;
+   * per-seed clustering is one top-k vector query (O(N*k)), with k
+   * widened by the count of already-skipped hits (visited this batch or
+   * summaries created by this run). Deleted sources never reappear in
+   * later pages; summaries are skipped via their `_isConsolidated` flag,
+   * preserving the old snapshot semantics. A failed vector query marks
+   * the seed visited for the rest of its batch (previously a full scan
+   * fallback over the in-memory snapshot).
+   *
+   * With `checkpointJob` set, the last completed rowid is persisted after
+   * every batch (cleared on success) and an abort persists it before
+   * throwing; `resume: true` continues after it. Reprocessing at most
+   * one interrupted batch is idempotent: merged sources are already
+   * deleted and summaries are skipped.
    */
   export async function consolidateMemories(deps: EngineDeps, summarizer: (texts: string[]) => Promise<string>, options: ConsolidateOptions = {}): Promise<ConsolidateResult> {
     const result: ConsolidateResult = { clustersMerged: 0, memoriesRemoved: 0, memoriesAdded: 0 };
@@ -108,85 +130,132 @@ function assertLimit(limit: number): void {
     if (!Number.isFinite(threshold) || threshold < 0) throw new RangeError('threshold must be a finite number >= 0');
     const maxNeighbors = options.maxNeighbors ?? 30;
     assertLimit(maxNeighbors);
+    const batchSize = options.batchSize ?? 500;
+    assertLimit(batchSize);
     const onError = options.onError ?? ((error: unknown) => console.error('Error consolidating cluster:', error));
-
-    const dimensions = deps.provider.dimensions;
-    const items = deps.store
-      .getAllWithEmbeddings(options.filter)
-      .filter((m): m is Memory & { embedding: number[] } => m.embedding !== undefined && m.embedding.length === dimensions)
-      .map((m) => ({ memory: m, vector: normalizeVector(m.embedding as number[]) }));
-    if (items.length <= 1) return result;
-
-    const visited = new Set<string>();
-    const byId = new Map(items.map((item) => [item.memory.id, item]));
-
-    // Top-k clustering: one vector query per seed (O(N*k)) instead of a
-    // pairwise scan (O(N^2)). Any memory within the distance threshold is
-    // by definition among the seed's nearest neighbours, so widening k by
-    // the visited count keeps results equivalent in the common case; a
-    // scan fallback covers store failures.
-    const clusterForSeed = (seed: (typeof items)[number]): Array<{ memory: Memory; distance: number }> => {
-      const cluster: Array<{ memory: Memory; distance: number }> = [{ memory: seed.memory, distance: 0 }];
-      try {
-        const k = Math.min(items.length, maxNeighbors + visited.size + 1);
-        const hits = deps.store.queryVector(seed.vector, k, options.filter ? { filter: options.filter } : {});
-        for (const hit of hits) {
-          if (hit.memory.id === seed.memory.id || visited.has(hit.memory.id)) continue;
-          const candidate = byId.get(hit.memory.id);
-          if (!candidate) continue;
-          const distance = cosineDistance(seed.vector, candidate.vector);
-          if (distance <= threshold) cluster.push({ memory: candidate.memory, distance });
-        }
-      } catch {
-        for (const candidate of items) {
-          if (candidate.memory.id === seed.memory.id || visited.has(candidate.memory.id)) continue;
-          const distance = cosineDistance(seed.vector, candidate.vector);
-          if (distance <= threshold) cluster.push({ memory: candidate.memory, distance });
-        }
-      }
-      return cluster;
+    const jobName = options.checkpointJob;
+    const persistCheckpoint = (rowid: number) => {
+      if (jobName !== undefined) deps.store.setMaintenanceCheckpoint(jobName, rowid);
     };
 
-    for (let i = 0; i < items.length; i++) {
-      const seed = items[i];
-      if (visited.has(seed.memory.id)) continue;
-
-      const cluster = clusterForSeed(seed);
-
-      const limited = cluster.sort((x, y) => x.distance - y.distance).slice(0, maxNeighbors);
-      if (limited.length <= 1) {
-        visited.add(seed.memory.id);
-        continue;
-      }
-
-      const clusterMemories = limited.map((m) => m.memory);
-      try {
-        const summary = await summarizer(clusterMemories.map((m) => m.content));
-        const mergedMetadata: Record<string, unknown> = {};
-        for (const member of clusterMemories) Object.assign(mergedMetadata, member.metadata);
-        delete mergedMetadata._parentId;
-        delete mergedMetadata._documentId;
-        mergedMetadata._isConsolidated = true;
-        mergedMetadata._consolidatedCount = clusterMemories.length;
-        mergedMetadata._sourceIds = clusterMemories.map((m) => m.id);
-
-        const summaryId = await deps.remember({ id: randomUUID(), content: summary, metadata: mergedMetadata });
-        result.memoriesAdded += 1;
-
-        for (const member of clusterMemories) {
-          visited.add(member.id);
-          deps.store.addEdge(summaryId, member.id, 'derived_from');
-          deps.store.appendTimeline(member.id, 'consolidated', { replacedBy: summaryId });
-          deps.store.deleteMemory(member.id);
-          result.memoriesRemoved += 1;
-        }
-        result.clustersMerged += 1;
-      } catch (error) {
-        clusterMemories.forEach((m) => visited.add(m.id));
-        onError(error);
-      }
+    const scope = options.filter ? { filter: options.filter } : {};
+    const totalAtStart = deps.store.countMemories(scope);
+    if (totalAtStart <= 1) {
+      if (jobName !== undefined) deps.store.clearMaintenanceCheckpoint(jobName);
+      return result;
     }
 
+    const dimensions = deps.provider.dimensions;
+    let afterRowid = 0;
+    if (jobName !== undefined && options.resume === true) {
+      afterRowid = deps.store.getMaintenanceCheckpoint(jobName) ?? 0;
+    }
+    let lastCompletedRowid = afterRowid;
+    const throwIfAborted = () => {
+      if (options.signal?.aborted) {
+        persistCheckpoint(lastCompletedRowid);
+        throw maintenanceAbortError('Consolidate');
+      }
+    };
+
+    let processed = 0;
+    let skippedHits = 0;
+    let batchRowids: number[] = [];
+    for (const batch of deps.store.iterateWithEmbeddings(options.filter, batchSize, {
+      afterRowid,
+      onRowids: (rowids) => {
+        batchRowids = rowids;
+      },
+    })) {
+      throwIfAborted();
+      // Batch-local visited: sources deleted by a merge never reappear in
+      // later pages (live queries), summaries are skipped by flag.
+      const visited = new Set<string>();
+      for (let i = 0; i < batch.length; i++) {
+        throwIfAborted();
+        const memory = batch[i];
+        const rowid = batchRowids[i] ?? lastCompletedRowid;
+        processed++;
+        if (memory.metadata._isConsolidated === true) {
+          skippedHits++;
+          lastCompletedRowid = rowid;
+          continue;
+        }
+        if (visited.has(memory.id)) {
+          lastCompletedRowid = rowid;
+          continue;
+        }
+        if (!memory.embedding || memory.embedding.length !== dimensions) {
+          lastCompletedRowid = rowid;
+          continue;
+        }
+        const seedVector = normalizeVector(memory.embedding);
+
+        const cluster: Array<{ memory: Memory; distance: number }> = [{ memory, distance: 0 }];
+        let queryFailed = false;
+        try {
+          const k = Math.min(totalAtStart, maxNeighbors + skippedHits + 1);
+          const hits = deps.store.queryVector(seedVector, k, scope);
+          for (const hit of hits) {
+            const hitId = hit.memory.id;
+            if (hitId === memory.id || visited.has(hitId)) continue;
+            if (hit.memory.metadata._isConsolidated === true) {
+              skippedHits++;
+              continue;
+            }
+            if (hit.distance <= threshold) cluster.push({ memory: hit.memory, distance: hit.distance });
+          }
+        } catch (error) {
+          queryFailed = true;
+          onError(error);
+        }
+        if (queryFailed) {
+          visited.add(memory.id);
+          lastCompletedRowid = rowid;
+          continue;
+        }
+
+        const limited = cluster.sort((x, y) => x.distance - y.distance).slice(0, maxNeighbors);
+        if (limited.length <= 1) {
+          visited.add(memory.id);
+          lastCompletedRowid = rowid;
+          continue;
+        }
+
+        const clusterMemories = limited.map((m) => m.memory);
+        try {
+          const summary = await summarizer(clusterMemories.map((m) => m.content));
+          const mergedMetadata: Record<string, unknown> = {};
+          for (const member of clusterMemories) Object.assign(mergedMetadata, member.metadata);
+          delete mergedMetadata._parentId;
+          delete mergedMetadata._documentId;
+          mergedMetadata._isConsolidated = true;
+          mergedMetadata._consolidatedCount = clusterMemories.length;
+          mergedMetadata._sourceIds = clusterMemories.map((m) => m.id);
+
+          const summaryId = await deps.remember({ id: randomUUID(), content: summary, metadata: mergedMetadata });
+          result.memoriesAdded += 1;
+
+          for (const member of clusterMemories) {
+            visited.add(member.id);
+            deps.store.addEdge(summaryId, member.id, 'derived_from');
+            deps.store.appendTimeline(member.id, 'consolidated', { replacedBy: summaryId });
+            deps.store.deleteMemory(member.id);
+            result.memoriesRemoved += 1;
+          }
+          result.clustersMerged += 1;
+        } catch (error) {
+          clusterMemories.forEach((m) => visited.add(m.id));
+          onError(error);
+        }
+        lastCompletedRowid = rowid;
+      }
+      afterRowid = batchRowids[batchRowids.length - 1] ?? afterRowid;
+      persistCheckpoint(lastCompletedRowid);
+      options.onProgress?.({ processed, ...result });
+    }
+
+    if (jobName !== undefined) deps.store.clearMaintenanceCheckpoint(jobName);
     return result;
   }
 
@@ -203,20 +272,34 @@ function assertLimit(limit: number): void {
     if (!Number.isFinite(threshold) || threshold < 0 || threshold > 1) {
       throw new RangeError('importanceThreshold must be between 0 and 1');
     }
-    const candidates = store.listMemories({ limit: MAX_LIMIT });
-    const counts = store.edgeCounts(candidates.map((m) => m.id));
     const now = Date.now();
     const infos: OrphanInfo[] = [];
-    for (const memory of candidates) {
-      const degree = counts.get(memory.id);
-      if (!degree || degree.incoming + degree.outgoing > 0) continue;
-      if (memory.pinned || memory.importance >= threshold) continue;
-      const ageDays = Math.max(0, (now - memory.createdAt) / 86_400_000);
-      const ageFactor = Math.min(1, ageDays / 30 + 0.25);
-      const score = Math.min(1, Math.max(0, (1 - memory.importance) * ageFactor));
-      const reasons = ['no edges', 'low importance', 'unpinned'];
-      infos.push({ memory, score, reasons });
+    let batch: Memory[] = [];
+    const flushBatch = () => {
+      if (batch.length === 0) return;
+      const counts = store.edgeCounts(batch.map((m) => m.id));
+      for (const memory of batch) {
+        const degree = counts.get(memory.id);
+        if (!degree || degree.incoming + degree.outgoing > 0) continue;
+        if (memory.pinned || memory.importance >= threshold) continue;
+        const ageDays = Math.max(0, (now - memory.createdAt) / 86_400_000);
+        const ageFactor = Math.min(1, ageDays / 30 + 0.25);
+        const score = Math.min(1, Math.max(0, (1 - memory.importance) * ageFactor));
+        const reasons = ['no edges', 'low importance', 'unpinned'];
+        infos.push({ memory, score, reasons });
+      }
+      batch = [];
+      // Bounded retention: keep only the current top-`limit` between batches.
+      if (infos.length > limit * 4) {
+        infos.sort((a, b) => b.score - a.score);
+        infos.length = limit;
+      }
+    };
+    for (const memory of store.iterateMemories({}, 500)) {
+      batch.push(memory);
+      if (batch.length >= 500) flushBatch();
     }
+    flushBatch();
     infos.sort((a, b) => b.score - a.score);
     return infos.slice(0, limit);
   }
@@ -229,16 +312,17 @@ function assertLimit(limit: number): void {
     const ttlDays = options.deprecatedTtlDays ?? 30;
     if (!Number.isFinite(ttlDays) || ttlDays < 0) throw new RangeError('deprecatedTtlDays must be a finite number >= 0');
     const cutoff = Date.now() - ttlDays * 86_400_000;
-    const victims = store
-      .listMemories({ includeDeprecated: true, limit: MAX_LIMIT })
-      .filter((m) => m.deprecatedAt !== null && m.deprecatedAt <= cutoff)
-      .map((m) => m.id);
-    if (options.dryRun === true) return { deleted: 0, ids: victims };
-    for (const id of victims) {
-      store.appendTimeline(id, 'forgot', { reason: 'prune', hard: true });
-      store.deleteMemory(id);
+    const dryRun = options.dryRun === true;
+    const ids: string[] = [];
+    for (const memory of store.iterateMemories({ includeDeprecated: true }, 500)) {
+      if (memory.deprecatedAt === null || memory.deprecatedAt > cutoff) continue;
+      ids.push(memory.id);
+      if (!dryRun) {
+        store.appendTimeline(memory.id, 'forgot', { reason: 'prune', hard: true });
+        store.deleteMemory(memory.id);
+      }
     }
-    return { deleted: victims.length, ids: victims };
+    return { deleted: dryRun ? 0 : ids.length, ids };
   }
 
   /**
@@ -262,12 +346,13 @@ function assertLimit(limit: number): void {
     };
 
     runPhase('lint', () => {
-      const all = store.listMemories({ limit: MAX_LIMIT });
+      let checked = 0;
       let issues = 0;
-      for (const memory of all) {
+      for (const memory of store.iterateMemories({}, 500)) {
+        checked++;
         if (memory.content.trim().length < 3 || memory.importance < 0 || memory.importance > 1) issues++;
       }
-      return { checked: all.length, issues };
+      return { checked, issues };
     });
 
     runPhase('backlinks', () => {
@@ -348,16 +433,20 @@ function assertLimit(limit: number): void {
     }
 
     const dimensions = store.dimensions;
-    const items = store
-      .getAllWithEmbeddings()
-      .filter((m) => m.embedding !== undefined && m.embedding.length === dimensions)
-      .slice(0, maxMemories)
-      .map((m) => ({
-        memory: m,
-        vector: normalizeVector(m.embedding as number[]),
-        tags: new Set(m.tags.map((t) => t.toLowerCase())),
-        tokens: tokenSet(m.content),
-      }));
+    const items: Array<{ memory: Memory; vector: number[]; tags: Set<string>; tokens: Set<string> }> = [];
+    for (const batch of store.iterateWithEmbeddings(undefined, 500)) {
+      for (const m of batch) {
+        if (m.embedding === undefined || m.embedding.length !== dimensions) continue;
+        items.push({
+          memory: m,
+          vector: normalizeVector(m.embedding),
+          tags: new Set(m.tags.map((t) => t.toLowerCase())),
+          tokens: tokenSet(m.content),
+        });
+        if (items.length >= maxMemories) break;
+      }
+      if (items.length >= maxMemories) break;
+    }
 
     const pairs: ContradictionPair[] = [];
     for (let i = 0; i < items.length; i++) {
@@ -379,20 +468,31 @@ function assertLimit(limit: number): void {
 
   /** Recomputes every active memory's importance from current signals. */
   export function recomputeImportanceOf(store: SQLiteStore, now: number = Date.now()): { updated: number; considered: number } {
-    const memories = store.listMemories({ limit: MAX_LIMIT });
-    const counts = store.edgeCounts(memories.map((m) => m.id));
     let updated = 0;
-    for (const memory of memories) {
-      const degree = counts.get(memory.id);
-      const relationCount = degree ? degree.incoming + degree.outgoing : 0;
-      const next = recomputedImportance(memory, relationCount, now);
-      if (Math.abs(next - memory.importance) > 1e-9) {
-        store.updateMemory(memory.id, { importance: next });
-        store.appendTimeline(memory.id, 'importance_recomputed', { from: memory.importance, to: next });
-        updated++;
+    let considered = 0;
+    let batch: Memory[] = [];
+    const flushBatch = () => {
+      if (batch.length === 0) return;
+      const counts = store.edgeCounts(batch.map((m) => m.id));
+      for (const memory of batch) {
+        considered++;
+        const degree = counts.get(memory.id);
+        const relationCount = degree ? degree.incoming + degree.outgoing : 0;
+        const next = recomputedImportance(memory, relationCount, now);
+        if (Math.abs(next - memory.importance) > 1e-9) {
+          store.updateMemory(memory.id, { importance: next });
+          store.appendTimeline(memory.id, 'importance_recomputed', { from: memory.importance, to: next });
+          updated++;
+        }
       }
+      batch = [];
+    };
+    for (const memory of store.iterateMemories({}, 500)) {
+      batch.push(memory);
+      if (batch.length >= 500) flushBatch();
     }
-    return { updated, considered: memories.length };
+    flushBatch();
+    return { updated, considered };
   }
 
   function resolveAgingOptions(options: AgingOptions): Required<AgingOptions> {
@@ -414,22 +514,28 @@ function assertLimit(limit: number): void {
   export function agingPreviewOf(store: SQLiteStore, options: AgingOptions = {}, now: number = Date.now()): AgingPreview {
     const resolved = resolveAgingOptions(options);
     const cutoff = now - resolved.maxAgeDays * 86_400_000;
-    const active = store.listMemories({ limit: MAX_LIMIT });
-    const candidates = active
-      .filter(
-        (m) =>
-          !m.pinned &&
-          m.createdAt < cutoff &&
-          accessSignal(m.accessCount, m.recallCount) <= resolved.maxAccessCount,
-      )
-      .sort((a, b) => a.createdAt - b.createdAt);
-    const rawCap = Math.round((active.length * resolved.maxDeprecatePercent) / 100);
-    const cap = Math.min(
+    // Streaming equivalent of filter+sort-oldest+slice: the cap depends
+    // only on the active count (known upfront), candidates are collected
+    // oldest-first up to a provisional cap, and the rest are just counted.
+    const activeCount = store.countMemories({});
+    const rawCap = Math.round((activeCount * resolved.maxDeprecatePercent) / 100);
+    const provisionalCap = Math.min(
       resolved.maxDeprecatePerCycle,
-      Math.max(candidates.length === 0 ? 0 : resolved.minDeprecatePerCycle, rawCap),
-      Math.max(candidates.length, 0),
+      Math.max(resolved.minDeprecatePerCycle, rawCap),
     );
-    return { candidates: candidates.slice(0, cap), totalCandidates: candidates.length, cap };
+    const candidates: Memory[] = [];
+    let totalCandidates = 0;
+    for (const memory of store.iterateMemories({ order: 'oldest' }, 500)) {
+      if (
+        memory.pinned ||
+        memory.createdAt >= cutoff ||
+        accessSignal(memory.accessCount, memory.recallCount) > resolved.maxAccessCount
+      ) continue;
+      totalCandidates++;
+      if (candidates.length < provisionalCap) candidates.push(memory);
+    }
+    const cap = totalCandidates === 0 ? 0 : Math.min(provisionalCap, totalCandidates);
+    return { candidates: candidates.slice(0, cap), totalCandidates, cap };
   }
 
   /** Soft-deprecates the capped aging candidate set. */
@@ -451,11 +557,13 @@ function assertLimit(limit: number): void {
     const repaired = deps.store.repairIndexes();
     let reembedded = 0;
     if (options.reembedMissing === true) {
-      const missing = deps.store.getAllWithEmbeddings().filter((m) => m.embedding === undefined);
-      for (const memory of missing) {
-        const embedding = await deps.provider.embedText(memory.content, 'passage');
-        deps.store.updateMemory(memory.id, { embedding });
-        reembedded++;
+      for (const batch of deps.store.iterateWithEmbeddings(undefined, 500)) {
+        for (const memory of batch) {
+          if (memory.embedding !== undefined) continue;
+          const embedding = await deps.provider.embedText(memory.content, 'passage');
+          deps.store.updateMemory(memory.id, { embedding });
+          reembedded++;
+        }
       }
     }
     return { ...repaired, reembedded };
@@ -467,37 +575,47 @@ function assertLimit(limit: number): void {
   export function buildRoomSummary(store: SQLiteStore, slug: string): RoomSummary {
     const room = store.getRoom(slug);
     if (!room) throw new Error(`Room not found: ${slug}`);
-    const memories = store.listMemories({ room: slug, limit: MAX_LIMIT });
 
+    // Streaming single pass (recent order): counts for everything, but
+    // only the first 20 previews per type are retained — the same items
+    // the old list-then-filter produced.
     const tagCountsMap = new Map<string, number>();
     const typeCounts: Record<string, number> = {};
     const authors = new Set<string>();
-    for (const memory of memories) {
+    const previewsByType = new Map<string, Memory[]>();
+    let memoryCount = 0;
+    for (const memory of store.iterateMemories({ room: slug }, 500)) {
+      memoryCount++;
       for (const tag of memory.tags) tagCountsMap.set(tag, (tagCountsMap.get(tag) ?? 0) + 1);
       typeCounts[memory.memoryType] = (typeCounts[memory.memoryType] ?? 0) + 1;
       if (memory.author) authors.add(memory.author);
+      const previews = previewsByType.get(memory.memoryType) ?? [];
+      if (previews.length < 20) {
+        previews.push(memory);
+        previewsByType.set(memory.memoryType, previews);
+      }
     }
     const tagCounts = [...tagCountsMap.entries()]
       .map(([tag, count]) => ({ tag, count }))
       .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag))
       .slice(0, 10);
 
-    const lines: string[] = [`Room ${room.slug} - ${room.title}`, `${memories.length} active memories`];
+    const lines: string[] = [`Room ${room.slug} - ${room.title}`, `${memoryCount} active memories`];
     if (tagCounts.length > 0) lines.push(`Top tags: ${tagCounts.map((t) => `${t.tag} (${t.count})`).join(', ')}`);
     for (const type of ROOM_TYPE_ORDER) {
-      const group = memories.filter((m) => m.memoryType === type);
-      if (group.length === 0) continue;
-      lines.push('', `${type[0].toUpperCase()}${type.slice(1)} (${group.length}):`);
-      for (const memory of group.slice(0, 20)) {
+      const groupCount = typeCounts[type] ?? 0;
+      if (groupCount === 0) continue;
+      lines.push('', `${type[0].toUpperCase()}${type.slice(1)} (${groupCount}):`);
+      for (const memory of previewsByType.get(type) ?? []) {
         const date = new Date(memory.createdAt).toISOString().slice(0, 10);
         const preview = memory.content.length > 200 ? `${memory.content.slice(0, 197)}...` : memory.content;
         lines.push(`- [${date}] ${preview}`);
       }
-      if (group.length > 20) lines.push(`- ... and ${group.length - 20} more`);
+      if (groupCount > 20) lines.push(`- ... and ${groupCount - 20} more`);
     }
     return {
       room,
-      memoryCount: memories.length,
+      memoryCount,
       tagCounts,
       typeCounts,
       authors: [...authors].sort(),
@@ -615,35 +733,41 @@ function assertLimit(limit: number): void {
    * imported with auto-linking disabled. Returns edges added.
    */
   export function autoLinkSimilarOf(deps: EngineDeps): { edgesAdded: number; considered: number } {
-    const items = deps.store.getAllWithEmbeddings();
     let edgesAdded = 0;
+    let considered = 0;
     const existing = new Set(
       deps.store.listAllEdges(MAX_LIMIT).map((e) => `${e.sourceId}|${e.targetId}|${e.relation}`),
     );
-    for (const memory of items) {
-      if (!memory.embedding) continue;
-      const neighbours = deps.store.queryVector(memory.embedding, 21, {});
-      for (const hit of neighbours) {
-        if (hit.memory.id === memory.id || hit.similarity === undefined) continue;
-        const relation = hit.similarity >= DUPLICATE_THRESHOLD ? 'possible_duplicate' : hit.similarity >= SIMILAR_THRESHOLD ? 'similar_to' : null;
-        if (!relation) continue;
-        const key = `${memory.id}|${hit.memory.id}|${relation}`;
-        if (!existing.has(key)) {
-          deps.store.addEdge(memory.id, hit.memory.id, relation);
-          existing.add(key);
-          edgesAdded++;
+    for (const batch of deps.store.iterateWithEmbeddings(undefined, 500)) {
+      considered += batch.length;
+      for (const memory of batch) {
+        if (!memory.embedding) continue;
+        const neighbours = deps.store.queryVector(memory.embedding, 21, {});
+        for (const hit of neighbours) {
+          if (hit.memory.id === memory.id || hit.similarity === undefined) continue;
+          const relation = hit.similarity >= DUPLICATE_THRESHOLD ? 'possible_duplicate' : hit.similarity >= SIMILAR_THRESHOLD ? 'similar_to' : null;
+          if (!relation) continue;
+          const key = `${memory.id}|${hit.memory.id}|${relation}`;
+          if (!existing.has(key)) {
+            deps.store.addEdge(memory.id, hit.memory.id, relation);
+            existing.add(key);
+            edgesAdded++;
+          }
         }
       }
     }
-    return { edgesAdded, considered: items.length };
+    return { edgesAdded, considered };
   }
 
   /** Soft-deletes (or hard-erases with `hard: true`) every active memory carrying a tag. */
   export function forgetByTagOf(deps: BulkDeps, tag: string, options: BulkForgetOptions = {}): BulkForgetResult {
     const cleaned = validateTags([tag]);
     if (cleaned.length === 0) throw new TypeError('tag must not be empty');
-    const ids = deps.store.listMemories({ tags: cleaned, limit: MAX_LIMIT }).map((m) => m.id);
-    for (const id of ids) deps.forget(id, options);
+    const ids: string[] = [];
+    for (const memory of deps.store.iterateMemories({ tags: cleaned }, 500)) {
+      ids.push(memory.id);
+      deps.forget(memory.id, options);
+    }
     return { forgotten: ids.length, ids };
   }
 
@@ -662,8 +786,11 @@ function assertLimit(limit: number): void {
 
   /** Soft-deletes (or hard-erases) every active memory. */
   export function forgetAllOf(deps: BulkDeps, options: BulkForgetOptions = {}): BulkForgetResult {
-    const ids = deps.store.listMemories({ limit: MAX_LIMIT }).map((m) => m.id);
-    for (const id of ids) deps.forget(id, options);
+    const ids: string[] = [];
+    for (const memory of deps.store.iterateMemories({}, 500)) {
+      ids.push(memory.id);
+      deps.forget(memory.id, options);
+    }
     return { forgotten: ids.length, ids };
   }
 
