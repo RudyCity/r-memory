@@ -42,8 +42,8 @@ const bool = { type: 'boolean' };
 const strArr = { type: 'array', items: { type: 'string' } };
 
 export const TOOLS: ToolDef[] = [
-  { name: 'remember', description: 'Store a long-term memory', inputSchema: { type: 'object', properties: { content: str, tags: strArr, type: str, room: str, author: str, pinned: bool, importance: num }, required: ['content'] } },
-  { name: 'recall', description: 'Recall memories by meaning and keyword (fusion ranking)', readOnly: true, inputSchema: { type: 'object', properties: { query: str, limit: num, strategy: str, room: str, tags: strArr, explain: bool, relatedDepth: num }, required: ['query'] } },
+  { name: 'remember', description: 'Store a long-term memory', inputSchema: { type: 'object', properties: { content: str, tags: strArr, type: str, room: str, author: str, pinned: bool, importance: num, entities: strArr, category: str, deferEmbed: bool }, required: ['content'] } },
+  { name: 'recall', description: 'Recall memories by meaning and keyword (fusion ranking)', readOnly: true, inputSchema: { type: 'object', properties: { query: str, limit: num, strategy: str, room: str, tags: strArr, explain: bool, relatedDepth: num, minTrust: num, entities: strArr, category: str, enrich: bool }, required: ['query'] } },
   { name: 'search', description: 'Keyword-only search over memory content, tags, and types', readOnly: true, inputSchema: { type: 'object', properties: { query: str, limit: num }, required: ['query'] } },
   { name: 'list', description: 'List active memories', readOnly: true, inputSchema: { type: 'object', properties: { limit: num, offset: num, room: str } } },
   { name: 'get', description: 'Fetch one memory by id', readOnly: true, inputSchema: { type: 'object', properties: { id: str }, required: ['id'] } },
@@ -56,6 +56,34 @@ export const TOOLS: ToolDef[] = [
   { name: 'room_recall', description: 'Recall within one room', readOnly: true, inputSchema: { type: 'object', properties: { slug: str, query: str, limit: num }, required: ['slug', 'query'] } },
   { name: 'doc_search', description: 'Search document chunks semantically and by keyword', readOnly: true, inputSchema: { type: 'object', properties: { query: str, limit: num }, required: ['query'] } },
   { name: 'doctor', description: 'Store health report', readOnly: true, inputSchema: { type: 'object', properties: {} } },
+  { name: 'verify', description: 'Strict store verification (index sync, orphans, integrity)', readOnly: true, inputSchema: { type: 'object', properties: {} } },
+  { name: 'repair', description: 'Rebuild derivative indexes; optionally re-embed missing embeddings', inputSchema: { type: 'object', properties: { reembedMissing: bool } } },
+  { name: 'capture', description: 'Queue a raw conversation turn for later extraction (no embedding, no LLM)', inputSchema: { type: 'object', properties: { content: str, sessionId: str, role: str, source: str }, required: ['content'] } },
+  { name: 'capture_status', description: 'Capture queue counters by status', readOnly: true, inputSchema: { type: 'object', properties: {} } },
+  { name: 'extract_run', description: 'Extract queued turns into memories under a budget', inputSchema: { type: 'object', properties: { budget: num, maxAttempts: num } } },
+  { name: 'dream', description: 'Run the maintenance pipeline (lint, backlinks, dedup, contradictions, orphans, compact, verify)', inputSchema: { type: 'object', properties: {} } },
+  { name: 'prune', description: 'Hard-delete soft-deleted memories past their TTL', inputSchema: { type: 'object', properties: { deprecatedTtlDays: num, dryRun: bool } } },
+  { name: 'lifecycle_cycle', description: 'Run one aging + TTL prune lifecycle cycle', inputSchema: { type: 'object', properties: {} } },
+  { name: 'lifecycle_status', description: 'Active vs deprecated memory counts', readOnly: true, inputSchema: { type: 'object', properties: {} } },
+  { name: 'neighbors', description: 'Graph neighbours of a memory, optionally filtered by relation', readOnly: true, inputSchema: { type: 'object', properties: { id: str, relation: str }, required: ['id'] } },
+  { name: 'edges', description: 'Outgoing typed edges of a memory', readOnly: true, inputSchema: { type: 'object', properties: { id: str }, required: ['id'] } },
+  { name: 'timeline', description: 'Append-only audit history of a memory', readOnly: true, inputSchema: { type: 'object', properties: { id: str, limit: num }, required: ['id'] } },
+  { name: 'provenance', description: 'Tamper-evidence report: source hash, wikilinks, timeline, edges, rooms', readOnly: true, inputSchema: { type: 'object', properties: { id: str }, required: ['id'] } },
+  { name: 'tags_list', description: 'List tags with counts', readOnly: true, inputSchema: { type: 'object', properties: {} } },
+  { name: 'rename_tag', description: 'Rename a tag everywhere', inputSchema: { type: 'object', properties: { from: str, to: str }, required: ['from', 'to'] } },
+  { name: 'delete_tag', description: 'Delete a tag everywhere', inputSchema: { type: 'object', properties: { tag: str }, required: ['tag'] } },
+  { name: 'doc_list', description: 'List documents', readOnly: true, inputSchema: { type: 'object', properties: { limit: num, offset: num } } },
+  { name: 'doc_get', description: 'Fetch one document by id', readOnly: true, inputSchema: { type: 'object', properties: { id: str }, required: ['id'] } },
+  { name: 'doc_similar', description: 'Documents most similar to a target document id or free text', readOnly: true, inputSchema: { type: 'object', properties: { target: str, limit: num, threshold: num }, required: ['target'] } },
+  { name: 'doc_duplicates', description: 'Near-duplicate document pairs', readOnly: true, inputSchema: { type: 'object', properties: { limit: num, threshold: num } } },
+  { name: 'room_search', description: 'Search across all rooms, hits merged by score', readOnly: true, inputSchema: { type: 'object', properties: { query: str, limit: num }, required: ['query'] } },
+  { name: 'room_rename', description: 'Rename a room slug (old slug keeps working as an alias)', inputSchema: { type: 'object', properties: { from: str, to: str }, required: ['from', 'to'] } },
+  { name: 'feedback', description: 'Mark a memory helpful/unhelpful (adjusts importance)', inputSchema: { type: 'object', properties: { id: str, helpful: bool }, required: ['id', 'helpful'] } },
+  { name: 'embed_pending', description: 'Embed memories stored without embeddings, oldest first', inputSchema: { type: 'object', properties: { limit: num } } },
+  { name: 'import_dir', description: 'Batch-import a directory (documents, txt extraction, jsonl)', inputSchema: { type: 'object', properties: { path: str, recursive: bool, dryRun: bool, deferEmbed: bool }, required: ['path'] } },
+  { name: 'skill_list', description: 'List indexed skills', readOnly: true, inputSchema: { type: 'object', properties: {} } },
+  { name: 'skill_search', description: 'Search indexed skill instructions semantically', readOnly: true, inputSchema: { type: 'object', properties: { query: str, limit: num }, required: ['query'] } },
+  { name: 'forget_tag', description: 'Soft-delete every memory carrying a tag', inputSchema: { type: 'object', properties: { tag: str, hard: bool }, required: ['tag'] } },
 ];
 
 const READONLY_TOOLS = new Set(TOOLS.filter((t) => t.readOnly).map((t) => t.name));
@@ -104,8 +132,8 @@ function optBool(args: Record<string, unknown>, key: string): boolean | undefine
   return typeof value === 'boolean' ? value : undefined;
 }
 
-function optTags(args: Record<string, unknown>): string[] | undefined {
-  const value = args.tags;
+function optTags(args: Record<string, unknown>, key = 'tags'): string[] | undefined {
+  const value = args[key];
   return Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : undefined;
 }
 
@@ -129,6 +157,9 @@ async function callTool(mem: RMemory, name: string, args: Record<string, unknown
         author: optString(args, 'author'),
         pinned: optBool(args, 'pinned'),
         importance: optNumber(args, 'importance'),
+        entities: optTags(args, 'entities'),
+        category: optString(args, 'category'),
+        deferEmbed: optBool(args, 'deferEmbed'),
       });
       return { id };
     }
@@ -141,6 +172,10 @@ async function callTool(mem: RMemory, name: string, args: Record<string, unknown
         tags: optTags(args),
         explain: optBool(args, 'explain'),
         relatedDepth: optNumber(args, 'relatedDepth'),
+        minTrust: optNumber(args, 'minTrust'),
+        entities: optTags(args, 'entities'),
+        category: optString(args, 'category'),
+        enrich: optBool(args, 'enrich'),
       });
       void fence;
       return hits;
@@ -193,6 +228,99 @@ async function callTool(mem: RMemory, name: string, args: Record<string, unknown
     }
     case 'doctor':
       return mem.doctor();
+    case 'verify':
+      return mem.verify();
+    case 'repair':
+      return mem.repair({ reembedMissing: optBool(args, 'reembedMissing') });
+    case 'capture': {
+      const id = mem.capture({
+        content: reqString(args, 'content'),
+        sessionId: optString(args, 'sessionId') ?? 'mcp',
+        role: optString(args, 'role'),
+        source: optString(args, 'source'),
+      });
+      return { id };
+    }
+    case 'capture_status':
+      return mem.captureStatus();
+    case 'extract_run':
+      return mem.extractQueueRun({ budget: optNumber(args, 'budget'), maxAttempts: optNumber(args, 'maxAttempts') });
+    case 'dream':
+      return mem.dream();
+    case 'prune':
+      return mem.prune({ deprecatedTtlDays: optNumber(args, 'deprecatedTtlDays'), dryRun: optBool(args, 'dryRun') });
+    case 'lifecycle_cycle':
+      return mem.lifecycleCycle();
+    case 'lifecycle_status': {
+      const stats = mem.stats();
+      return { active: stats.memories, deprecated: stats.deprecated };
+    }
+    case 'neighbors':
+      return mem.neighbors(reqString(args, 'id'), optString(args, 'relation') as never);
+    case 'edges':
+      return mem.edgesFor(reqString(args, 'id'));
+    case 'timeline':
+      return mem.timeline(reqString(args, 'id'), optNumber(args, 'limit') ?? 50);
+    case 'provenance': {
+      const report = mem.provenance(reqString(args, 'id'));
+      if (!report) throw new Error(`Memory not found: ${reqString(args, 'id')}`);
+      return report;
+    }
+    case 'tags_list':
+      return mem.listTags();
+    case 'rename_tag':
+      return { renamed: mem.renameTag(reqString(args, 'from'), reqString(args, 'to')) };
+    case 'delete_tag':
+      return { deleted: mem.deleteTag(reqString(args, 'tag')) };
+    case 'doc_list':
+      return mem.listDocuments({ limit: optNumber(args, 'limit'), offset: optNumber(args, 'offset') });
+    case 'doc_get': {
+      const doc = mem.getDocument(reqString(args, 'id'));
+      if (!doc) throw new Error(`Document not found: ${reqString(args, 'id')}`);
+      return doc;
+    }
+    case 'doc_similar':
+      return mem.documentSimilar(reqString(args, 'target'), { limit: optNumber(args, 'limit'), threshold: optNumber(args, 'threshold') });
+    case 'doc_duplicates':
+      return mem.documentDuplicates({ limit: optNumber(args, 'limit'), threshold: optNumber(args, 'threshold') });
+    case 'room_search': {
+      const query = reqString(args, 'query');
+      const limit = optNumber(args, 'limit') ?? 10;
+      const merged: Array<{ room: string; results: Awaited<ReturnType<typeof mem.recall>> }> = [];
+      let all: Array<{ room: string; hit: Awaited<ReturnType<typeof mem.recall>>[number] }> = [];
+      for (const room of mem.listRooms()) {
+        const hits = await mem.recall({ query, room: room.slug, limit });
+        merged.push({ room: room.slug, results: hits });
+        for (const hit of hits) all.push({ room: room.slug, hit });
+      }
+      all.sort((a, b) => (b.hit.score ?? 0) - (a.hit.score ?? 0));
+      void merged;
+      return all.slice(0, limit).map(({ room, hit }) => ({ room, ...hit }));
+    }
+    case 'room_rename':
+      return { renamed: mem.renameRoom(reqString(args, 'from'), reqString(args, 'to')) };
+    case 'feedback': {
+      const id = reqString(args, 'id');
+      const helpful = args.helpful;
+      if (typeof helpful !== 'boolean') throw new Error('Missing required boolean argument: helpful');
+      const importance = await mem.feedback(id, helpful);
+      if (importance === null) throw new Error(`Memory not found: ${id}`);
+      return { id, importance };
+    }
+    case 'embed_pending':
+      return mem.embedPending(optNumber(args, 'limit') ?? 100);
+    case 'import_dir':
+      return mem.importDirectory(reqString(args, 'path'), {
+        recursive: optBool(args, 'recursive'),
+        dryRun: optBool(args, 'dryRun'),
+        deferEmbed: optBool(args, 'deferEmbed'),
+      });
+    case 'skill_list':
+      return mem.listSkills();
+    case 'skill_search':
+      return mem.searchSkills(reqString(args, 'query'), { limit: optNumber(args, 'limit') });
+    case 'forget_tag':
+      return mem.forgetByTag(reqString(args, 'tag'), { hard: optBool(args, 'hard') });
     default:
       throw new Error(`Unknown tool: ${name}`);
   }

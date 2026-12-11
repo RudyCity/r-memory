@@ -163,6 +163,9 @@ function cacheKeyFor(
       before: scope.before ?? null,
       excludeIds: scope.excludeIds ? [...scope.excludeIds] : null,
       includeDeprecated: scope.includeDeprecated === true,
+      minTrust: scope.minTrust ?? null,
+      entities: scope.entities ? [...scope.entities].sort() : null,
+      category: scope.category ?? null,
     }),
   ].join('\n');
   return createHash('sha256').update(material).digest('hex');
