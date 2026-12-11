@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file. The format 
 
 ---
 
+## [3.4.0] - 2026-12-11
+
+Parity surfaces over the unchanged library engine: CLI, MCP stdio server, and HTTP server as package bins. The library remains the basis — every surface is a thin delegating wrapper.
+
+### Added
+* **CLI** (`r-memory`): remember/recall/search/list/get/update/forget/restore/pin, rooms, documents, skills, capture/extract, doctor/verify/repair, dream/orphans/prune/recompute/aging, export/import — human or `--json` output, exit code 1 on doctor error, 0/1 otherwise.
+* **MCP server** (`r-memory-mcp`, stdio JSON-RPC 2.0): 14 tools (remember, recall, search, list, get, update, forget, restore, stats, room_create/list/recall, doc_search, doctor) with stored-data fencing on reads (`RMEM_MCP_FENCE=0` disables) and read-only mode (`RMEM_MCP_READONLY=1`).
+* **HTTP server** (`r-memory-serve`): `/health`, `/remember`, `/recall`, `/search`, `/list`, `/memory` (GET/PUT), `/forget`, `/stats`, `/doctor` with optional `RMEM_AUTH_TOKEN` bearer auth and a 10MB body cap.
+* Shared surface config: `--db/--collection/--provider` flags or `RMEM_DB`/`RMEM_COLLECTION`/`RMEM_PROVIDER` env (providers: local, siglip, openai, fake).
+
+### Fixed
+* Refuse to open databases stamped with a newer schema than supported (writable and read-only opens).
+* Token-aware chunk caps: providers declare `maxSeqLen`; embedded chunk sizes are capped at ~4 chars/token so chunks are not silently truncated by model tokenizers.
+
 ## [3.3.0] - 2026-12-11
 
 Remaining-gaps pass over v3.2. Still library-only (no CLI/MCP/HTTP surface), schema v6 migrates in place, full-export bundles move to v4 (v3 still imports).
