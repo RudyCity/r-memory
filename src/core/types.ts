@@ -187,7 +187,9 @@ export interface RMemoryConfig {
    * generation is approximate. Falls back to exact search when the
    * native module is unavailable. Default: false (exact).
    */
-  ann?: boolean;
+  ann?: boolean | 'auto';
+  /** Row threshold for `ann: 'auto'` (default: 20000 embedded memories). */
+  annAutoThreshold?: number;
 }
 
 /** Input for `remember()`. Omitted fields get typed defaults (type is inferred). */

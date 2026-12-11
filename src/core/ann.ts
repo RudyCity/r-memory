@@ -9,7 +9,7 @@
  * vec0/JS paths — ANN is strictly opt-in via store/engine config.
  */
 
-import { existsSync, renameSync, statSync, unlinkSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 
 interface UsearchIndex {
   add(key: bigint | number, vector: Float32Array): void;
@@ -35,17 +35,43 @@ export interface AnnSearchHit {
   distance: number;
 }
 
+interface AnnMeta {
+  version: 1;
+  dimensions: number;
+  quantization: 'i8';
+  size: number;
+  /** SQLite data_version at save time (foreign-write detector); null when unknown. */
+  dataVersion: number | null;
+}
+
 export class AnnIndex {
   private index: UsearchIndex | null = null;
   private dirty = 0;
   private readonly saveEveryOps: number;
+  private loadedVersion: number | null = null;
 
   private constructor(
     readonly dimensions: number,
     private readonly filePath: string | null,
+    private readonly dataVersionProvider: (() => number) | null,
     saveEveryOps = 16384,
   ) {
     this.saveEveryOps = saveEveryOps;
+  }
+
+  private metaPath(): string | null {
+    return this.filePath ? `${this.filePath}.meta.json` : null;
+  }
+
+  private readMeta(): AnnMeta | null {
+    const metaPath = this.metaPath();
+    if (!metaPath || !existsSync(metaPath)) return null;
+    try {
+      const parsed = JSON.parse(readFileSync(metaPath, 'utf8')) as AnnMeta;
+      return parsed && parsed.version === 1 ? parsed : null;
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -60,10 +86,12 @@ export class AnnIndex {
     loadAll: () => Array<{ rowid: bigint; vector: Float32Array }>;
     expectedCount: number;
     readOnly?: boolean;
+    /** SQLite data_version probe; enables cross-connection staleness detection. */
+    dataVersion?: () => number;
   }): AnnIndex | null {
     const module = usearchModule;
     if (!module) return null;
-    const ann = new AnnIndex(options.dimensions, options.filePath);
+    const ann = new AnnIndex(options.dimensions, options.filePath, options.dataVersion ?? null);
     try {
       let loaded = false;
       if (options.readOnly && !options.filePath) return null;
@@ -78,6 +106,17 @@ export class AnnIndex {
           plausible = size >= 256 && size <= maxBytes;
         } catch {
           plausible = false;
+        }
+        if (plausible && options.dataVersion) {
+          // Sidecar must agree with the live database: same shape, same
+          // entry count, and no foreign writes since the index was saved.
+          const meta = ann.readMeta();
+          plausible =
+            meta !== null &&
+            meta.dimensions === options.dimensions &&
+            meta.quantization === 'i8' &&
+            meta.size === options.expectedCount &&
+            meta.dataVersion === options.dataVersion();
         }
         if (plausible) {
         try {
@@ -102,6 +141,7 @@ export class AnnIndex {
         ann.dirty = 1;
         ann.flush(true);
       }
+      ann.loadedVersion = options.dataVersion?.() ?? null;
       return ann;
     } catch {
       return null;
@@ -110,6 +150,26 @@ export class AnnIndex {
 
   get size(): number {
     return this.index?.size() ?? 0;
+  }
+
+  /** True when another connection committed writes since this index was loaded/built. */
+  isStale(): boolean {
+    return (
+      this.dataVersionProvider !== null &&
+      this.loadedVersion !== null &&
+      this.dataVersionProvider() !== this.loadedVersion
+    );
+  }
+
+  /** Rebuilds the in-memory index from stored rows and persists it. */
+  rebuild(rows: Array<{ rowid: bigint; vector: Float32Array }>): void {
+    if (!usearchModule || !this.index) return;
+    const fresh = new usearchModule.Index({ dimensions: this.dimensions, metric: 'cos', quantization: 'i8', efConstruction: 128 });
+    for (const row of rows) fresh.add(row.rowid, row.vector);
+    this.index = fresh;
+    this.dirty = 1;
+    this.loadedVersion = this.dataVersionProvider?.() ?? null;
+    this.flush(true);
   }
 
   add(rowid: bigint, vector: Float32Array): void {
@@ -161,6 +221,20 @@ export class AnnIndex {
       this.index.save(tmp);
       renameSync(tmp, this.filePath);
       this.dirty = 0;
+      this.loadedVersion = this.dataVersionProvider?.() ?? this.loadedVersion;
+      const metaPath = this.metaPath();
+      if (metaPath) {
+        const meta: AnnMeta = {
+          version: 1,
+          dimensions: this.dimensions,
+          quantization: 'i8',
+          size: this.index.size(),
+          dataVersion: this.loadedVersion,
+        };
+        const metaTmp = `${metaPath}.tmp`;
+        writeFileSync(metaTmp, JSON.stringify(meta), 'utf8');
+        renameSync(metaTmp, metaPath);
+      }
     } catch {
       try {
         unlinkSync(tmp);

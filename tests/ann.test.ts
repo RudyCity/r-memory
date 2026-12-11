@@ -132,6 +132,95 @@ describe('ANN (usearch HNSW) backend', () => {
     }
   });
 
+  it('rebuilds the ANN index when another connection writes (data_version staleness)', async () => {
+    if (!(await usearchAvailable())) return;
+    const dir = mkdtempSync(join(tmpdir(), 'rmemory-ann-'));
+    const dbPath = join(dir, 'ann.db');
+    try {
+      const a = new SQLiteStore(dbPath, 'memories', 8, { ann: true });
+      a.insertMemories([{ id: 'a1', content: 'alpha', embedding: [1, 0, 0, 0, 0, 0, 0, 0], metadata: {} }]);
+      expect(a.queryVector([1, 0, 0, 0, 0, 0, 0, 0], 5).map((h) => h.memory.id)).toEqual(['a1']);
+
+      const b = new SQLiteStore(dbPath, 'memories', 8, { ann: true });
+      b.insertMemories([{ id: 'b1', content: 'beta near alpha', embedding: [1, 0.05, 0, 0, 0, 0, 0, 0], metadata: {} }]);
+      b.close();
+
+      // A's in-memory index predates B's insert; the query must rebuild
+      // (data_version moved) and find b1 through the ANN path.
+      const hits = a.queryVector([1, 0, 0, 0, 0, 0, 0, 0], 5);
+      expect(hits.map((h) => h.memory.id)).toContain('b1');
+      a.close();
+    } finally {
+      removeDir(dir);
+    }
+  }, 30_000);
+
+  it('ANN top-10 overlaps exact top-10 strongly on a 2,000-vector corpus', async () => {
+    if (!(await usearchAvailable())) return;
+    const dir = mkdtempSync(join(tmpdir(), 'rmemory-ann-'));
+    const dbPath = join(dir, 'ann.db');
+    const dims = 64;
+    const rand = mulberry32(99);
+    try {
+      const exact = new SQLiteStore(dbPath, 'memories', dims);
+      const rows = [];
+      for (let i = 0; i < 2000; i++) {
+        rows.push({ id: `v-${i}`, content: `vector ${i}`, embedding: randomUnitVector(rand, dims), metadata: {} });
+      }
+      const batch = 500;
+      for (let base = 0; base < rows.length; base += batch) exact.insertMemories(rows.slice(base, base + batch));
+
+      let overlapTotal = 0;
+      const queries = 25;
+      for (let q = 0; q < queries; q++) {
+        const query = randomUnitVector(rand, dims);
+        const exactTop = new Set(exact.queryVector(query, 10).map((h) => h.memory.id));
+        // Same DB opened with ANN (second connection): candidate generation
+        // is HNSW, rescoring exact. Compare its top-10 against exact.
+        const annStore = new SQLiteStore(dbPath, 'memories', dims, { ann: true });
+        const annTop = new Set(annStore.queryVector(query, 10).map((h) => h.memory.id));
+        annStore.close();
+        let overlap = 0;
+        for (const id of annTop) if (exactTop.has(id)) overlap++;
+        overlapTotal += overlap / 10;
+      }
+      exact.close();
+      const meanOverlap = overlapTotal / queries;
+      console.log(`ann-vs-exact top10 overlap@2000: ${meanOverlap.toFixed(3)}`);
+      expect(meanOverlap).toBeGreaterThanOrEqual(0.9);
+    } finally {
+      removeDir(dir);
+    }
+  }, 60_000);
+
+  it("ann: 'auto' stays exact below the threshold and enables above it", async () => {
+    if (!(await usearchAvailable())) return;
+    const dir = mkdtempSync(join(tmpdir(), 'rmemory-ann-'));
+    const dbPath = join(dir, 'ann.db');
+    try {
+      const seed = new SQLiteStore(dbPath, 'memories', 8, { ann: false });
+      seed.insertMemories(
+        Array.from({ length: 20 }, (_, i) => ({
+          id: `a-${i}`,
+          content: `auto ${i}`,
+          embedding: unitVector(i % 8, 8),
+          metadata: {},
+        })),
+      );
+      seed.close();
+
+      const below = new SQLiteStore(dbPath, 'memories', 8, { ann: 'auto', annAutoThreshold: 1000 });
+      expect(below.getIsAnnEnabled()).toBe(false);
+      below.close();
+
+      const above = new SQLiteStore(dbPath, 'memories', 8, { ann: 'auto', annAutoThreshold: 10 });
+      expect(above.getIsAnnEnabled()).toBe(true);
+      above.close();
+    } finally {
+      removeDir(dir);
+    }
+  }, 30_000);
+
   it('falls back to exact search when ANN is not requested', async () => {
     const engine = makeEngine({ provider: hashProvider(32) });
     try {

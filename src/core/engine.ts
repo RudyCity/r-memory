@@ -183,7 +183,8 @@ export class RMemory {
     this.readOnlyFlag = config.readOnly === true;
     this.store = new SQLiteStore(config.dbPath, this.collectionName, this.provider.dimensions, {
       readOnly: this.readOnlyFlag,
-      ann: config.ann === true,
+      ann: config.ann ?? 'auto',
+      annAutoThreshold: config.annAutoThreshold,
     });
   }
 

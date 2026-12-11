@@ -386,9 +386,10 @@ Examples import from `dist/`, so run `bun run build` first.
 
 ## Approximate search (ANN)
 
-Exact search (sqlite-vec brute-force, JS fallback) is the default. For
-large corpora, enable the HNSW index (`ann: true` in engine config, or
-`RMEM_ANN=1` for the CLI/MCP/HTTP surfaces): candidate generation uses a
+Exact search (sqlite-vec brute-force, JS fallback) is the default for
+small corpora; at 20,000+ embedded memories the HNSW index enables
+automatically (`ann: 'auto'`, the engine default — force with
+`ann: true`, or `RMEM_ANN=1` on the CLI/MCP/HTTP surfaces): candidate generation uses a
 usearch HNSW index (int8-quantized, persisted next to the database and
 rebuilt from the embedding BLOBs when missing/corrupt), then candidates
 are rescored with exact cosine — returned distances are exact, only

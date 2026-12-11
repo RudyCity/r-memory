@@ -452,3 +452,19 @@ Suite on merged main: **205 tests pass, 0 fail**; strict tsc clean;
 Node smoke PASS. Known remaining scale item: ANN/quantized/exact choice
 is still per-corpus manual configuration; the bench harness
 (`scripts/bench.mjs`, incl. `RMEM_BENCH_ANN=1`) is the measuring tool.
+
+## v3.7.1 ANN default + staleness guard
+
+- `ann: 'auto'` is now the engine default: HNSW enables at >=20,000
+  embedded rows (`annAutoThreshold` configurable). Evidence: ANN-vs-exact
+  top-10 overlap measured **1.000** over 25 queries on a 2,000-vector
+  corpus (candidate pool 256 rescored exactly), and identical
+  quality-eval results (52 pairs) with `RMEM_ANN=1` at eval scale.
+- Multi-process staleness: index sidecar (`.meta.json`) records the
+  SQLite `data_version` at save time; opens rebuild when it disagrees,
+  and `queryVector` rebuilds when the version moves under a live index.
+  Same-count content changes from another connection are caught by the
+  version check even when the entry count is unchanged.
+- CI matrix widened to Windows/macOS runners for the native-dependency
+  surface; release workflow gained an opt-in npm trusted-publishing job
+  (repo variable gated, no stored token).

@@ -203,9 +203,11 @@ export class SQLiteStore {
   private annIndex: AnnIndex | null = null;
   private annRef: { current: AnnIndex | null } = { current: null };
   private annRequested = false;
+  private annAuto = false;
+  private annAutoThreshold = 20000;
   private dbPathStr: string;
 
-  constructor(dbPath: string, collectionName = 'memories', dimensions: number, options: { disableNativeVector?: boolean; readOnly?: boolean; ann?: boolean } = {}) {
+  constructor(dbPath: string, collectionName = 'memories', dimensions: number, options: { disableNativeVector?: boolean; readOnly?: boolean; ann?: boolean | 'auto'; annAutoThreshold?: number } = {}) {
     validateIdentifier(collectionName, 'collection name');
     if (!Number.isSafeInteger(dimensions) || dimensions < 1 || dimensions > 8192) {
       throw new RangeError('Embedding dimensions must be an integer between 1 and 8192');
@@ -214,6 +216,8 @@ export class SQLiteStore {
     this.dimensions = dimensions;
     this.readOnly = options.readOnly === true;
     this.annRequested = options.ann === true;
+    this.annAuto = options.ann === 'auto';
+    this.annAutoThreshold = options.annAutoThreshold ?? 20000;
     this.dbPathStr = dbPath;
     this.t = buildStoreTables(collectionName);
     try {
@@ -475,32 +479,36 @@ export class SQLiteStore {
 
   /** Loads or rebuilds the optional HNSW index from embedding BLOBs (no-op unless ANN was requested). */
   private initAnn(): void {
-    if (!this.annRequested) return;
+    if (!this.annRequested && !this.annAuto) return;
     const filePath = this.dbPathStr === ':memory:' ? null : `${this.dbPathStr}.${this.collection}.usearch`;
     const expected =
       this.stmt(`SELECT COUNT(*) AS c FROM ${this.t.memories} WHERE embedding IS NOT NULL`).get<{ c: number }>()?.c ?? 0;
+    if (this.annAuto && expected < this.annAutoThreshold) return;
     this.annIndex = AnnIndex.open({
       dimensions: this.dimensions,
       filePath,
       expectedCount: expected,
       readOnly: this.readOnly,
-      loadAll: () => {
-        const rows = this.stmt(`SELECT rowid, embedding FROM ${this.t.memories} WHERE embedding IS NOT NULL`).all<{
-          rowid: number | bigint;
-          embedding: Uint8Array;
-        }>();
-        const out: Array<{ rowid: bigint; vector: Float32Array }> = [];
-        for (const row of rows) {
-          try {
-            out.push({ rowid: BigInt(row.rowid), vector: decodeVector(row.embedding) });
-          } catch {
-            /* skip corrupt blobs */
-          }
-        }
-        return out;
-      },
+      dataVersion: () => this.dataVersion(),
+      loadAll: () => this.annLoadAllRows(),
     });
     this.annRef.current = this.annIndex;
+  }
+
+  private annLoadAllRows(): Array<{ rowid: bigint; vector: Float32Array }> {
+    const rows = this.stmt(`SELECT rowid, embedding FROM ${this.t.memories} WHERE embedding IS NOT NULL`).all<{
+      rowid: number | bigint;
+      embedding: Uint8Array;
+    }>();
+    const out: Array<{ rowid: bigint; vector: Float32Array }> = [];
+    for (const row of rows) {
+      try {
+        out.push({ rowid: BigInt(row.rowid), vector: decodeVector(row.embedding) });
+      } catch {
+        /* skip corrupt blobs */
+      }
+    }
+    return out;
   }
 
   /** Dimension guard: reopening with a different width than the stored vec table fails clearly. */
@@ -753,6 +761,12 @@ export class SQLiteStore {
   queryVector(queryEmbedding: number[], limit: number, scope: MemoryScope = {}): QueryResult[] {
     if (this.annIndex && this.annIndex.size > 0) {
       try {
+        if (this.annIndex.isStale()) {
+          // Another connection committed writes since this index was
+          // loaded: rebuild from BLOBs before searching. Own writes do
+          // not move data_version, so this only fires for foreign writers.
+          this.annIndex.rebuild(this.annLoadAllRows());
+        }
         return this.queryVectorAnn(queryEmbedding, limit, scope);
       } catch {
         /* fall through to the exact path */

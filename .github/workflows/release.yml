@@ -22,3 +22,24 @@ jobs:
           generate_release_notes: true
           files: README.md
           fail_on_unmatched_files: false
+
+  # Optional npm publish via trusted publishing (OIDC, no stored token).
+  # Enable by configuring a trusted publisher for this repo on npmjs.com
+  # and setting the repository variable NPM_TRUSTED_PUBLISHING=true
+  # (Settings -> Secrets and variables -> Actions -> Variables).
+  publish-npm:
+    if: ${{ vars.NPM_TRUSTED_PUBLISHING == 'true' }}
+    needs: verify-and-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+      - run: bun install --frozen-lockfile
+      - run: npm publish --provenance --access public

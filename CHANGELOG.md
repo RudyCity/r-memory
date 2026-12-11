@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file. The format 
 
 ---
 
+## [3.7.1] - 2026-12-11
+
+ANN default decision + multi-process staleness guard + CI matrix.
+
+### Changed
+* `ann` now defaults to `'auto'`: the HNSW index enables automatically at 20,000+ embedded memories (configurable via `annAutoThreshold`); `ann: true` forces it at any size, `ann: false` disables. Measured ANN-vs-exact top-10 overlap 1.000 on a 2,000-vector corpus, and identical quality-eval results at eval scale, so the auto threshold only trades exactness where the exact scan is already expensive.
+
+### Fixed
+* **ANN multi-process staleness**: the persisted index now carries a sidecar with the SQLite `data_version` at save time; opens rebuild instead of trusting a file saved against a different database version, and queries rebuild when another connection has committed writes since load.
+* **Quantized recall portability**: int8 MATCH failures on some sqlite-vec builds (Linux) now degrade to exact search instead of failing the query.
+
+### Added
+* CI matrix: bun tests on Ubuntu/Windows/macOS and Node smoke on Ubuntu/Windows; tag-triggered Release workflow with optional npm trusted publishing (enable via repo variable `NPM_TRUSTED_PUBLISHING=true` after configuring the publisher on npmjs.com).
+
 ## [3.7.0] - 2026-12-11
 
 Scaling release: cursor pagination, quantized recall, streaming maintenance, and scale indexes land on main alongside the HNSW ANN backend. Schema v8 migrates in place.

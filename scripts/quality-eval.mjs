@@ -62,6 +62,19 @@ const PAIRS = [
   ['Lampu jalan di gang kami mati sejak kemarin malam', 'kenapa gang kami gelap sejak tadi malam?'],
   ['SIM diperbarui setiap lima tahun sekali', 'berapa tahun sekali kartu SIM diperpanjang?'],
   ['Panitia membagikan bingkisan kepada lima puluh anak yatim', 'berapa anak yatim yang menerima paket bantuan?'],
+  // Keyword/code-style queries (exact terms matter more than paraphrase)
+  ['Error code E_CONN_482 indicates the upstream timeout', 'E_CONN_482'],
+  ['The staging endpoint is https://staging.internal.example.com/v2', 'staging.internal.example.com'],
+  ['Invoice INV-2026-0017 was paid on the fifth of June', 'INV-2026-0017'],
+  ['Build 7.4.2-rc1 fixed the memory leak in the parser', '7.4.2-rc1'],
+  ['The Kubernetes node ip-10-0-4-17 needs a reboot', 'ip-10-0-4-17'],
+  ['Ticket PROJ-9912 tracks the billing migration', 'PROJ-9912'],
+  ['The meeting room Phoenix seats twelve people', 'Phoenix room capacity'],
+  ['Release window freeze starts December 20 at noon', 'freeze December 20'],
+  ['Nomor polisi kendaraan dinas adalah B 1234 XYZ', 'plat nomor B 1234 XYZ'],
+  ['Kode pos kantor cabang adalah 40115 Bandung', 'kode pos 40115'],
+  ['Rekening operasional berakhiran 4471 atas nama Koperasi Sejahtera', 'rekening berakhiran 4471'],
+  ['Ruangan Melati berkapasitas tiga puluh orang', 'kapasitas ruangan Melati'],
 ];
 
 const DISTRACTORS = [
@@ -76,7 +89,9 @@ const DISTRACTORS = [
 const dir = mkdtempSync(join(tmpdir(), 'rmemory-quality-'));
 try {
   const provider = new LocalTextEmbeddingProvider();
-  const mem = new RMemory({ dbPath: join(dir, 'quality.db'), embeddingProvider: provider });
+  const ann = process.env.RMEM_ANN === '1';
+  if (ann) console.log('ANN (usearch HNSW) enabled via RMEM_ANN=1');
+  const mem = new RMemory({ dbPath: join(dir, 'quality.db'), embeddingProvider: provider, ann });
   const targetIds = [];
   for (const [statement] of PAIRS) {
     targetIds.push(await mem.remember({ content: statement }));
