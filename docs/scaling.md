@@ -1,14 +1,16 @@
 # Scaling r-memory toward 1M+ memories: design notes & evidence
 
-Status: **Workstreams 1–6 implemented; 1M bench gate run** (this document
-records the baseline, the decisions, and measured before/after numbers).
-Workstream 4 landed concurrently in v3.5. Remaining open items vs the
-SLO table: vector recall at 1M (both modes), deep-offset/cursor page
-latency at extreme depth, insert throughput at extreme depth,
-real-embedding quantized-recall evaluation before any default flip, an
-edge iterator for dream phases, and hot/cold tiering. Nothing in this
-pass changes the public API contract: all new surface is additive, and
-schema v6 → v7 → v8 is a lossless in-place migration chain.
+Status: **Workstreams 1–6 implemented; 1M bench gate run; WS3–WS7
+completion pass done** (this document records the baseline, the
+decisions, and measured before/after numbers). Workstream 4's batch
+auto-linking and the HNSW ANN backend landed concurrently in
+v3.5–v3.7.1. Remaining open items vs the SLO table: 1M ANN bench
+(insert-dominated hours; 100k ANN measured instead), deep-offset/cursor
+page latency at extreme depth, insert throughput at extreme depth,
+LSH/MinHash blocking beyond the tag gate, and hot/cold tiering
+(deferred by design, see WS6). Nothing in this pass changes the public
+API contract: all new surface is additive, and schema v6 → v7 → v8 is
+a lossless in-place migration chain.
 
 Methodology for every number below: `scripts/bench.mjs` (deterministic
 fake embedder, 384-dim hash vectors, no model inference counted anywhere).
@@ -160,11 +162,29 @@ recall = 199 ms vs 246 ms avg @100k (1.24×) and 1,940 ms vs 2,469 ms
 @1M (1.27×; hybrid recall 2,824 ms). The int8 scan is still a linear
 brute-force pass over the shadow table — quantization shrinks bytes
 scanned 4× but vec0's per-row distance work does not shrink
-proportionally, and there is no IVF/HNSW in sqlite-vec 0.1.9 to prune
-candidates. Quantized mode therefore does **not** meet the 300 ms SLO
-at 1M; it is a modest constant-factor win with exact rescoring, and
-the remaining levers are partitioning (room-scoped scans) and an
-approximate index when the extension grows one.
+proportionally. Quantized mode therefore does **not** meet the 300 ms
+SLO at 1M; it is a modest constant-factor win with exact rescoring.
+
+The HNSW ANN backend (usearch, landed in v3.6.0/v3.7.1 as
+`ann: true | 'auto'`, auto at ≥20k embedded rows; ANN takes precedence
+over the quantized shadow and results are rescored exactly) measured
+at 100k with the same harness (`RMEM_BENCH_ANN=1`): vector recall
+**267 ms → 35 ms avg (7.7×)**, hybrid recall 306 ms → 92 ms,
+single `remember` p95 339 ms → 89 ms (neighbour search uses ANN);
+costs: insert throughput 1,420/s → 684/s (index maintenance on the
+write path) and RSS 274 MB → 448 MB at 100k. ANN search cost grows
+sublinearly, so 1M vector recall plausibly lands far below the exact
+2.8 s — but the 1M ANN run has not been measured (insert-dominated,
+hours); do not quote it as met until it has. Partition-scoped ANN
+indexes were evaluated and rejected for now: the existing adaptive
+widening (k×3 until enough scoped hits survive) bounds filtered-ANN
+cost without per-room index proliferation/staleness complexity.
+
+Also implemented: per-stage `explain` (already present) and a
+cooperative `recall({ deadlineMs })` budget — legs not yet started by
+the deadline are skipped, gathered candidates still rank, and
+deadline-truncated candidate sets are never cached under the plain
+key. `recallUnified` forwards the budget to the memory leg.
 
 ## Workstream 4 — write path (landed in v3.5, `c1e88d7`)
 
@@ -173,10 +193,18 @@ Batch-aware auto-linking: `remember({ autoLink })` /
 default), `'full'`, `false`; `autoLinkSimilar()` rebuilds edges on demand;
 JSONL import skips per-row scans. Measured in that change and re-measured
 here: `rememberMany(1000)` @10k corpus 34.3 s → 6.6 s (4.8 s in this
-session's bench run). Single `remember` still pays one exact neighbour
-search (31.6 ms p95 @10k with the fake embedder) — acceptable today,
-bounded by the WS3 work above. Capture-queue concurrency/backpressure
-metrics remain future work.
+session's bench run). Single `remember` pays one neighbour search
+(exact, or ANN when enabled — 89 ms p95 @100k measured with ANN vs
+339 ms exact).
+
+Capture queue (implemented): `extractQueueRun({ concurrency })` runs a
+worker pool over claimed observations (default 1 = sequential; one
+failing observation never stops the batch), `maxPendingExtracting`
+gates claiming when other workers already hold enough in-flight rows,
+results carry `remainingPending` + `durationMs`, and enqueue
+backpressure is available via `captureMaxPending` config (throws at
+cap; duplicate turns exempt). Queue depth by status was already exposed
+via `captureStatus()`.
 
 ## Workstream 5 — maintenance at scale (streaming + resumable consolidate)
 
@@ -203,11 +231,16 @@ documented nuance is aging candidate tie-order among equal `created_at`
   re-examined. Proven by `tests/maintenance-streaming.test.ts`
   (abort mid-run → resume → identical totals to an uninterrupted run).
 
-Still open: dream `backlinks`/`dedup` and `contradictionsOf` still page
-edges through `listAllEdges(MAX_LIMIT)` (needs an edge iterator to stream
-past 10k edges), and duplicate-candidate blocking (tag/room/time-window
-prefiltering, LSH/MinHash) for the pairwise phases is future work —
-`findContradictions` remains capped by `contradictMaxMemories` by design.
+Also implemented: `store.iterateEdges(batchSize)` keyset-pages edges in
+PK order with `store.hasEdge` point probes, replacing the
+`listAllEdges(MAX_LIMIT)` materialization in dream `backlinks`/`dedup`
+and `contradictionsOf` (bounded memory past 10k edges; dream remains
+idempotent — reverses are written immediately and seen by later
+probes). `findContradictions` candidate pairs now come from tag
+postings (exact-preserving: passing pairs must share a tag, so no
+false negatives) instead of the full cross product, in the original
+output order; it remains capped by `contradictMaxMemories` by design.
+LSH/MinHash blocking beyond the tag gate is still future work.
 
 ## Workstream 6 — storage & tuning notes
 
@@ -237,9 +270,17 @@ prefiltering, LSH/MinHash) for the pairwise phases is future work —
 - Pragmas today: WAL, `synchronous=NORMAL`, `busy_timeout=5000`,
   `cache_size=-64000`. `page_size`/`mmap_size` changes remain unmeasured
   and unchanged.
-- `stats()` exposes counts incl. deprecated/tags/edges/rooms/documents;
-  DB/index byte sizes per collection are a worthwhile addition alongside
-  a future maintenance pass (not done here).
+- `stats()` exposes counts incl. deprecated/tags/edges/rooms/documents,
+  plus `databaseBytes` (page_count × page_size) and `indexBytes`
+  (dbstat sum over indexes; `null` when the driver build lacks dbstat).
+- Tuning experiments executed and rejected with data: 256MB cache and
+  `wal_autocheckpoint=10000` showed no win over the 64MB default at
+  100k (1262/s and 1074/s final-chunk vs 1529/s default). Hot/cold
+  tiering (stripping embeddings of long-deprecated rows) remains a
+  documented deferral: deprecated rows are already excluded from hot
+  paths by partial indexes, and stripping vectors changes
+  include-deprecated recall semantics — it needs a product decision on
+  retention guarantees plus a restore path, not just storage code.
 
 ## Workstream 7 — gates
 

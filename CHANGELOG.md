@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file. The format 
 
 ---
 
+## [Unreleased]
+
+WS3–WS7 completion pass on top of the scaling work (see `docs/scaling.md` for measurements).
+
+### Added
+* **Recall deadline budget**: `recall({ deadlineMs })` cooperatively skips legs that have not started by the budget; truncated candidate sets are never cached under the plain key. Forwarded by `recallUnified`.
+* **Capture queue concurrency**: `extractQueueRun({ concurrency, maxPendingExtracting })` worker pool + claim gate; results carry `remainingPending`/`durationMs`. Enqueue backpressure via `captureMaxPending` config (duplicates exempt).
+* **Streaming edges**: `store.iterateEdges()` / `store.hasEdge()`; dream backlinks/dedup and `contradictionsOf` stream instead of materializing `MAX_LIMIT` edges. `findContradictions` uses exact-preserving tag-posting blocking.
+* **Stats sizes**: `stats()` reports `databaseBytes` and `indexBytes` (dbstat, null when unavailable).
+
+### Fixed
+* Fresh-database opens no longer fail in pre-v9 migration steps (`no such column: entities`): v9 columns are guaranteed before `migrateToV3` runs.
+
 ## [3.7.1] - 2026-12-11
 
 ANN default decision + multi-process staleness guard + CI matrix.
