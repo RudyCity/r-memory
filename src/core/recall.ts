@@ -15,7 +15,10 @@ import type {
   RecallOptions,
   RecallStrategy,
   SearchOptions,
+  UnifiedRecallOptions,
+  UnifiedSearchResult,
 } from './types.js';
+import { searchDocumentChunks } from './engine-documents.js';
 import type { MemoryScope, SQLiteStore } from './store.js';
 import {
   FUSION_WEIGHT_HYBRID,
@@ -36,6 +39,8 @@ export interface RecallDeps {
   provider: EmbeddingProvider;
   boostConfig: BoostConfig;
   cache: RecallCache;
+  /** SQLite data_version probe for cross-instance cache freshness (optional). */
+  getDataVersion?: () => number;
 }
 
 const RECALL_STRATEGIES: readonly RecallStrategy[] = ['fusion', 'vector', 'fts5', 'hybrid', 'graph'];
@@ -165,7 +170,10 @@ export async function executeRecall(deps: RecallDeps, options: RecallOptions): P
   }
   const boosts = resolveBoosts(deps.boostConfig, options);
   const scope = scopeFrom(options);
-  const candidateLimit = limit * 4 + 16;
+  const offset = options.offset ?? 0;
+  if (!Number.isSafeInteger(offset) || offset < 0) throw new RangeError('offset must be a non-negative integer');
+  const totalWanted = limit + offset;
+  const candidateLimit = totalWanted * 4 + 16;
 
   const isTextQuery = typeof options.query === 'string';
   if (isTextQuery && (options.query as string).trim().length === 0) {
@@ -177,7 +185,8 @@ export async function executeRecall(deps: RecallDeps, options: RecallOptions): P
 
   const needsVector = strategy !== 'fts5';
   const needsLexical = strategy !== 'vector' && isTextQuery;
-  const key = cacheKeyFor(strategy, limit, options.query, scope);
+  if (deps.getDataVersion) deps.cache.syncDataVersion(deps.getDataVersion());
+  const key = cacheKeyFor(strategy, totalWanted, options.query, scope);
 
   let candidateSet = deps.cache.get(key);
   if (!candidateSet) {
@@ -309,7 +318,7 @@ export async function executeRecall(deps: RecallDeps, options: RecallOptions): P
   }
   results.sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || a.distance - b.distance);
 
-  let top = results.slice(0, limit);
+  let top = results.slice(0, totalWanted);
 
   // Optional graph expansion: BFS from the top hits over typed edges.
   // Expanded hits inherit the parent score scaled by 0.75 per hop and
@@ -362,13 +371,29 @@ export async function executeRecall(deps: RecallDeps, options: RecallOptions): P
       frontier = nextFrontier;
     }
     if (expanded.length > 0) {
-      top = [...top, ...expanded].sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || a.distance - b.distance).slice(0, limit);
+      top = [...top, ...expanded].sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || a.distance - b.distance).slice(0, totalWanted);
     }
   }
 
-  deps.store.attachTagsTo(top);
-  deps.store.recordAccess(top.map((r) => r.memory.id), 'recall');
-  return top;
+  let window = top.slice(offset, offset + limit);
+  if (options.pack === true) {
+    const budget = options.budgetChars ?? 4000;
+    if (!Number.isFinite(budget) || budget <= 0) throw new RangeError('budgetChars must be a positive number');
+    const picked: QueryResult[] = [];
+    let used = 0;
+    for (const hit of window) {
+      const len = hit.memory.content.length;
+      if (picked.length === 0 || used + len <= budget) {
+        picked.push(hit);
+        used += len;
+      }
+    }
+    window = picked;
+  }
+
+  deps.store.attachTagsTo(window);
+  deps.store.recordAccess(window.map((r) => r.memory.id), 'recall');
+  return window;
 }
 
 /**
@@ -417,4 +442,87 @@ export function executeSearch(deps: RecallDeps, query: string, options: SearchOp
   deps.store.attachTagsTo(top);
   deps.store.recordAccess(top.map((r) => r.memory.id), 'recall');
   return top;
+}
+
+/**
+ * Unified memory + document recall. Each leg is ranked independently
+ * (memory leg via `executeRecall` options, document leg via chunk
+ * search - documents are global, so room/tag/type filters apply to the
+ * memory leg only), then both rankings are fused with equal-weight RRF
+ * and paginated/packed together. Access counters are recorded by the
+ * memory leg for the hits it returns to this layer.
+ */
+export async function executeUnifiedRecall(deps: RecallDeps, options: UnifiedRecallOptions): Promise<UnifiedSearchResult[]> {
+  if (typeof options.query !== 'string' || options.query.trim().length === 0) {
+    throw new TypeError('Unified recall query must be a non-empty string');
+  }
+  const limit = options.limit ?? 5;
+  assertLimit(limit);
+  const offset = options.offset ?? 0;
+  if (!Number.isSafeInteger(offset) || offset < 0) throw new RangeError('offset must be a non-negative integer');
+  const searchType = options.searchType ?? 'all';
+  if (searchType !== 'all' && searchType !== 'memory' && searchType !== 'doc') {
+    throw new TypeError(`Invalid searchType '${String(searchType)}'. Valid values: all, memory, doc`);
+  }
+  const totalWanted = limit + offset;
+
+  const merged: UnifiedSearchResult[] = [];
+  if (searchType !== 'doc') {
+    const memoryHits = await executeRecall(deps, {
+      query: options.query,
+      limit: totalWanted,
+      offset: 0,
+      strategy: options.strategy,
+      room: options.room,
+      tags: options.tags,
+      type: options.type,
+      memoryType: options.memoryType,
+      filter: options.filter,
+      explain: options.explain,
+      relatedDepth: options.relatedDepth,
+      relatedRelation: options.relatedRelation,
+      pack: false,
+    });
+    memoryHits.forEach((hit, index) => {
+      merged.push({
+        kind: 'memory',
+        score: 1 / (RRF_K + index + 1),
+        distance: hit.distance,
+        similarity: hit.similarity,
+        memory: hit.memory,
+        explain: hit.explain,
+      });
+    });
+  }
+  if (searchType !== 'memory') {
+    const docHits = await searchDocumentChunks(deps.store, deps.provider, options.query, { limit: totalWanted });
+    docHits.forEach((hit, index) => {
+      merged.push({
+        kind: 'document',
+        score: 1 / (RRF_K + index + 1),
+        distance: hit.distance,
+        document: hit.document,
+        chunk: hit.chunk,
+        parentContent: hit.parentContent,
+      });
+    });
+  }
+
+  merged.sort((a, b) => b.score - a.score || a.distance - b.distance);
+  let window = merged.slice(offset, offset + limit);
+  if (options.pack === true) {
+    const budget = options.budgetChars ?? 4000;
+    if (!Number.isFinite(budget) || budget <= 0) throw new RangeError('budgetChars must be a positive number');
+    const picked: UnifiedSearchResult[] = [];
+    let used = 0;
+    for (const hit of window) {
+      const len = hit.kind === 'memory' ? (hit.memory?.content.length ?? 0) : (hit.chunk?.content.length ?? 0);
+      if (picked.length === 0 || used + len <= budget) {
+        picked.push(hit);
+        used += len;
+      }
+    }
+    window = picked;
+  }
+  return window;
 }

@@ -15,6 +15,7 @@ export interface ObservationInsert {
   content: string;
   contentHash: string;
   source: string | null;
+  redactedKinds: string[];
   capturedAt: number;
 }
 
@@ -27,13 +28,15 @@ interface ObservationRow {
   status: string;
   attempts: number;
   captured_at: number;
+  claimed_at: number | null;
   finished_at: number | null;
   memory_ids: string;
   error: string | null;
+  redacted_kinds: string;
 }
 
 const OBS_COLUMNS =
-  'id, session_id, role, content, source, status, attempts, captured_at, finished_at, memory_ids, error';
+  'id, session_id, role, content, source, status, attempts, captured_at, claimed_at, finished_at, memory_ids, error, redacted_kinds';
 
 export class CaptureStore {
   private stmts = new Map<string, PreparedStatement>();
@@ -60,6 +63,13 @@ export class CaptureStore {
     } catch {
       /* corrupt memory_ids payload reads as empty */
     }
+    let redactedKinds: string[] = [];
+    try {
+      const parsed = JSON.parse(row.redacted_kinds ?? '[]') as unknown;
+      if (Array.isArray(parsed)) redactedKinds = parsed.filter((v): v is string => typeof v === 'string');
+    } catch {
+      /* corrupt redacted_kinds payload reads as empty */
+    }
     return {
       id: row.id,
       sessionId: row.session_id,
@@ -69,22 +79,47 @@ export class CaptureStore {
       status: row.status as ObservationStatus,
       attempts: row.attempts,
       capturedAt: row.captured_at,
+      claimedAt: row.claimed_at,
       finishedAt: row.finished_at,
       memoryIds,
       error: row.error,
+      redactedKinds,
     };
   }
 
   /** Inserts a turn, returning the existing id when the content hash was already captured. */
   insertObservation(row: ObservationInsert): { id: string; duplicate: boolean } {
     const insert = this.stmt(
-      `INSERT OR IGNORE INTO ${this.t.observations} (id, session_id, role, content, content_hash, source, status, attempts, captured_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?)`,
-    ).run(row.id, row.sessionId, row.role, row.content, row.contentHash, row.source, row.capturedAt);
+      `INSERT OR IGNORE INTO ${this.t.observations} (id, session_id, role, content, content_hash, source, status, attempts, captured_at, redacted_kinds)
+       VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?)`,
+    ).run(row.id, row.sessionId, row.role, row.content, row.contentHash, row.source, row.capturedAt, JSON.stringify(row.redactedKinds));
     const changes = insert && typeof insert === 'object' && 'changes' in insert ? Number((insert as { changes: unknown }).changes) : 0;
     if (changes > 0) return { id: row.id, duplicate: false };
     const existing = this.stmt(`SELECT id FROM ${this.t.observations} WHERE content_hash = ?`).get<{ id: string }>(row.contentHash);
     return { id: existing?.id ?? row.id, duplicate: true };
+  }
+
+  /** Inserts a full observation row preserving status/history (import path). */
+  insertObservationRow(row: ObservationInsert & { status: ObservationStatus; attempts: number; claimedAt: number | null; finishedAt: number | null; memoryIds: string[]; error: string | null }): void {
+    this.stmt(
+      `INSERT OR IGNORE INTO ${this.t.observations} (id, session_id, role, content, content_hash, source, status, attempts, claimed_at, finished_at, memory_ids, error, redacted_kinds, captured_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      row.id,
+      row.sessionId,
+      row.role,
+      row.content,
+      row.contentHash,
+      row.source,
+      row.status,
+      row.attempts,
+      row.claimedAt,
+      row.finishedAt,
+      JSON.stringify(row.memoryIds),
+      row.error,
+      JSON.stringify(row.redactedKinds),
+      row.capturedAt,
+    );
   }
 
   listObservations(status?: ObservationStatus, limit = 100): Observation[] {
@@ -114,6 +149,36 @@ export class CaptureStore {
     this.stmt(
       `UPDATE ${this.t.observations} SET status = ?, finished_at = ?, memory_ids = ?, error = ? WHERE id = ?`,
     ).run(status, Date.now(), JSON.stringify(memoryIds), error, id);
+  }
+
+  /**
+   * Reaps observations stuck in `extracting` past their lease (e.g. the
+   * extracting process died). Rows below maxAttempts return to pending;
+   * rows at/over maxAttempts are marked failed. Returns reaped count.
+   */
+  reapStaleExtracting(leaseMs: number, maxAttempts: number, now: number = Date.now()): number {
+    const cutoff = now - leaseMs;
+    const stale = this.stmt(
+      `SELECT id, attempts FROM ${this.t.observations} WHERE status = 'extracting' AND claimed_at IS NOT NULL AND claimed_at < ?`,
+    ).all<{ id: string; attempts: number }>(cutoff);
+    const runTx = this.db.transaction(() => {
+      for (const row of stale) {
+        if (row.attempts >= maxAttempts) {
+          this.stmt(`UPDATE ${this.t.observations} SET status = 'failed', finished_at = ?, error = ? WHERE id = ?`).run(
+            now,
+            'lease expired during extraction',
+            row.id,
+          );
+        } else {
+          this.stmt(`UPDATE ${this.t.observations} SET status = 'pending', error = ? WHERE id = ?`).run(
+            'lease expired during extraction; requeued',
+            row.id,
+          );
+        }
+      }
+    });
+    runTx();
+    return stale.length;
   }
 
   /** Returns a claimed observation to pending (attempts already incremented at claim). */

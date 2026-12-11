@@ -49,6 +49,21 @@ export class GraphStore {
     );
   }
 
+  /** Deletes one directed typed edge. Returns true when a row was removed. */
+  deleteEdge(sourceId: string, targetId: string, relation: EdgeRelation): boolean {
+    return this.changesOf(this.stmt(`DELETE FROM ${this.t.edges} WHERE source_id = ? AND target_id = ? AND relation = ?`).run(sourceId, targetId, relation)) > 0;
+  }
+
+  /** Deletes typed edges between two memories in either direction. Returns rows removed. */
+  deleteEdgesBetween(aId: string, bId: string, relation: EdgeRelation): number {
+    const runTx = this.db.transaction(() => {
+      const forward = this.changesOf(this.stmt(`DELETE FROM ${this.t.edges} WHERE source_id = ? AND target_id = ? AND relation = ?`).run(aId, bId, relation));
+      const backward = this.changesOf(this.stmt(`DELETE FROM ${this.t.edges} WHERE source_id = ? AND target_id = ? AND relation = ?`).run(bId, aId, relation));
+      return forward + backward;
+    });
+    return runTx();
+  }
+
   listEdgesFor(memoryId: string): MemoryEdge[] {
     return this.stmt(
       `SELECT source_id, target_id, relation, created_at FROM ${this.t.edges} WHERE source_id = ? OR target_id = ? ORDER BY created_at ASC`,

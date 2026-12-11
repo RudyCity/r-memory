@@ -11,14 +11,26 @@
 import { createHash } from 'node:crypto';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { basename, join, relative, resolve } from 'node:path';
-import type { DocumentSearchResult, EmbeddingProvider, SkillDetail, SkillIndexResult, SkillRecord } from './types.js';
+import type { DocumentSearchResult, EmbeddingProvider, PrivacyMode, SkillDetail, SkillIndexResult, SkillRecord } from './types.js';
 import type { SQLiteStore } from './store.js';
 import { chunkTextDetailed } from './documents.js';
 import { searchDocumentChunks } from './engine-documents.js';
+import { detectSecretKinds, maskSecrets } from './privacy.js';
+import { SecretDetectedError } from '../errors.js';
 
 export interface SkillDeps {
   store: SQLiteStore;
   provider: EmbeddingProvider;
+  privacyMode: PrivacyMode;
+}
+
+function applyPrivacy(content: string, mode: PrivacyMode): { content: string; kinds: string[] } {
+  if (mode === 'off') return { content, kinds: [] };
+  const kinds = detectSecretKinds(content);
+  if (kinds.length === 0) return { content, kinds: [] };
+  if (mode === 'strict') throw new SecretDetectedError(kinds);
+  const masked = maskSecrets(content);
+  return { content: masked.text, kinds: masked.kinds };
 }
 
 const TEXT_EXTENSIONS = new Set([
@@ -74,12 +86,13 @@ export async function indexSkillDirectoryOf(deps: SkillDeps, dirPath: string): P
   absoluteFiles.sort();
 
   const hash = createHash('sha256');
-  const files: Array<{ rel: string; content: string; bytes: number }> = [];
+  const files: Array<{ rel: string; content: string; bytes: number; redactedKinds: string[] }> = [];
   let totalBytes = 0;
   for (const absPath of absoluteFiles) {
     const fileStat = await stat(absPath);
     if (fileStat.size > MAX_FILE_BYTES) continue;
-    const content = await readFile(absPath, 'utf8');
+    const rawContent = await readFile(absPath, 'utf8');
+    const { content, kinds: redactedKinds } = applyPrivacy(rawContent, deps.privacyMode);
     const bytes = Buffer.byteLength(content, 'utf8');
     const rel = relative(absRoot, absPath).split('\\').join('/');
     hash.update(rel);
@@ -88,7 +101,7 @@ export async function indexSkillDirectoryOf(deps: SkillDeps, dirPath: string): P
     hash.update('\u0000');
     hash.update(content);
     hash.update('\u0000');
-    files.push({ rel, content, bytes });
+    files.push({ rel, content, bytes, redactedKinds });
     totalBytes += bytes;
   }
   const contentHash = `sha256:${hash.digest('hex')}`;
@@ -108,7 +121,11 @@ export async function indexSkillDirectoryOf(deps: SkillDeps, dirPath: string): P
         id: docId,
         title: file.rel,
         content: file.content,
-        metadata: { skill: slug, path: file.rel },
+        metadata: {
+          skill: slug,
+          path: file.rel,
+          ...(file.redactedKinds.length > 0 ? { redacted: { kinds: file.redactedKinds } } : {}),
+        },
         contentType: 'skill',
         createdAt: now,
         updatedAt: now,
@@ -135,6 +152,8 @@ export async function indexSkillDirectoryOf(deps: SkillDeps, dirPath: string): P
     contentHash,
     fileCount: files.length,
     totalBytes,
+    usageCount: existing?.usageCount ?? 0,
+    approved: existing?.approved ?? false,
     indexedAt: existing?.indexedAt ?? now,
     updatedAt: now,
   });

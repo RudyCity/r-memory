@@ -1,9 +1,53 @@
 /**
- * Failure types raised by the memory engine on its two policy refusals:
- * writing a secret in strict privacy mode, and writing a value that was
- * previously forgotten as wrong (tombstoned). All other validation keeps
- * the historical `TypeError` / `RangeError` shapes callers already handle.
+ * Failure taxonomy for the memory engine.
+ *
+ * Two policy refusals have dedicated classes (secret detected, rejected
+ * value). Everything new derives from `MemoryError` with a stable `code`;
+ * historical validation keeps `TypeError` / `RangeError` shapes callers
+ * already handle (both classify as `VALIDATION` via `errorCodeOf`).
  */
+
+export type MemoryErrorCode =
+  | 'SECRET_DETECTED'
+  | 'REJECTED_VALUE'
+  | 'VALIDATION'
+  | 'NOT_FOUND'
+  | 'READ_ONLY'
+  | 'INTERNAL';
+
+/** Base class for engine failures carrying a stable machine-readable code. */
+export class MemoryError extends Error {
+  readonly code: MemoryErrorCode;
+
+  constructor(code: MemoryErrorCode, message: string) {
+    super(message);
+    this.name = new.target.name;
+    this.code = code;
+  }
+}
+
+/** Thrown by write verbs when the engine was opened read-only. */
+export class ReadOnlyError extends MemoryError {
+  constructor(operation = 'write') {
+    super('READ_ONLY', `RMemory was opened read-only; cannot ${operation}`);
+  }
+}
+
+/** Thrown when a named entity (room, document, skill) does not exist. */
+export class NotFoundError extends MemoryError {
+  constructor(entity: string, id: string) {
+    super('NOT_FOUND', `${entity} not found: ${id}`);
+  }
+}
+
+/** Classifies any thrown value into the engine taxonomy. */
+export function errorCodeOf(error: unknown): MemoryErrorCode {
+  if (error instanceof MemoryError) return error.code;
+  if (error instanceof SecretDetectedError) return 'SECRET_DETECTED';
+  if (error instanceof RejectedValueError) return 'REJECTED_VALUE';
+  if (error instanceof TypeError || error instanceof RangeError) return 'VALIDATION';
+  return 'INTERNAL';
+}
 
 /** Thrown when `remember`/`update` is given secret-looking content while privacy mode is `strict`. */
 export class SecretDetectedError extends Error {

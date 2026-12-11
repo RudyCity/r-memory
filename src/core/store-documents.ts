@@ -30,6 +30,8 @@ export interface DocumentRecordInsert {
   content: string;
   metadata: Record<string, unknown>;
   contentType: string;
+  parentId?: string | null;
+  sortOrder?: number;
   createdAt: number;
   updatedAt: number;
 }
@@ -69,18 +71,26 @@ export class DocumentStore {
 
     // ----------------------------------------------------------------- documents
 
-  insertDocumentWithChunks(
-    record: { id: string; title: string; content: string; metadata: Record<string, unknown>; contentType: string; createdAt: number; updatedAt: number },
-    chunks: ChunkInsert[],
-  ): void {
+  insertDocumentWithChunks(record: DocumentRecordInsert, chunks: ChunkInsert[]): void {
     const t = this.t;
     const runTx = this.db.transaction(() => {
       this.stmt(`
-        INSERT INTO ${t.documents} (id, title, content, metadata, content_type, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO ${t.documents} (id, title, content, metadata, content_type, parent_id, sort_order, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET title = excluded.title, content = excluded.content,
-          metadata = excluded.metadata, content_type = excluded.content_type, updated_at = excluded.updated_at
-      `).run(record.id, record.title, record.content, JSON.stringify(record.metadata), record.contentType, record.createdAt, record.updatedAt);
+          metadata = excluded.metadata, content_type = excluded.content_type,
+          parent_id = excluded.parent_id, sort_order = excluded.sort_order, updated_at = excluded.updated_at
+      `).run(
+        record.id,
+        record.title,
+        record.content,
+        JSON.stringify(record.metadata),
+        record.contentType,
+        record.parentId ?? null,
+        record.sortOrder ?? 0,
+        record.createdAt,
+        record.updatedAt,
+      );
       if (this.vecLoaded()) {
         this.stmt(`DELETE FROM ${t.vecChunks} WHERE rowid IN (SELECT rowid FROM ${t.chunks} WHERE document_id = ?)`).run(record.id);
       }
@@ -114,38 +124,97 @@ export class DocumentStore {
     runTx();
   }
 
-  private toDocumentRecord(row: { id: string; title: string; content: string; metadata: string; content_type: string; created_at: number; updated_at: number }, chunkCount?: number): DocumentRecord {
+  private toDocumentRecord(
+    row: {
+      id: string; title: string; content: string; metadata: string; content_type: string;
+      parent_id?: string | null; sort_order?: number; has_children?: number;
+      created_at: number; updated_at: number;
+    },
+    chunkCount?: number,
+  ): DocumentRecord {
     return {
       id: row.id,
       title: row.title,
       content: row.content,
       metadata: JSON.parse(row.metadata) as Record<string, unknown>,
       contentType: row.content_type,
+      parentId: row.parent_id ?? null,
+      sortOrder: row.sort_order ?? 0,
+      depth: 0,
+      hasChildren: (row.has_children ?? 0) > 0,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       ...(chunkCount !== undefined ? { chunkCount } : {}),
     };
   }
 
+  /** Fills derived depth by walking parent chains (cached per call). */
+  private fillDepths(records: DocumentRecord[]): DocumentRecord[] {
+    const cache = new Map<string, number>();
+    const depthOf = (id: string, parentId: string | null, seen: Set<string>): number => {
+      const cached = cache.get(id);
+      if (cached !== undefined) return cached;
+      if (!parentId || seen.has(id)) {
+        cache.set(id, 0);
+        return 0;
+      }
+      seen.add(id);
+      const parent = this.stmt(`SELECT parent_id FROM ${this.t.documents} WHERE id = ?`).get<{ parent_id: string | null }>(parentId);
+      const depth = parent ? depthOf(parentId, parent.parent_id, seen) + 1 : 1;
+      cache.set(id, depth);
+      return depth;
+    };
+    for (const record of records) {
+      record.depth = depthOf(record.id, record.parentId, new Set());
+    }
+    return records;
+  }
+
   getDocument(id: string): DocumentRecord | null {
     const t = this.t;
     const row = this.stmt(
-      `SELECT d.id, d.title, d.content, d.metadata, d.content_type, d.created_at, d.updated_at,
-              (SELECT COUNT(*) FROM ${t.chunks} c WHERE c.document_id = d.id) AS c FROM ${t.documents} d WHERE d.id = ?`,
-    ).get<{ id: string; title: string; content: string; metadata: string; content_type: string; created_at: number; updated_at: number; c: number }>(id);
-    return row ? this.toDocumentRecord(row, row.c) : null;
+      `SELECT d.id, d.title, d.content, d.metadata, d.content_type, d.parent_id, d.sort_order, d.created_at, d.updated_at,
+              (SELECT COUNT(*) FROM ${t.chunks} c WHERE c.document_id = d.id) AS c,
+              EXISTS (SELECT 1 FROM ${t.documents} child WHERE child.parent_id = d.id) AS has_children
+       FROM ${t.documents} d WHERE d.id = ?`,
+    ).get<{ id: string; title: string; content: string; metadata: string; content_type: string; parent_id: string | null; sort_order: number; created_at: number; updated_at: number; c: number; has_children: number }>(id);
+    return row ? this.fillDepths([this.toDocumentRecord(row, row.c)])[0] : null;
   }
 
   listDocuments(limit = 100, offset = 0): DocumentRecord[] {
     this.requireLimit(limit);
     const t = this.t;
-    return this.stmt(
-      `SELECT d.id, d.title, d.content, d.metadata, d.content_type, d.created_at, d.updated_at,
-              (SELECT COUNT(*) FROM ${t.chunks} c WHERE c.document_id = d.id) AS c
+    const rows = this.stmt(
+      `SELECT d.id, d.title, d.content, d.metadata, d.content_type, d.parent_id, d.sort_order, d.created_at, d.updated_at,
+              (SELECT COUNT(*) FROM ${t.chunks} c WHERE c.document_id = d.id) AS c,
+              EXISTS (SELECT 1 FROM ${t.documents} child WHERE child.parent_id = d.id) AS has_children
        FROM ${t.documents} d ORDER BY d.updated_at DESC LIMIT ? OFFSET ?`,
     )
-      .all<{ id: string; title: string; content: string; metadata: string; content_type: string; created_at: number; updated_at: number; c: number }>(limit, offset)
+      .all<{ id: string; title: string; content: string; metadata: string; content_type: string; parent_id: string | null; sort_order: number; created_at: number; updated_at: number; c: number; has_children: number }>(limit, offset)
       .map((row) => this.toDocumentRecord(row, row.c));
+    return this.fillDepths(rows);
+  }
+
+  listDocumentChildren(parentId: string | null, limit = 100, offset = 0): DocumentRecord[] {
+    this.requireLimit(limit);
+    const t = this.t;
+    const where = parentId === null ? 'd.parent_id IS NULL' : 'd.parent_id = ?';
+    const params = parentId === null ? [limit, offset] : [parentId, limit, offset];
+    const rows = this.stmt(
+      `SELECT d.id, d.title, d.content, d.metadata, d.content_type, d.parent_id, d.sort_order, d.created_at, d.updated_at,
+              (SELECT COUNT(*) FROM ${t.chunks} c WHERE c.document_id = d.id) AS c,
+              EXISTS (SELECT 1 FROM ${t.documents} child WHERE child.parent_id = d.id) AS has_children
+       FROM ${t.documents} d WHERE ${where} ORDER BY d.sort_order ASC, d.title ASC LIMIT ? OFFSET ?`,
+    ).all<{ id: string; title: string; content: string; metadata: string; content_type: string; parent_id: string | null; sort_order: number; created_at: number; updated_at: number; c: number; has_children: number }>(...params);
+    return this.fillDepths(rows.map((row) => this.toDocumentRecord(row, row.c)));
+  }
+
+  updateDocumentParent(id: string, parentId: string | null, sortOrder: number): boolean {
+    return (
+      this.changesOf(
+        this.stmt(`UPDATE ${this.t.documents} SET parent_id = ?, sort_order = ?, updated_at = ? WHERE id = ?`).run(parentId, sortOrder, Date.now(), id),
+      ) > 0
+    );
   }
 
   deleteDocument(id: string): boolean {
@@ -210,7 +279,9 @@ export class DocumentStore {
     const typeClause = contentType !== undefined ? ' AND d.content_type = ?' : ` AND d.content_type != 'skill'`;
     const rows = this.stmt(`
       SELECT c.id, c.document_id, c.chunk_index, c.heading, c.content, c.is_parent, c.parent_id, c.char_start, c.char_end, c.created_at,
-             d.title, d.content AS doc_content, d.metadata, d.content_type, d.created_at AS doc_created, d.updated_at AS doc_updated,
+             d.title, d.content AS doc_content, d.metadata, d.content_type, d.parent_id AS doc_parent, d.sort_order AS doc_sort,
+             EXISTS (SELECT 1 FROM ${t.documents} child WHERE child.parent_id = d.id) AS doc_has_children,
+             d.created_at AS doc_created, d.updated_at AS doc_updated,
              bm25(${t.chunksFts}) AS score
       FROM ${t.chunksFts} f
       JOIN ${t.chunks} c ON c.rowid = f.rowid
@@ -220,10 +291,12 @@ export class DocumentStore {
     `).all<{
       id: string; document_id: string; chunk_index: number; heading: string | null; content: string;
       is_parent: number; parent_id: string | null; char_start: number | null; char_end: number | null; created_at: number;
-      title: string; doc_content: string; metadata: string; content_type: string; doc_created: number; doc_updated: number;
+      title: string; doc_content: string; metadata: string; content_type: string;
+      doc_parent: string | null; doc_sort: number; doc_has_children: number;
+      doc_created: number; doc_updated: number;
       score: number;
     }>(match, ...(contentType !== undefined ? [contentType] : []), limit);
-    return rows.map((row) => ({
+    const mapped = rows.map((row) => ({
       chunk: this.toChunk(row),
       document: this.toDocumentRecord({
         id: row.document_id,
@@ -231,11 +304,16 @@ export class DocumentStore {
         content: row.doc_content,
         metadata: row.metadata,
         content_type: row.content_type,
+        parent_id: row.doc_parent,
+        sort_order: row.doc_sort,
+        has_children: row.doc_has_children,
         created_at: row.doc_created,
         updated_at: row.doc_updated,
       }),
       score: row.score,
     }));
+    this.fillDepths([...new Map(mapped.map((r) => [r.document.id, r.document])).values()]);
+    return mapped;
   }
 
   /**
@@ -263,7 +341,9 @@ export class DocumentStore {
       const typeClause = contentType !== undefined ? ' AND d.content_type = ?' : ` AND d.content_type != 'skill'`;
       const rows = this.stmt(`
         SELECT c.id, c.document_id, c.chunk_index, c.heading, c.content, c.is_parent, c.parent_id, c.char_start, c.char_end, c.created_at,
-               d.title, d.content AS doc_content, d.metadata, d.content_type, d.created_at AS doc_created, d.updated_at AS doc_updated,
+               d.title, d.content AS doc_content, d.metadata, d.content_type, d.parent_id AS doc_parent, d.sort_order AS doc_sort,
+               EXISTS (SELECT 1 FROM ${t.documents} child WHERE child.parent_id = d.id) AS doc_has_children,
+               d.created_at AS doc_created, d.updated_at AS doc_updated,
                v.distance
         FROM ${t.vecChunks} v
         JOIN ${t.chunks} c ON c.rowid = v.rowid
@@ -273,10 +353,12 @@ export class DocumentStore {
       `).all<{
         id: string; document_id: string; chunk_index: number; heading: string | null; content: string;
         is_parent: number; parent_id: string | null; char_start: number | null; char_end: number | null; created_at: number;
-        title: string; doc_content: string; metadata: string; content_type: string; doc_created: number; doc_updated: number;
+        title: string; doc_content: string; metadata: string; content_type: string;
+        doc_parent: string | null; doc_sort: number; doc_has_children: number;
+        doc_created: number; doc_updated: number;
         distance: number;
       }>(encodeVector(queryEmbedding), k, ...(contentType !== undefined ? [contentType] : []));
-      return rows.slice(0, limit).map((row) => ({
+      const mapped = rows.slice(0, limit).map((row) => ({
         chunk: this.toChunk(row),
         document: this.toDocumentRecord({
           id: row.document_id,
@@ -284,12 +366,17 @@ export class DocumentStore {
           content: row.doc_content,
           metadata: row.metadata,
           content_type: row.content_type,
+          parent_id: row.doc_parent,
+          sort_order: row.doc_sort,
+          has_children: row.doc_has_children,
           created_at: row.doc_created,
           updated_at: row.doc_updated,
         }),
         distance: row.distance,
         similarity: 1 - row.distance,
       }));
+      this.fillDepths([...new Map(mapped.map((r) => [r.document.id, r.document])).values()]);
+      return mapped;
     }
 
     const queryArr = new Float32Array(queryEmbedding);
@@ -323,8 +410,8 @@ export class DocumentStore {
 
   upsertSkill(record: SkillRecord): void {
     this.stmt(`
-      INSERT INTO ${this.t.skills} (slug, name, source_path, content_hash, file_count, total_bytes, indexed_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO ${this.t.skills} (slug, name, source_path, content_hash, file_count, total_bytes, usage_count, approved, indexed_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(slug) DO UPDATE SET name = excluded.name, source_path = excluded.source_path,
         content_hash = excluded.content_hash, file_count = excluded.file_count,
         total_bytes = excluded.total_bytes, updated_at = excluded.updated_at
@@ -335,12 +422,26 @@ export class DocumentStore {
       record.contentHash,
       record.fileCount,
       record.totalBytes,
+      record.usageCount,
+      record.approved ? 1 : 0,
       record.indexedAt,
       record.updatedAt,
     );
   }
 
-  private toSkillRecord(row: { slug: string; name: string; source_path: string; content_hash: string; file_count: number; total_bytes: number; indexed_at: number; updated_at: number }): SkillRecord {
+  recordSkillUsage(slug: string): boolean {
+    return (
+      this.changesOf(this.stmt(`UPDATE ${this.t.skills} SET usage_count = usage_count + 1, updated_at = ? WHERE slug = ?`).run(Date.now(), slug)) > 0
+    );
+  }
+
+  setSkillApproved(slug: string, approved: boolean): boolean {
+    return (
+      this.changesOf(this.stmt(`UPDATE ${this.t.skills} SET approved = ?, updated_at = ? WHERE slug = ?`).run(approved ? 1 : 0, Date.now(), slug)) > 0
+    );
+  }
+
+  private toSkillRecord(row: { slug: string; name: string; source_path: string; content_hash: string; file_count: number; total_bytes: number; usage_count?: number; approved?: number; indexed_at: number; updated_at: number }): SkillRecord {
     return {
       slug: row.slug,
       name: row.name,
@@ -348,6 +449,8 @@ export class DocumentStore {
       contentHash: row.content_hash,
       fileCount: row.file_count,
       totalBytes: row.total_bytes,
+      usageCount: row.usage_count ?? 0,
+      approved: (row.approved ?? 0) === 1,
       indexedAt: row.indexed_at,
       updatedAt: row.updated_at,
     };
@@ -355,16 +458,16 @@ export class DocumentStore {
 
   getSkillRecord(slug: string): SkillRecord | null {
     const row = this.stmt(
-      `SELECT slug, name, source_path, content_hash, file_count, total_bytes, indexed_at, updated_at FROM ${this.t.skills} WHERE slug = ?`,
-    ).get<{ slug: string; name: string; source_path: string; content_hash: string; file_count: number; total_bytes: number; indexed_at: number; updated_at: number }>(slug);
+      `SELECT slug, name, source_path, content_hash, file_count, total_bytes, usage_count, approved, indexed_at, updated_at FROM ${this.t.skills} WHERE slug = ?`,
+    ).get<{ slug: string; name: string; source_path: string; content_hash: string; file_count: number; total_bytes: number; usage_count: number; approved: number; indexed_at: number; updated_at: number }>(slug);
     return row ? this.toSkillRecord(row) : null;
   }
 
   listSkillRecords(): SkillRecord[] {
     return this.stmt(
-      `SELECT slug, name, source_path, content_hash, file_count, total_bytes, indexed_at, updated_at FROM ${this.t.skills} ORDER BY slug ASC`,
+      `SELECT slug, name, source_path, content_hash, file_count, total_bytes, usage_count, approved, indexed_at, updated_at FROM ${this.t.skills} ORDER BY slug ASC`,
     )
-      .all<{ slug: string; name: string; source_path: string; content_hash: string; file_count: number; total_bytes: number; indexed_at: number; updated_at: number }>()
+      .all<{ slug: string; name: string; source_path: string; content_hash: string; file_count: number; total_bytes: number; usage_count: number; approved: number; indexed_at: number; updated_at: number }>()
       .map((row) => this.toSkillRecord(row));
   }
 
@@ -373,6 +476,30 @@ export class DocumentStore {
     return this.stmt(`SELECT id FROM ${this.t.documents} WHERE id LIKE ? ESCAPE '\\' ORDER BY id ASC`)
       .all<{ id: string }>(`${escaped}%`)
       .map((r) => r.id);
+  }
+
+  /** Mean of each document's non-parent chunk embeddings (for doc similarity). */
+  documentMeanVectors(): Array<{ documentId: string; vector: number[] }> {
+    const rows = this.stmt(
+      `SELECT document_id, embedding FROM ${this.t.chunks} WHERE is_parent = 0 AND embedding IS NOT NULL`,
+    ).all<{ document_id: string; embedding: Uint8Array }>();
+    const sums = new Map<string, { sum: number[]; count: number }>();
+    for (const row of rows) {
+      let vector: Float32Array;
+      try {
+        vector = decodeVector(row.embedding);
+      } catch {
+        continue;
+      }
+      const entry = sums.get(row.document_id) ?? { sum: new Array<number>(vector.length).fill(0), count: 0 };
+      for (let i = 0; i < vector.length; i++) entry.sum[i] += vector[i];
+      entry.count++;
+      sums.set(row.document_id, entry);
+    }
+    return [...sums.entries()].map(([documentId, entry]) => ({
+      documentId,
+      vector: entry.sum.map((v) => v / entry.count),
+    }));
   }
 
   listDocumentChunks(documentId: string): DocumentChunk[] {

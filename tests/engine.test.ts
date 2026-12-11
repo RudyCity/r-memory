@@ -546,7 +546,7 @@ describe('export/import', () => {
       await mem.addDocument({ pathOrBuffer: Buffer.from('Full bundle document body text. '.repeat(8)), type: 'txt' });
 
       const bundle = mem.exportAll();
-      expect(bundle.version).toBe(3);
+      expect(bundle.version).toBe(4);
       expect(bundle.memories.length).toBeGreaterThanOrEqual(2);
       expect(bundle.rooms.map((r) => r.slug)).toContain('ops');
       expect(bundle.documents.length).toBe(1);

@@ -19,6 +19,7 @@ export class CacheStore {
     private t: StoreTables,
     private dimensions: number,
     private vecLoaded: () => boolean,
+    private readOnly = false,
   ) {}
 
   private stmt(sql: string): PreparedStatement {
@@ -66,7 +67,7 @@ export class CacheStore {
   getCache(queryEmbedding: number[], threshold: number): string | null {
     assertEmbeddingDimensions(this.dimensions, queryEmbedding);
     if (!Number.isFinite(threshold) || threshold < 0) throw new RangeError('threshold must be a non-negative number');
-    this.deleteExpiredCache();
+    if (!this.readOnly) this.deleteExpiredCache();
     const t = this.t;
     const buffer = encodeVector(queryEmbedding);
     const now = Math.floor(Date.now() / 1000);

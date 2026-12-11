@@ -8,6 +8,7 @@ import type {
   EmbeddingProvider,
   ExportEntry,
   FullExport,
+  FullImportResult,
   ImportResult,
   PrivacyMode,
   Room,
@@ -131,18 +132,22 @@ function applyPrivacyToImportedText(text: string, mode: PrivacyMode): { text: st
       })),
     }));
     return {
-      version: 3,
+      version: 4,
       exportedAt: Date.now(),
       memories: deps.store.exportRows(),
       rooms: deps.store.listRooms().map((room) => ({ slug: room.slug, title: room.title, description: room.description })),
       edges: deps.store.listAllEdges(1_000_000),
       documents,
+      tombstones: deps.store.listTombstones(),
+      timeline: deps.store.listAllTimeline(1_000_000),
+      observations: deps.store.listObservations(undefined, 1_000_000),
+      skills: deps.store.listSkillRecords(),
     };
   }
 
-  /** Restores a bundle produced by `exportAll()` into this store. */
-  export async function applyFullImport(deps: PortabilityDeps, bundle: FullExport): Promise<ImportResult & { rooms: number; edges: number; documents: number }> {
-    if (!bundle || bundle.version !== 3) throw new TypeError('Unsupported export bundle version (expected 3)');
+  /** Restores a bundle produced by `exportAll()` into this store (v3 and v4 bundles accepted). */
+  export async function applyFullImport(deps: PortabilityDeps, bundle: FullExport): Promise<FullImportResult> {
+    if (!bundle || (bundle.version !== 3 && bundle.version !== 4)) throw new TypeError('Unsupported export bundle version (expected 3 or 4)');
     const result = await importMemoriesJSONL(deps, (bundle.memories ?? []).map((entry) => JSON.stringify(entry)).join('\n'));
 
     let rooms = 0;
@@ -181,6 +186,8 @@ function applyPrivacyToImportedText(text: string, mode: PrivacyMode): { text: st
           content: processedContent.text,
           metadata: doc.record.metadata,
           contentType: doc.record.contentType,
+          parentId: doc.record.parentId ?? null,
+          sortOrder: doc.record.sortOrder ?? 0,
           createdAt: doc.record.createdAt,
           updatedAt: doc.record.updatedAt,
         },
@@ -197,7 +204,46 @@ function applyPrivacyToImportedText(text: string, mode: PrivacyMode): { text: st
       }
     }
 
-    return { ...result, rooms, edges, documents };
+    let tombstones = 0;
+    for (const tombstone of bundle.tombstones ?? []) {
+      deps.store.insertTombstoneRow(tombstone);
+      tombstones++;
+    }
+
+    let timeline = 0;
+    for (const event of [...(bundle.timeline ?? [])].sort((a, b) => a.id - b.id)) {
+      deps.store.insertTimelineRow(event.memoryId, event.type, event.metadata, event.createdAt);
+      timeline++;
+    }
+
+    let observations = 0;
+    for (const observation of bundle.observations ?? []) {
+      deps.store.insertObservationRow({
+        id: observation.id,
+        sessionId: observation.sessionId,
+        role: observation.role,
+        content: observation.content,
+        contentHash: contentValueHash(`${observation.sessionId}\u0000${observation.content}`),
+        source: observation.source,
+        redactedKinds: observation.redactedKinds ?? [],
+        capturedAt: observation.capturedAt,
+        status: observation.status,
+        attempts: observation.attempts,
+        claimedAt: observation.claimedAt ?? null,
+        finishedAt: observation.finishedAt ?? null,
+        memoryIds: observation.memoryIds ?? [],
+        error: observation.error ?? null,
+      });
+      observations++;
+    }
+
+    let skills = 0;
+    for (const skill of bundle.skills ?? []) {
+      deps.store.upsertSkill(skill);
+      skills++;
+    }
+
+    return { ...result, rooms, edges, documents, tombstones, timeline, observations, skills };
   }
 
   // ---------------------------------------------------------------------- cache

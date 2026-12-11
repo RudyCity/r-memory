@@ -1,5 +1,5 @@
 ﻿/**
- * Schema creation and migration for the SQLite store (schema v4).
+ * Schema creation and migration for the SQLite store (schema v6).
  *
  * Owns every DDL statement: table creation, per-collection schema
  * versioning, column backfills for legacy databases, the v2 -> v3 data
@@ -146,6 +146,7 @@ export function buildStoreTables(collectionName: string): StoreTables {
       CREATE TABLE IF NOT EXISTS ${t.documents} (
         id TEXT PRIMARY KEY, title TEXT NOT NULL, content TEXT NOT NULL,
         metadata TEXT NOT NULL, content_type TEXT NOT NULL,
+        parent_id TEXT, sort_order INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS ${t.chunks} (
@@ -161,11 +162,12 @@ export function buildStoreTables(collectionName: string): StoreTables {
         content TEXT NOT NULL, content_hash TEXT UNIQUE NOT NULL, source TEXT,
         status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
         claimed_at INTEGER, finished_at INTEGER, memory_ids TEXT NOT NULL DEFAULT '[]',
-        error TEXT, captured_at INTEGER NOT NULL
+        error TEXT, redacted_kinds TEXT NOT NULL DEFAULT '[]', captured_at INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS ${t.skills} (
         slug TEXT PRIMARY KEY, name TEXT NOT NULL, source_path TEXT NOT NULL,
         content_hash TEXT NOT NULL, file_count INTEGER NOT NULL, total_bytes INTEGER NOT NULL,
+        usage_count INTEGER NOT NULL DEFAULT 0, approved INTEGER NOT NULL DEFAULT 0,
         indexed_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
       );
     `);
@@ -200,6 +202,19 @@ export function buildStoreTables(collectionName: string): StoreTables {
         INSERT INTO ${t.chunksFts}(rowid, content) VALUES (new.rowid, coalesce(new.heading, '') || ' ' || new.content);
       END;
     `);
+  }
+
+  /**
+   * v5 -> v6: capture redaction audit column, document hierarchy columns
+   * (parent_id/sort_order; depth/path derived on read), skill usage and
+   * approval columns.
+   */
+  export function migrateToV6(db: SqliteDriver, t: StoreTables): void {
+    ensureColumn(db, t.observations, 'redacted_kinds', "TEXT NOT NULL DEFAULT '[]'");
+    ensureColumn(db, t.documents, 'parent_id', 'TEXT');
+    ensureColumn(db, t.documents, 'sort_order', 'INTEGER NOT NULL DEFAULT 0');
+    ensureColumn(db, t.skills, 'usage_count', 'INTEGER NOT NULL DEFAULT 0');
+    ensureColumn(db, t.skills, 'approved', 'INTEGER NOT NULL DEFAULT 0');
   }
 
   /**

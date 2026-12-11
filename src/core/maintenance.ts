@@ -6,6 +6,16 @@
 
 import type {
   AgingCleanupResult,
+  EdgeRelation,
+  MemoryEdge,
+  Room,
+  TimelineEvent,
+  Tombstone,
+  BulkForgetOptions,
+  BulkForgetResult,
+  ContradictionPairInfo,
+  ForgetOptions,
+  UpdateInput,
   AgingOptions,
   AgingPreview,
   ConsolidateOptions,
@@ -26,7 +36,7 @@ import type {
   RoomSummary,
 } from './types.js';
 import { randomUUID } from 'node:crypto';
-import type { SQLiteStore } from './store.js';
+import { type MemoryPatch, type SQLiteStore } from './store.js';
 import {
   accessSignal,
   cosineDistance,
@@ -36,13 +46,41 @@ import {
   tokenSet,
 } from './scoring.js';
 import { normalizeVector } from '../embeddings/shared.js';
+import {
+  validateAuthor,
+  validateAuthorType,
+  validateContent,
+  validateImportance,
+  validateRoomSlug,
+  validateSourceType,
+  validateTags,
+  resolveMemoryType,
+  validateEpochMs,
+} from './validate.js';
 import { chunkTextDetailed } from './documents.js';
+import { contentValueHash } from './store-support.js';
+
+/** Engine services the extracted partial-update operation needs. */
+export interface UpdateDeps {
+  store: SQLiteStore;
+  provider: EmbeddingProvider;
+  applyPrivacy: (text: string) => { text: string; kinds: string[] };
+  assertNotTombstoned: (content: string) => void;
+  invalidateRecallCache?: () => void;
+}
 
 /** The engine services the extracted operations need. */
 export interface EngineDeps {
   store: SQLiteStore;
   provider: EmbeddingProvider;
   remember: (input: RememberInput) => Promise<string>;
+}
+
+/** EngineDeps plus the mutation callbacks bulk operations need. */
+export interface BulkDeps extends EngineDeps {
+  forget: (id: string, options?: ForgetOptions) => boolean;
+  update: (id: string, patch: UpdateInput) => Promise<Memory | null>;
+  invalidateRecallCache: () => void;
 }
 
 const MAX_LIMIT = 10000;
@@ -507,3 +545,303 @@ function assertLimit(limit: number): void {
     return { deprecatedIds: aging.deprecatedIds, prunedIds: pruned.ids };
   }
 
+/**
+   * Stores many memories, validating every input's shape up front so a
+   * malformed row fails before anything is written. Runtime policy
+   * failures (strict privacy, tombstones) can still stop mid-batch.
+   */
+  export async function rememberManyOf(deps: EngineDeps, inputs: RememberInput[]): Promise<string[]> {
+    if (!Array.isArray(inputs)) throw new TypeError('rememberMany expects an array of remember inputs');
+    for (const input of inputs) {
+      const content = validateContent(input.content);
+      validateTags(input.tags);
+      if (input.importance !== undefined) validateImportance(input.importance);
+      if (input.author !== undefined) validateAuthor(input.author);
+      if (input.authorType !== undefined) validateAuthorType(input.authorType, 'agent');
+      if (input.sourceType !== undefined) validateSourceType(input.sourceType, 'user');
+      resolveMemoryType(input.memoryType ?? input.type, content);
+      if (input.room !== undefined) validateRoomSlug(input.room);
+    }
+    const ids: string[] = [];
+    for (const input of inputs) ids.push(await deps.remember(input));
+    return ids;
+  }
+
+  /** Soft-deletes (or hard-erases with `hard: true`) every active memory carrying a tag. */
+  export function forgetByTagOf(deps: BulkDeps, tag: string, options: BulkForgetOptions = {}): BulkForgetResult {
+    const cleaned = validateTags([tag]);
+    if (cleaned.length === 0) throw new TypeError('tag must not be empty');
+    const ids = deps.store.listMemories({ tags: cleaned, limit: MAX_LIMIT }).map((m) => m.id);
+    for (const id of ids) deps.forget(id, options);
+    return { forgotten: ids.length, ids };
+  }
+
+  /** Deprecates aged, rarely-accessed memories (same candidate rules as aging). */
+  export function forgetColdOf(deps: BulkDeps, options: AgingOptions & BulkForgetOptions = {}): BulkForgetResult {
+    if (options.hard === true) {
+      const preview = agingPreviewOf(deps.store, options);
+      const ids = preview.candidates.map((m) => m.id);
+      for (const id of ids) deps.forget(id, { hard: true, reason: options.reason });
+      return { forgotten: ids.length, ids };
+    }
+    const result = agingCleanupOf(deps.store, options);
+    if (result.deprecatedIds.length > 0) deps.invalidateRecallCache();
+    return { forgotten: result.deprecatedIds.length, ids: result.deprecatedIds };
+  }
+
+  /** Soft-deletes (or hard-erases) every active memory. */
+  export function forgetAllOf(deps: BulkDeps, options: BulkForgetOptions = {}): BulkForgetResult {
+    const ids = deps.store.listMemories({ limit: MAX_LIMIT }).map((m) => m.id);
+    for (const id of ids) deps.forget(id, options);
+    return { forgotten: ids.length, ids };
+  }
+
+  /** All contradiction pairs currently linked, with both memories resolved. */
+  export function contradictionsOf(store: SQLiteStore): ContradictionPairInfo[] {
+    const seen = new Set<string>();
+    const out: ContradictionPairInfo[] = [];
+    for (const edge of store.listAllEdges(MAX_LIMIT)) {
+      if (edge.relation !== 'contradicts') continue;
+      const [aId, bId] = [edge.sourceId, edge.targetId].sort();
+      const key = `${aId}|${bId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ aId, bId, a: store.getMemory(aId), b: store.getMemory(bId) });
+    }
+    return out;
+  }
+
+  /** Removes both directions of a contradiction link. */
+  export function undoContradictionOf(deps: BulkDeps, aId: string, bId: string): boolean {
+    const removed = deps.store.deleteEdgesBetween(aId, bId, 'contradicts');
+    if (removed === 0) return false;
+    deps.store.appendTimeline(aId, 'contradiction_undone', { with: bId });
+    deps.invalidateRecallCache();
+    return true;
+  }
+
+  /** Removes a supersedes link and restores the superseded memory. */
+  export function undoSupersedeOf(deps: BulkDeps, oldId: string, newId: string): boolean {
+    if (!deps.store.deleteEdge(oldId, newId, 'supersedes')) return false;
+    const old = deps.store.getMemory(oldId);
+    if (old && old.deprecatedAt !== null) {
+      deps.store.setDeprecated(oldId, null);
+      deps.store.appendTimeline(oldId, 'supersession_undone', { wasReplacedBy: newId });
+    }
+    deps.invalidateRecallCache();
+    return true;
+  }
+
+  /** Adjusts importance by a small delta (helpful +0.1, unhelpful −0.1 by default). Returns the new importance, or null. */
+  export async function feedbackOf(deps: BulkDeps, id: string, helpful: boolean, delta = 0.1): Promise<number | null> {
+    if (!Number.isFinite(delta) || delta < 0 || delta > 1) throw new RangeError('delta must be between 0 and 1');
+    const existing = deps.store.getMemory(id);
+    if (!existing) return null;
+    const next = Math.min(1, Math.max(0, existing.importance + (helpful ? delta : -delta)));
+    await deps.update(id, { importance: next });
+    return next;
+  }
+
+const EDGE_RELATIONS: readonly EdgeRelation[] = [
+  'similar_to',
+  'possible_duplicate',
+  'supersedes',
+  'contradicts',
+  'references',
+  'derived_from',
+  'replies_to',
+];
+
+/** Adds a typed edge between two existing memories. */
+  export function linkMemoriesOf(store: SQLiteStore, sourceId: string, targetId: string, relation: EdgeRelation): boolean {
+
+    if (!(EDGE_RELATIONS as readonly string[]).includes(relation)) {
+      throw new TypeError(`Invalid edge relation '${String(relation)}'. Valid values: ${EDGE_RELATIONS.join(', ')}`);
+    }
+    if (!store.getMemory(sourceId) || !store.getMemory(targetId)) return false;
+    store.addEdge(sourceId, targetId, relation);
+    store.appendTimeline(sourceId, 'edge_added', { targetId, relation });
+    return true;
+  }
+
+  /** All edges touching a memory (either direction). */
+  export function edgesForOf(store: SQLiteStore, memoryId: string): MemoryEdge[] {
+    return store.listEdgesFor(memoryId);
+  }
+
+  /** Neighbours of a memory with the connected memories resolved. */
+  export function neighborsOf(store: SQLiteStore, memoryId: string, relation?: EdgeRelation): Array<{ edge: MemoryEdge; memory: Memory }> {
+    const out: Array<{ edge: MemoryEdge; memory: Memory }> = [];
+    for (const edge of store.listEdgesFor(memoryId)) {
+      if (relation !== undefined && edge.relation !== relation) continue;
+      const otherId = edge.sourceId === memoryId ? edge.targetId : edge.sourceId;
+      const memory = store.getMemory(otherId);
+      if (memory) out.push({ edge, memory });
+    }
+    return out;
+  }
+
+  /** Append-only audit history for one memory (newest first); survives hard deletion. */
+  export function timelineOf(store: SQLiteStore, memoryId: string, limit = 50): TimelineEvent[] {
+    assertLimit(limit);
+    return store.listTimeline(memoryId, limit);
+  }
+
+  /** All live tombstones. */
+  export function tombstonesOf(store: SQLiteStore): Tombstone[] {
+    return store.listTombstones();
+  }
+
+  /** Removes the tombstone for an exact (unnormalized) content value. */
+  export function removeTombstoneOf(store: SQLiteStore, content: string): boolean {
+
+    return store.removeTombstone(contentValueHash(content));
+  }
+
+  export function listTagsOf(store: SQLiteStore): Array<{ name: string; count: number }> {
+    return store.listTags();
+  }
+
+  export function renameTagOf(store: SQLiteStore, from: string, to: string): number {
+
+    const source = from.trim();
+    const target = to.trim();
+    if (!source || !target) throw new TypeError('tag names must not be empty');
+    const renamed = store.renameTag(source, target);
+        return renamed;
+  }
+
+  export function deleteTagOf(store: SQLiteStore, tag: string): number {
+
+    const deleted = store.deleteTag(tag);
+        return deleted;
+  }
+
+  // ---------------------------------------------------------------------- rooms
+
+  /** Creates a room (idempotent). The slug is normalized to lowercase. */
+  export function createRoomOf(store: SQLiteStore, slug: string, title?: string, description?: string | null): Room {
+
+    const normalized = validateRoomSlug(slug);
+    return store.createRoom(normalized, title ?? normalized, description ?? null);
+  }
+
+  export function getRoomOf(store: SQLiteStore, slug: string): Room | null {
+    return store.getRoom(validateRoomSlug(slug));
+  }
+
+  export function listRoomsOf(store: SQLiteStore): Room[] {
+    return store.listRooms();
+  }
+
+  /** Updates room title/description. Returns false when the room is unknown. */
+  export function updateRoomOf(store: SQLiteStore, slug: string, patch: { title?: string; description?: string | null }): boolean {
+
+    return store.updateRoom(validateRoomSlug(slug), patch);
+  }
+
+  /** Deletes a room and its links; the memories themselves are kept. */
+  export function deleteRoomOf(store: SQLiteStore, slug: string): boolean {
+
+    return store.deleteRoom(validateRoomSlug(slug));
+  }
+
+  /** Files an existing memory into an existing room with optional author attribution. */
+  export function addToRoomOf(store: SQLiteStore, slug: string, memoryId: string, author?: string): boolean {
+
+    const normalized = validateRoomSlug(slug);
+    if (!store.getRoom(normalized)) return false;
+    if (!store.getMemory(memoryId)) return false;
+    store.linkMemoryToRoom(normalized, memoryId, author !== undefined ? validateAuthor(author) : null);
+    return true;
+  }
+
+  export function removeFromRoomOf(store: SQLiteStore, slug: string, memoryId: string): boolean {
+
+    const removed = store.unlinkMemoryFromRoom(validateRoomSlug(slug), memoryId);
+        return removed;
+  }
+
+/**
+   * Partial in-place update. Only provided fields change; content changes
+   * are privacy-filtered, tombstone-checked, and re-embedded. Returns the
+   * updated memory, or null when the id is unknown.
+   */
+  export async function updateMemoryOf(deps: UpdateDeps, id: string, input: UpdateInput): Promise<Memory | null> {
+
+const existing = deps.store.getMemory(id, { withEmbedding: true });
+    if (!existing) return null;
+
+    const patch: MemoryPatch = {};
+    const changedFields: string[] = [];
+
+    if (input.content !== undefined) {
+      const validated = validateContent(input.content);
+      const processed = deps.applyPrivacy(validated).text;
+      if (processed !== existing.content) {
+        deps.assertNotTombstoned(processed);
+        patch.content = processed;
+        patch.embedding = await deps.provider.embedText(processed, 'passage');
+        changedFields.push('content');
+      }
+    }
+    if (input.tags !== undefined) {
+      patch.tags = validateTags(input.tags).map((tag) => deps.applyPrivacy(tag).text);
+      changedFields.push('tags');
+    }
+    if (input.metadata !== undefined) {
+      patch.metadata = { ...existing.metadata, ...input.metadata };
+      changedFields.push('metadata');
+    }
+    const typeInput = input.memoryType ?? input.type;
+    if (typeInput !== undefined) {
+      patch.memoryType = resolveMemoryType(typeInput, existing.content);
+      changedFields.push('memoryType');
+    }
+    if (input.importance !== undefined) {
+      patch.importance = validateImportance(input.importance);
+      changedFields.push('importance');
+    }
+    if (input.pinned !== undefined) {
+      patch.pinned = input.pinned === true;
+      changedFields.push('pinned');
+    }
+    if (input.author !== undefined) {
+      patch.author = input.author === null ? null : validateAuthor(input.author);
+      changedFields.push('author');
+    }
+    if (input.authorType !== undefined) {
+      patch.authorType = validateAuthorType(input.authorType, existing.authorType);
+      changedFields.push('authorType');
+    }
+    if (input.source !== undefined) {
+      patch.source = input.source;
+      changedFields.push('source');
+    }
+    if (input.sourceType !== undefined) {
+      patch.sourceType = validateSourceType(input.sourceType, existing.sourceType);
+      changedFields.push('sourceType');
+    }
+    if (input.slug !== undefined) {
+      patch.slug = input.slug;
+      changedFields.push('slug');
+    }
+    if (input.validFrom !== undefined) {
+      patch.validFrom = input.validFrom === null ? null : validateEpochMs(input.validFrom, 'validFrom') ?? null;
+      changedFields.push('validFrom');
+    }
+    if (input.validUntil !== undefined) {
+      patch.validUntil = input.validUntil === null ? null : validateEpochMs(input.validUntil, 'validUntil') ?? null;
+      changedFields.push('validUntil');
+    }
+
+    deps.store.updateMemory(id, patch);
+    if (changedFields.length > 0) {
+      deps.invalidateRecallCache?.();
+      deps.store.appendTimeline(id, 'updated', { fields: changedFields });
+      if (input.pinned !== undefined && input.pinned !== existing.pinned) {
+        deps.store.appendTimeline(id, input.pinned ? 'pinned' : 'unpinned', {});
+      }
+    }
+    return deps.store.getMemory(id);
+  }

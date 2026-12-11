@@ -21,7 +21,8 @@ export {
   recencyScore,
   tokenSet,
 } from './core/scoring.js';
-export { SecretDetectedError, RejectedValueError } from './errors.js';
+export { MemoryError, NotFoundError, ReadOnlyError, SecretDetectedError, RejectedValueError, errorCodeOf } from './errors.js';
+export type { MemoryErrorCode } from './errors.js';
 
 export {
   LocalTextEmbeddingProvider,
@@ -30,6 +31,7 @@ export {
 export { OpenAIEmbeddingProvider } from './embeddings/openai.js';
 export type { OpenAIEmbeddingConfig } from './embeddings/openai.js';
 export { CachedEmbeddingProvider } from './embeddings/cached.js';
+export type { CachedEmbeddingOptions } from './embeddings/cached.js';
 
 export {
   extractTextFromPDF,

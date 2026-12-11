@@ -168,6 +168,13 @@ export interface RMemoryConfig {
    * repeated texts across processes are never re-embedded.
    */
   embeddingCachePath?: string;
+  /** Bounds for the persistent embedding cache (oldest-first eviction + TTL). */
+  embeddingCache?: { maxEntries?: number; ttlMs?: number };
+  /**
+   * Open the database read-only: reads work, write verbs throw
+   * `ReadOnlyError`. Requires an existing database file.
+   */
+  readOnly?: boolean;
 }
 
 /** Input for `remember()`. Omitted fields get typed defaults (type is inferred). */
@@ -241,6 +248,89 @@ export interface RecallOptions {
   relatedDepth?: number;
   /** Restrict graph expansion to this edge relation (default: all relations). */
   relatedRelation?: EdgeRelation;
+  /** Skip this many ranked hits before taking `limit` (pagination). */
+  offset?: number;
+  /**
+   * Character-budget packing: greedily keep hits in rank order while
+   * their combined content length fits `budgetChars` (the top hit is
+   * always kept). Designed for prompt-context assembly.
+   */
+  pack?: boolean;
+  /** Character budget for `pack: true` (default: 4000). */
+  budgetChars?: number;
+}
+
+export type UnifiedSearchType = 'all' | 'memory' | 'doc';
+
+/** One hit from a unified memory+document recall. */
+export interface UnifiedSearchResult {
+  kind: 'memory' | 'document';
+  score: number;
+  distance: number;
+  similarity?: number;
+  memory?: Memory;
+  document?: DocumentRecord;
+  chunk?: DocumentChunk;
+  parentContent?: string | null;
+  explain?: RecallExplanation;
+}
+
+export interface UnifiedRecallOptions {
+  query: string;
+  limit?: number;
+  offset?: number;
+  strategy?: RecallStrategy;
+  searchType?: UnifiedSearchType;
+  room?: string;
+  tags?: string[];
+  type?: MemoryType;
+  memoryType?: MemoryType;
+  filter?: Record<string, unknown>;
+  explain?: boolean;
+  pack?: boolean;
+  budgetChars?: number;
+  relatedDepth?: number;
+  relatedRelation?: EdgeRelation;
+}
+
+export interface BulkForgetOptions {
+  reason?: string;
+  hard?: boolean;
+}
+
+export interface BulkForgetResult {
+  forgotten: number;
+  ids: string[];
+}
+
+export interface ContradictionPairInfo {
+  aId: string;
+  bId: string;
+  a: Memory | null;
+  b: Memory | null;
+}
+
+export interface DocumentSimilarityResult {
+  document: DocumentRecord;
+  similarity: number;
+}
+
+export interface DocumentDuplicatePair {
+  aId: string;
+  bId: string;
+  a: DocumentRecord;
+  b: DocumentRecord;
+  similarity: number;
+}
+
+export interface UpsertDocumentInput {
+  id?: string;
+  title: string;
+  content: string;
+  parentId?: string | null;
+  sortOrder?: number;
+  metadata?: Record<string, unknown>;
+  contentType?: string;
 }
 
 /** Options for the keyword-only `search()`. */
@@ -349,6 +439,11 @@ export interface DocumentRecord {
   content: string;
   metadata: Record<string, unknown>;
   contentType: string;
+  parentId: string | null;
+  sortOrder: number;
+  /** Depth in the document hierarchy (0 = root), derived from parent chain. */
+  depth: number;
+  hasChildren: boolean;
   createdAt: number;
   updatedAt: number;
   chunkCount?: number;
@@ -383,6 +478,9 @@ export interface DocumentIngestOptions {
   pathOrBuffer: string | Buffer;
   type: 'pdf' | 'docx' | 'xlsx' | 'txt';
   title?: string;
+  /** Parent document id for hierarchy placement (must exist; depth ≤ 10). */
+  parentId?: string | null;
+  sortOrder?: number;
   metadata?: Record<string, unknown>;
   chunkSize?: number;
   chunkOverlap?: number;
@@ -529,9 +627,9 @@ export interface ImportResult {
   errors: string[];
 }
 
-/** Structural bundle moved by `exportAll()` / `importAll()` (vectors are rebuilt on import). */
+/** Structural bundle moved by `exportAll()` / `importAll()` (vectors are rebuilt on import). Version 4 adds tombstones, timeline, observations, and the skill registry; version 3 bundles import unchanged. */
 export interface FullExport {
-  version: 3;
+  version: 3 | 4;
   exportedAt: number;
   memories: ExportEntry[];
   rooms: Array<{ slug: string; title: string; description: string | null }>;
@@ -540,6 +638,21 @@ export interface FullExport {
     record: DocumentRecord;
     chunks: Array<Omit<DocumentChunk, 'createdAt'>>;
   }>;
+  tombstones?: Tombstone[];
+  timeline?: TimelineEvent[];
+  observations?: Observation[];
+  skills?: SkillRecord[];
+}
+
+/** Counts returned by `importAll()` alongside the JSONL import counters. */
+export interface FullImportResult extends ImportResult {
+  rooms: number;
+  edges: number;
+  documents: number;
+  tombstones: number;
+  timeline: number;
+  observations: number;
+  skills: number;
 }
 
 export interface StoreStats {
@@ -620,9 +733,11 @@ export interface Observation {
   status: ObservationStatus;
   attempts: number;
   capturedAt: number;
+  claimedAt: number | null;
   finishedAt: number | null;
   memoryIds: string[];
   error: string | null;
+  redactedKinds: string[];
 }
 
 export interface CaptureTurnInput {
@@ -645,6 +760,12 @@ export type CaptureExtractor = (content: string) => Promise<string[]> | string[]
 export interface ExtractQueueOptions {
   /** Max observations processed in this run (default: 10). */
   budget?: number;
+  /**
+   * Lease for claimed observations: rows stuck in `extracting` longer
+   * than this are reaped back to pending (or failed at maxAttempts)
+   * before claiming. Default 900000 (15 minutes).
+   */
+  leaseMs?: number;
   /** Fact extractor; defaults to offline sentence splitting. */
   extractor?: CaptureExtractor;
   /** Failures per observation before it is marked failed (default: 3). */
@@ -667,6 +788,8 @@ export interface SkillRecord {
   contentHash: string;
   fileCount: number;
   totalBytes: number;
+  usageCount: number;
+  approved: boolean;
   indexedAt: number;
   updatedAt: number;
 }

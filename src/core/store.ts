@@ -68,6 +68,7 @@ import {
   migrateToV3,
   migrateToV4,
   migrateToV5,
+  migrateToV6,
   schemaVersionOf,
   setSchemaVersionOf,
   type MemoryRow,
@@ -85,7 +86,7 @@ import { AuditStore } from './store-audit.js';
 export type { ChunkInsert };
 export type { ObservationInsert };
 
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 /** Query scope shared by vector, lexical, list, and count reads. */
 export interface MemoryScope {
@@ -129,6 +130,7 @@ export class SQLiteStore {
   private isVectorExtensionLoaded = false;
   readonly collection: string;
   readonly dimensions: number;
+  readonly readOnly: boolean;
   private t: StoreTables;
   private documents: DocumentStore;
   private cache: CacheStore;
@@ -138,17 +140,25 @@ export class SQLiteStore {
   private health: HealthStore;
   private capture: CaptureStore;
 
-  constructor(dbPath: string, collectionName = 'memories', dimensions: number, options: { disableNativeVector?: boolean } = {}) {
+  constructor(dbPath: string, collectionName = 'memories', dimensions: number, options: { disableNativeVector?: boolean; readOnly?: boolean } = {}) {
     validateIdentifier(collectionName, 'collection name');
     if (!Number.isSafeInteger(dimensions) || dimensions < 1 || dimensions > 8192) {
       throw new RangeError('Embedding dimensions must be an integer between 1 and 8192');
     }
     this.collection = collectionName;
     this.dimensions = dimensions;
+    this.readOnly = options.readOnly === true;
     this.t = buildStoreTables(collectionName);
-    this.db = openDatabase(dbPath);
+    try {
+      this.db = openDatabase(dbPath, { readOnly: this.readOnly });
+    } catch (error) {
+      if (this.readOnly) {
+        throw new Error('Database does not exist (read-only open requires an existing database file)', { cause: error });
+      }
+      throw error;
+    }
     this.documents = new DocumentStore(this.db, this.t, this.dimensions, () => this.isVectorExtensionLoaded);
-    this.cache = new CacheStore(this.db, this.t, this.dimensions, () => this.isVectorExtensionLoaded);
+    this.cache = new CacheStore(this.db, this.t, this.dimensions, () => this.isVectorExtensionLoaded, this.readOnly);
     this.graph = new GraphStore(this.db, this.t);
     this.query = new QueryStore(this.db, this.t, () => this.isVectorExtensionLoaded);
     this.audit = new AuditStore(this.db, this.t);
@@ -178,6 +188,24 @@ export class SQLiteStore {
 
   private initialize(disableNativeVector = false): void {
     const t = this.t;
+    if (this.readOnly) {
+      if (!disableNativeVector) {
+        try {
+          this.db.loadExtension(sqliteVec.getLoadablePath());
+          const version = this.db.prepare('SELECT vec_version() AS v').get<{ v: string }>();
+          this.isVectorExtensionLoaded = Boolean(version?.v);
+        } catch {
+          this.isVectorExtensionLoaded = false;
+        }
+      }
+      const exists = this.db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
+        .get<{ name: string }>(t.memories);
+      if (!exists) {
+        throw new Error('Database does not exist (read-only open requires an existing database file)');
+      }
+      return;
+    }
     this.db.exec('PRAGMA journal_mode = WAL');
     // WAL + NORMAL keeps commits atomic without an fsync per transaction;
     // a crash can lose the last transaction but never corrupts the database.
@@ -255,6 +283,11 @@ export class SQLiteStore {
     createAuxiliaryTables(this.db, this.t);
     ensureColumn(this.db, t.chunks, 'char_start', 'INTEGER');
     ensureColumn(this.db, t.chunks, 'char_end', 'INTEGER');
+    ensureColumn(this.db, t.observations, 'redacted_kinds', "TEXT NOT NULL DEFAULT '[]'");
+    ensureColumn(this.db, t.documents, 'parent_id', 'TEXT');
+    ensureColumn(this.db, t.documents, 'sort_order', 'INTEGER NOT NULL DEFAULT 0');
+    ensureColumn(this.db, t.skills, 'usage_count', 'INTEGER NOT NULL DEFAULT 0');
+    ensureColumn(this.db, t.skills, 'approved', 'INTEGER NOT NULL DEFAULT 0');
 
     if (this.isVectorExtensionLoaded) {
       // Recover vec-only embeddings into the main table first; from here
@@ -308,8 +341,13 @@ export class SQLiteStore {
       version = 4;
       setSchemaVersionOf(this.db, this.collection, 4);
     }
-    if (version < SCHEMA_VERSION) {
+    if (version < 5) {
       migrateToV5(this.db, this.t);
+      version = 5;
+      setSchemaVersionOf(this.db, this.collection, 5);
+    }
+    if (version < SCHEMA_VERSION) {
+      migrateToV6(this.db, this.t);
       setSchemaVersionOf(this.db, this.collection, SCHEMA_VERSION);
     }
 
@@ -698,7 +736,7 @@ export class SQLiteStore {
   }
 
   recordAccess(ids: string[], kind: 'get' | 'recall'): void {
-    if (ids.length === 0) return;
+    if (ids.length === 0 || this.readOnly) return;
     const column = kind === 'get' ? 'access_count' : 'recall_count';
     const now = Date.now();
     const runTx = this.db.transaction(() => {
@@ -762,6 +800,18 @@ export class SQLiteStore {
     return this.audit.listTimeline(memoryId, limit);
   }
 
+  listAllTimeline(limit: number): TimelineEvent[] {
+    return this.audit.listAllTimeline(limit);
+  }
+
+  insertTimelineRow(memoryId: string, type: string, metadata: Record<string, unknown>, createdAt: number): void {
+    this.audit.insertTimelineRow(memoryId, type, metadata, createdAt);
+  }
+
+  insertTombstoneRow(tombstone: Tombstone): void {
+    this.audit.insertTombstoneRow(tombstone);
+  }
+
   // ---------------------------------------------------------------- tombstones
 
   addTombstone(tombstone: Omit<Tombstone, 'createdAt'>): void {
@@ -788,6 +838,14 @@ export class SQLiteStore {
 
   listEdgesFor(memoryId: string): MemoryEdge[] {
     return this.graph.listEdgesFor(memoryId);
+  }
+
+  deleteEdge(sourceId: string, targetId: string, relation: EdgeRelation): boolean {
+    return this.graph.deleteEdge(sourceId, targetId, relation);
+  }
+
+  deleteEdgesBetween(aId: string, bId: string, relation: EdgeRelation): number {
+    return this.graph.deleteEdgesBetween(aId, bId, relation);
   }
 
   listAllEdges(limit = 10000): MemoryEdge[] {
@@ -887,8 +945,28 @@ export class SQLiteStore {
     return this.documents.documentIdsWithPrefix(prefix);
   }
 
+  recordSkillUsage(slug: string): boolean {
+    return this.documents.recordSkillUsage(slug);
+  }
+
+  setSkillApproved(slug: string, approved: boolean): boolean {
+    return this.documents.setSkillApproved(slug, approved);
+  }
+
   listDocumentChunks(documentId: string): DocumentChunk[] {
     return this.documents.listDocumentChunks(documentId);
+  }
+
+  listDocumentChildren(parentId: string | null, limit = 100, offset = 0): DocumentRecord[] {
+    return this.documents.listDocumentChildren(parentId, limit, offset);
+  }
+
+  updateDocumentParent(id: string, parentId: string | null, sortOrder: number): boolean {
+    return this.documents.updateDocumentParent(id, parentId, sortOrder);
+  }
+
+  documentMeanVectors(): Array<{ documentId: string; vector: number[] }> {
+    return this.documents.documentMeanVectors();
   }
 
   // --------------------------------------------------------------------- cache
@@ -959,6 +1037,14 @@ export class SQLiteStore {
     this.capture.releaseObservation(id, error);
   }
 
+  reapStaleExtracting(leaseMs: number, maxAttempts: number): number {
+    return this.capture.reapStaleExtracting(leaseMs, maxAttempts);
+  }
+
+  insertObservationRow(row: ObservationInsert & { status: ObservationStatus; attempts: number; claimedAt: number | null; finishedAt: number | null; memoryIds: string[]; error: string | null }): void {
+    this.capture.insertObservationRow(row);
+  }
+
   observationCounts(): CaptureStatus {
     return this.capture.statusCounts();
   }
@@ -990,6 +1076,16 @@ export class SQLiteStore {
 
   getIsVectorExtensionLoaded(): boolean {
     return this.isVectorExtensionLoaded;
+  }
+
+  /**
+   * SQLite `data_version`: increments when another connection commits
+   * changes to this database. Used to invalidate per-instance caches
+   * (recall cache) when a different instance/process writes.
+   */
+  dataVersion(): number {
+    const row = this.stmt('PRAGMA data_version').get<{ data_version: number }>();
+    return row?.data_version ?? 0;
   }
 }
 

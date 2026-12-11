@@ -1,4 +1,4 @@
-﻿/**
+/**
  * The memory engine facade.
  *
  * One class owns the write path (privacy -> tombstone -> dedup -> type
@@ -13,13 +13,18 @@ import type {
   AgingCleanupResult,
   AgingOptions,
   AgingPreview,
+  BulkForgetOptions,
+  BulkForgetResult,
   CaptureStatus,
   CaptureTurnInput,
   ConsolidateOptions,
   ConsolidateResult,
+  ContradictionPairInfo,
   DoctorReport,
+  DocumentDuplicatePair,
   DocumentIngestOptions,
   DocumentSearchResult,
+  DocumentSimilarityResult,
   DreamOptions,
   DreamReport,
   EdgeRelation,
@@ -28,6 +33,7 @@ import type {
   ExtractQueueResult,
   ForgetOptions,
   FullExport,
+  FullImportResult,
   ImportResult,
   LifecycleOptions,
   LifecycleResult,
@@ -42,6 +48,7 @@ import type {
   QueryResult,
   RecallCacheStats,
   RecallOptions,
+  RememberInput,
   RepairOptions,
   RepairReport,
   RMemoryConfig,
@@ -55,11 +62,14 @@ import type {
   StoreStats,
   TimelineEvent,
   Tombstone,
+  UnifiedRecallOptions,
+  UnifiedSearchResult,
   UpdateInput,
+  UpsertDocumentInput,
   VerifyReport,
 } from './types.js';
 import type { AuthorType, MemoryType } from './types.js';
-import { SQLiteStore, contentValueHash, type MemoryPatch } from './store.js';
+import { SQLiteStore, contentValueHash } from './store.js';
 import {
   DUPLICATE_THRESHOLD,
   SIMILAR_THRESHOLD,
@@ -72,20 +82,55 @@ import {
   validateAuthor,
   validateAuthorType,
   validateContent,
-  validateEpochMs,
   validateImportance,
   validateRoomSlug,
   validateSourceType,
   validateTags,
 } from './validate.js';
-import { executeRecall, executeSearch, type RecallDeps } from './recall.js';
+import { executeRecall, executeSearch, executeUnifiedRecall, type RecallDeps } from './recall.js';
 import { RecallCache } from './recall-cache.js';
 import { CachedEmbeddingProvider } from '../embeddings/cached.js';
 import { detectSecretKinds, maskSecrets } from './privacy.js';
-import { RejectedValueError, SecretDetectedError } from '../errors.js';
-import { ingestDocument, searchDocumentChunks } from './engine-documents.js';
+import { ReadOnlyError, RejectedValueError, SecretDetectedError } from '../errors.js';
 import {
+  ingestDocument,
+  listDocumentChildrenOf,
+  documentBreadcrumbsOf,
+  documentDescendantsOf,
+  moveDocumentOf,
+  documentSimilarOf,
+  documentDuplicatesOf,
+  searchDocumentChunks,
+  upsertTextDocument,
+} from './engine-documents.js';
+import {
+  addToRoomOf,
   agingCleanupOf,
+  updateMemoryOf,
+  createRoomOf,
+  deleteRoomOf,
+  deleteTagOf,
+  edgesForOf,
+  getRoomOf,
+  linkMemoriesOf,
+  listRoomsOf,
+  listTagsOf,
+  neighborsOf,
+  removeFromRoomOf,
+  removeTombstoneOf,
+  renameTagOf,
+  timelineOf,
+  tombstonesOf,
+  updateRoomOf,
+  forgetAllOf,
+  forgetByTagOf,
+  forgetColdOf,
+  contradictionsOf,
+  feedbackOf,
+  rememberManyOf,
+  undoContradictionOf,
+  undoSupersedeOf,
+  type BulkDeps,
   agingPreviewOf,
   buildRoomSummary,
   consolidateMemories,
@@ -108,17 +153,6 @@ import {
   type PortabilityDeps,
 } from './portability.js';
 
-
-const EDGE_RELATIONS: readonly EdgeRelation[] = [
-  'similar_to',
-  'possible_duplicate',
-  'supersedes',
-  'contradicts',
-  'references',
-  'derived_from',
-  'replies_to',
-];
-
 export class RMemory {
   private store: SQLiteStore;
   private provider: EmbeddingProvider;
@@ -127,6 +161,7 @@ export class RMemory {
   private boostConfig: BoostConfig;
   private recallCache: RecallCache;
   private embeddingCache: CachedEmbeddingProvider | null = null;
+  private readOnlyFlag = false;
 
   constructor(config: RMemoryConfig) {
     if (!config || !config.embeddingProvider) throw new TypeError('RMemory requires an embeddingProvider');
@@ -136,10 +171,15 @@ export class RMemory {
     this.boostConfig = sanitizeBoostConfig(config.recall);
     this.recallCache = new RecallCache(config.recallCache ?? {});
     if (config.embeddingCachePath) {
-      this.embeddingCache = new CachedEmbeddingProvider(this.provider, config.embeddingCachePath);
+      this.embeddingCache = new CachedEmbeddingProvider(this.provider, config.embeddingCachePath, undefined, config.embeddingCache);
       this.provider = this.embeddingCache;
     }
-    this.store = new SQLiteStore(config.dbPath, this.collectionName, this.provider.dimensions);
+    this.readOnlyFlag = config.readOnly === true;
+    this.store = new SQLiteStore(config.dbPath, this.collectionName, this.provider.dimensions, { readOnly: this.readOnlyFlag });
+  }
+
+  private assertWritable(operation: string): void {
+    if (this.readOnlyFlag) throw new ReadOnlyError(operation);
   }
 
   private static resolvePrivacyMode(privacy: RMemoryConfig['privacy']): PrivacyMode {
@@ -154,6 +194,15 @@ export class RMemory {
     return { store: this.store, provider: this.provider, remember: (input) => this.remember(input) };
   }
 
+  private bulkDeps(): BulkDeps {
+    return {
+      ...this.engineDeps(),
+      forget: (id, options) => this.forget(id, options),
+      update: (id, patch) => this.update(id, patch),
+      invalidateRecallCache: () => this.invalidateRecallCache(),
+    };
+  }
+
   private portabilityDeps(): PortabilityDeps {
     return {
       ...this.engineDeps(),
@@ -163,7 +212,13 @@ export class RMemory {
   }
 
   private recallDeps(): RecallDeps {
-    return { store: this.store, provider: this.provider, boostConfig: this.boostConfig, cache: this.recallCache };
+    return {
+      store: this.store,
+      provider: this.provider,
+      boostConfig: this.boostConfig,
+      cache: this.recallCache,
+      getDataVersion: () => this.store.dataVersion(),
+    };
   }
 
   private invalidateRecallCache(): void {
@@ -239,6 +294,7 @@ export class RMemory {
     createdAt?: number;
   }): Promise<string> {
     const validated = validateContent(input.content);
+    this.assertWritable('store a memory');
     const privacy = this.applyPrivacy(validated);
     const content = privacy.text;
     this.assertNotTombstoned(content);
@@ -392,81 +448,18 @@ export class RMemory {
    * updated memory, or null when the id is unknown.
    */
   async update(id: string, input: UpdateInput): Promise<Memory | null> {
-    const existing = this.store.getMemory(id, { withEmbedding: true });
-    if (!existing) return null;
-
-    const patch: MemoryPatch = {};
-    const changedFields: string[] = [];
-
-    if (input.content !== undefined) {
-      const validated = validateContent(input.content);
-      const processed = this.applyPrivacy(validated).text;
-      if (processed !== existing.content) {
-        this.assertNotTombstoned(processed);
-        patch.content = processed;
-        patch.embedding = await this.provider.embedText(processed, 'passage');
-        changedFields.push('content');
-      }
-    }
-    if (input.tags !== undefined) {
-      patch.tags = validateTags(input.tags).map((tag) => this.applyPrivacy(tag).text);
-      changedFields.push('tags');
-    }
-    if (input.metadata !== undefined) {
-      patch.metadata = { ...existing.metadata, ...input.metadata };
-      changedFields.push('metadata');
-    }
-    const typeInput = input.memoryType ?? input.type;
-    if (typeInput !== undefined) {
-      patch.memoryType = resolveMemoryType(typeInput, existing.content);
-      changedFields.push('memoryType');
-    }
-    if (input.importance !== undefined) {
-      patch.importance = validateImportance(input.importance);
-      changedFields.push('importance');
-    }
-    if (input.pinned !== undefined) {
-      patch.pinned = input.pinned === true;
-      changedFields.push('pinned');
-    }
-    if (input.author !== undefined) {
-      patch.author = input.author === null ? null : validateAuthor(input.author);
-      changedFields.push('author');
-    }
-    if (input.authorType !== undefined) {
-      patch.authorType = validateAuthorType(input.authorType, existing.authorType);
-      changedFields.push('authorType');
-    }
-    if (input.source !== undefined) {
-      patch.source = input.source;
-      changedFields.push('source');
-    }
-    if (input.sourceType !== undefined) {
-      patch.sourceType = validateSourceType(input.sourceType, existing.sourceType);
-      changedFields.push('sourceType');
-    }
-    if (input.slug !== undefined) {
-      patch.slug = input.slug;
-      changedFields.push('slug');
-    }
-    if (input.validFrom !== undefined) {
-      patch.validFrom = input.validFrom === null ? null : validateEpochMs(input.validFrom, 'validFrom') ?? null;
-      changedFields.push('validFrom');
-    }
-    if (input.validUntil !== undefined) {
-      patch.validUntil = input.validUntil === null ? null : validateEpochMs(input.validUntil, 'validUntil') ?? null;
-      changedFields.push('validUntil');
-    }
-
-    this.store.updateMemory(id, patch);
-    if (changedFields.length > 0) {
-      this.invalidateRecallCache();
-      this.store.appendTimeline(id, 'updated', { fields: changedFields });
-      if (input.pinned !== undefined && input.pinned !== existing.pinned) {
-        this.store.appendTimeline(id, input.pinned ? 'pinned' : 'unpinned', {});
-      }
-    }
-    return this.store.getMemory(id);
+    this.assertWritable('update a memory');
+    return updateMemoryOf(
+      {
+        store: this.store,
+        provider: this.provider,
+        applyPrivacy: (text) => this.applyPrivacy(text),
+        assertNotTombstoned: (content) => this.assertNotTombstoned(content),
+        invalidateRecallCache: () => this.invalidateRecallCache(),
+      },
+      id,
+      input,
+    );
   }
 
   /** Convenience wrapper over `update(id, { pinned })`. */
@@ -489,7 +482,8 @@ export class RMemory {
    * are refused. Returns false when the id is unknown.
    */
   forget(id: string, options: ForgetOptions = {}): boolean {
-    const existing = this.store.getMemory(id);
+
+    this.assertWritable('forget a memory');    const existing = this.store.getMemory(id);
     if (!existing) return false;
 
     if (options.reason === 'wrong') {
@@ -518,7 +512,8 @@ export class RMemory {
 
   /** Undoes a soft delete (`forget` without `hard`). */
   restore(id: string): boolean {
-    const existing = this.store.getMemory(id);
+
+    this.assertWritable('restore a memory');    const existing = this.store.getMemory(id);
     if (!existing || existing.deprecatedAt === null) return false;
     this.invalidateRecallCache();
     this.store.setDeprecated(id, null);
@@ -528,7 +523,8 @@ export class RMemory {
 
   /** Soft-deletes with a deprecation reason (supersede/consolidate lifecycle). */
   deprecate(id: string, reason?: string): boolean {
-    const existing = this.store.getMemory(id);
+
+    this.assertWritable('deprecate a memory');    const existing = this.store.getMemory(id);
     if (!existing || existing.deprecatedAt !== null) return false;
     this.invalidateRecallCache();
     this.store.setDeprecated(id, Date.now());
@@ -538,7 +534,8 @@ export class RMemory {
 
   /** Links `oldId --supersedes--> newId` and soft-deprecates the old memory. */
   supersede(oldId: string, newId: string): boolean {
-    const oldMemory = this.store.getMemory(oldId);
+
+    this.assertWritable('supersede a memory');    const oldMemory = this.store.getMemory(oldId);
     const newMemory = this.store.getMemory(newId);
     if (!oldMemory || !newMemory) return false;
     this.invalidateRecallCache();
@@ -547,67 +544,54 @@ export class RMemory {
     this.store.appendTimeline(oldId, 'superseded', { replacedBy: newId });
     return true;
   }
+  // -------------------------------------------------------------------- graph
 
   /** Adds a typed edge between two existing memories. */
   link(sourceId: string, targetId: string, relation: EdgeRelation): boolean {
-    if (!(EDGE_RELATIONS as readonly string[]).includes(relation)) {
-      throw new TypeError(`Invalid edge relation '${String(relation)}'. Valid values: ${EDGE_RELATIONS.join(', ')}`);
-    }
-    if (!this.store.getMemory(sourceId) || !this.store.getMemory(targetId)) return false;
-    this.invalidateRecallCache();
-    this.store.addEdge(sourceId, targetId, relation);
-    this.store.appendTimeline(sourceId, 'edge_added', { targetId, relation });
-    return true;
+    this.assertWritable('link memories');
+    const linked = linkMemoriesOf(this.store, sourceId, targetId, relation);
+    if (linked) this.invalidateRecallCache();
+    return linked;
   }
 
   /** All edges touching a memory (either direction). */
   edgesFor(memoryId: string): MemoryEdge[] {
-    return this.store.listEdgesFor(memoryId);
+    return edgesForOf(this.store, memoryId);
   }
 
   /** Neighbours of a memory with the connected memories resolved. */
   neighbors(memoryId: string, relation?: EdgeRelation): Array<{ edge: MemoryEdge; memory: Memory }> {
-    const out: Array<{ edge: MemoryEdge; memory: Memory }> = [];
-    for (const edge of this.store.listEdgesFor(memoryId)) {
-      if (relation !== undefined && edge.relation !== relation) continue;
-      const otherId = edge.sourceId === memoryId ? edge.targetId : edge.sourceId;
-      const memory = this.store.getMemory(otherId);
-      if (memory) out.push({ edge, memory });
-    }
-    return out;
+    return neighborsOf(this.store, memoryId, relation);
   }
 
   /** Append-only audit history for one memory (newest first); survives hard deletion. */
   timeline(memoryId: string, limit = 50): TimelineEvent[] {
-    assertLimit(limit);
-    return this.store.listTimeline(memoryId, limit);
+    return timelineOf(this.store, memoryId, limit);
   }
 
   /** All live tombstones. */
   tombstones(): Tombstone[] {
-    return this.store.listTombstones();
+    return tombstonesOf(this.store);
   }
 
   /** Removes the tombstone for an exact (unnormalized) content value. */
   removeTombstone(content: string): boolean {
-    return this.store.removeTombstone(contentValueHash(content));
+    this.assertWritable('remove a tombstone');
+    return removeTombstoneOf(this.store, content);
   }
 
   listTags(): Array<{ name: string; count: number }> {
-    return this.store.listTags();
+    return listTagsOf(this.store);
   }
 
   renameTag(from: string, to: string): number {
-    const source = from.trim();
-    const target = to.trim();
-    if (!source || !target) throw new TypeError('tag names must not be empty');
-    const renamed = this.store.renameTag(source, target);
-    if (renamed > 0) this.invalidateRecallCache();
-    return renamed;
+    this.assertWritable('rename a tag');
+    return renameTagOf(this.store, from, to);
   }
 
   deleteTag(tag: string): number {
-    const deleted = this.store.deleteTag(tag);
+    this.assertWritable('delete a tag');
+    const deleted = deleteTagOf(this.store, tag);
     if (deleted > 0) this.invalidateRecallCache();
     return deleted;
   }
@@ -616,40 +600,41 @@ export class RMemory {
 
   /** Creates a room (idempotent). The slug is normalized to lowercase. */
   createRoom(slug: string, title?: string, description?: string | null): Room {
-    const normalized = validateRoomSlug(slug);
-    return this.store.createRoom(normalized, title ?? normalized, description ?? null);
+    this.assertWritable('create a room');
+    return createRoomOf(this.store, slug, title, description);
   }
 
   getRoom(slug: string): Room | null {
-    return this.store.getRoom(validateRoomSlug(slug));
+    return getRoomOf(this.store, slug);
   }
 
   listRooms(): Room[] {
-    return this.store.listRooms();
+    return listRoomsOf(this.store);
   }
 
   /** Updates room title/description. Returns false when the room is unknown. */
   updateRoom(slug: string, patch: { title?: string; description?: string | null }): boolean {
-    return this.store.updateRoom(validateRoomSlug(slug), patch);
+    this.assertWritable('update a room');
+    return updateRoomOf(this.store, slug, patch);
   }
 
   /** Deletes a room and its links; the memories themselves are kept. */
   deleteRoom(slug: string): boolean {
-    return this.store.deleteRoom(validateRoomSlug(slug));
+    this.assertWritable('delete a room');
+    return deleteRoomOf(this.store, slug);
   }
 
-  /** Files an existing memory into an existing room with optional author attribution. */
+  /** Files an existing memory into an existing room with author attribution. */
   addToRoom(slug: string, memoryId: string, author?: string): boolean {
-    const normalized = validateRoomSlug(slug);
-    if (!this.store.getRoom(normalized)) return false;
-    if (!this.store.getMemory(memoryId)) return false;
-    this.store.linkMemoryToRoom(normalized, memoryId, author !== undefined ? validateAuthor(author) : null);
-    this.invalidateRecallCache();
-    return true;
+    this.assertWritable('file a memory into a room');
+    const added = addToRoomOf(this.store, slug, memoryId, author);
+    if (added) this.invalidateRecallCache();
+    return added;
   }
 
   removeFromRoom(slug: string, memoryId: string): boolean {
-    const removed = this.store.unlinkMemoryFromRoom(validateRoomSlug(slug), memoryId);
+    this.assertWritable('remove a memory from a room');
+    const removed = removeFromRoomOf(this.store, slug, memoryId);
     if (removed) this.invalidateRecallCache();
     return removed;
   }
@@ -663,7 +648,8 @@ export class RMemory {
   // ------------------------------------------------------------------ documents
 
   async addDocument(options: DocumentIngestOptions): Promise<string[]> {
-    return ingestDocument(this.store, this.provider, options, this.privacyMode);
+
+    this.assertWritable('add a document');    return ingestDocument(this.store, this.provider, options, this.privacyMode);
   }
 
   async searchDocuments(query: string, options: { limit?: number } = {}): Promise<DocumentSearchResult[]> {
@@ -681,7 +667,8 @@ export class RMemory {
   }
 
   deleteDocument(id: string): boolean {
-    return this.store.deleteDocument(id);
+
+    this.assertWritable('delete a document');    return this.store.deleteDocument(id);
   }
 
   // ----------------------------------------------------------------- consolidate
@@ -691,6 +678,7 @@ export class RMemory {
     summarizer: (texts: string[]) => Promise<string>,
     options: ConsolidateOptions = {},
   ): Promise<ConsolidateResult> {
+    this.assertWritable('consolidate memories');
     const result = await consolidateMemories(this.engineDeps(), summarizer, options);
     if (result.memoriesRemoved > 0 || result.memoriesAdded > 0) this.invalidateRecallCache();
     return result;
@@ -703,20 +691,23 @@ export class RMemory {
   }
 
   prune(options: PruneOptions = {}): PruneResult {
-    const result = pruneDeprecated(this.store, options);
+
+    this.assertWritable('prune memories');    const result = pruneDeprecated(this.store, options);
     if (result.deleted > 0) this.invalidateRecallCache();
     return result;
   }
 
   async dream(options: DreamOptions = {}): Promise<DreamReport> {
-    const report = await runDream(this.store, options);
+
+    this.assertWritable('run the dream cycle');    const report = await runDream(this.store, options);
     this.invalidateRecallCache();
     return report;
   }
 
   /** Recomputes every active memory's importance from access/recency/graph signals. Pinned memories go to 1.0. */
   recomputeImportance(): { updated: number; considered: number } {
-    const result = recomputeImportanceOf(this.store);
+
+    this.assertWritable('recompute importance');    const result = recomputeImportanceOf(this.store);
     if (result.updated > 0) this.invalidateRecallCache();
     return result;
   }
@@ -728,14 +719,16 @@ export class RMemory {
 
   /** Soft-deprecates aged, rarely-accessed memories under the per-cycle cap. */
   agingCleanup(options: AgingOptions = {}): AgingCleanupResult {
-    const result = agingCleanupOf(this.store, options);
+
+    this.assertWritable('run aging cleanup');    const result = agingCleanupOf(this.store, options);
     if (result.deprecatedIds.length > 0) this.invalidateRecallCache();
     return result;
   }
 
   /** One lifecycle cycle: aging deprecation (capped), then TTL pruning of deprecated memories. */
   lifecycleCycle(options: LifecycleOptions = {}): LifecycleResult {
-    const result = lifecycleCycleOf(this.store, options);
+
+    this.assertWritable('run a lifecycle cycle');    const result = lifecycleCycleOf(this.store, options);
     if (result.deprecatedIds.length > 0 || result.prunedIds.length > 0) this.invalidateRecallCache();
     return result;
   }
@@ -756,7 +749,8 @@ export class RMemory {
    * memories that have no stored embedding are embedded and backfilled.
    */
   async repair(options: RepairOptions = {}): Promise<RepairReport> {
-    const result = await repairStore(this.engineDeps(), options);
+
+    this.assertWritable('repair indexes');    const result = await repairStore(this.engineDeps(), options);
     if (result.reembedded > 0 || result.vecRowsAdded > 0 || result.chunkVecRowsAdded > 0) {
       this.invalidateRecallCache();
     }
@@ -770,7 +764,8 @@ export class RMemory {
 
   /** Builds the room summary and stores it as a searchable document. Returns the document id. */
   async saveRoomSummaryDocument(slug: string): Promise<string> {
-    return saveRoomSummaryDocument(this.engineDeps(), validateRoomSlug(slug));
+
+    this.assertWritable('save a room summary document');    return saveRoomSummaryDocument(this.engineDeps(), validateRoomSlug(slug));
   }
 
   /**
@@ -779,7 +774,8 @@ export class RMemory {
    * observation id. Process later with `extractQueueRun()`.
    */
   capture(input: CaptureTurnInput): string {
-    return captureTurnOf(this.store, input);
+    this.assertWritable('capture a turn');
+    return captureTurnOf(this.store, input, this.privacyMode);
   }
 
   /** Capture-queue counters by status. */
@@ -793,7 +789,8 @@ export class RMemory {
    * LLM-backed fact extractor). Failures retry until `maxAttempts`.
    */
   async extractQueueRun(options: ExtractQueueOptions = {}): Promise<ExtractQueueResult> {
-    const result = await extractQueueRunOf(this.engineDeps(), options);
+
+    this.assertWritable('extract queued turns');    const result = await extractQueueRunOf(this.engineDeps(), options);
     if (result.memoriesCreated > 0) this.invalidateRecallCache();
     return result;
   }
@@ -804,7 +801,8 @@ export class RMemory {
    * skill's previous documents and records a new content hash.
    */
   async indexSkillDirectory(dirPath: string): Promise<SkillIndexResult> {
-    return indexSkillDirectoryOf({ store: this.store, provider: this.provider }, dirPath);
+    this.assertWritable('index a skill directory');
+    return indexSkillDirectoryOf({ store: this.store, provider: this.provider, privacyMode: this.privacyMode }, dirPath);
   }
 
   /** All indexed skills. */
@@ -819,7 +817,124 @@ export class RMemory {
 
   /** Semantic + keyword search restricted to indexed skill files. */
   async searchSkills(query: string, options: { limit?: number } = {}): Promise<DocumentSearchResult[]> {
-    return searchSkillsOf({ store: this.store, provider: this.provider }, query, options);
+    return searchSkillsOf({ store: this.store, provider: this.provider, privacyMode: this.privacyMode }, query, options);
+  }
+
+  // ------------------------------------------------------- batch & bulk verbs
+
+  /** Stores many memories after validating every input up front. See `rememberManyOf`. */
+  async rememberMany(inputs: RememberInput[]): Promise<string[]> {
+    this.assertWritable('store memories in batch');
+    return rememberManyOf(this.engineDeps(), inputs);
+  }
+
+  /** Soft-deletes (or hard-erases) every active memory carrying a tag. */
+  forgetByTag(tag: string, options: BulkForgetOptions = {}): BulkForgetResult {
+    this.assertWritable('forget memories by tag');
+    return forgetByTagOf(this.bulkDeps(), tag, options);
+  }
+
+  /** Deprecates aged, rarely-accessed memories (same candidate rules as aging). */
+  forgetCold(options: AgingOptions & BulkForgetOptions = {}): BulkForgetResult {
+    this.assertWritable('forget cold memories');
+    const result = forgetColdOf(this.bulkDeps(), options);
+    if (result.forgotten > 0) this.invalidateRecallCache();
+    return result;
+  }
+
+  /** Soft-deletes (or hard-erases) every active memory. */
+  forgetAll(options: BulkForgetOptions = {}): BulkForgetResult {
+    this.assertWritable('forget all memories');
+    return forgetAllOf(this.bulkDeps(), options);
+  }
+
+  /** All contradiction pairs currently linked, with both memories resolved. */
+  contradictions(): ContradictionPairInfo[] {
+    return contradictionsOf(this.store);
+  }
+
+  /** Removes both directions of a contradiction link. */
+  undoContradiction(aId: string, bId: string): boolean {
+    this.assertWritable('undo a contradiction');
+    return undoContradictionOf(this.bulkDeps(), aId, bId);
+  }
+
+  /** Removes a supersedes link and restores the superseded memory. */
+  undoSupersede(oldId: string, newId: string): boolean {
+    this.assertWritable('undo a supersession');
+    return undoSupersedeOf(this.bulkDeps(), oldId, newId);
+  }
+
+  /** Adjusts importance by a small delta (helpful +0.1, unhelpful -0.1 by default). */
+  async feedback(id: string, helpful: boolean, delta = 0.1): Promise<number | null> {
+    this.assertWritable('record feedback');
+    return feedbackOf(this.bulkDeps(), id, helpful, delta);
+  }
+
+  async feedbackHelpful(id: string, delta = 0.1): Promise<number | null> {
+    return this.feedback(id, true, delta);
+  }
+
+  async feedbackUnhelpful(id: string, delta = 0.1): Promise<number | null> {
+    return this.feedback(id, false, delta);
+  }
+
+  // ------------------------------------------------------------ unified recall
+
+  /** Fused recall across memories and document chunks (see `executeUnifiedRecall`). */
+  async recallUnified(options: UnifiedRecallOptions): Promise<UnifiedSearchResult[]> {
+    return executeUnifiedRecall(this.recallDeps(), options);
+  }
+
+  // --------------------------------------------------------- document hierarchy
+
+  /** Creates/replaces a document directly from text. Returns the document id. */
+  async upsertDocument(input: UpsertDocumentInput): Promise<string> {
+    this.assertWritable('upsert a document');
+    return upsertTextDocument(this.store, this.provider, input, this.privacyMode);
+  }
+
+  /** Direct children of a document (roots when parentId is null/omitted). */
+  listDocumentChildren(parentId: string | null = null, options: { limit?: number; offset?: number } = {}): import('./types.js').DocumentRecord[] {
+    return listDocumentChildrenOf(this.store, parentId, options);
+  }
+
+  /** Ancestor chain from the root down to (and including) the document itself. */
+  documentBreadcrumbs(id: string): import('./types.js').DocumentRecord[] {
+    return documentBreadcrumbsOf(this.store, id);
+  }
+
+  /** All descendants of a document in breadth-first order (excluding itself). */
+  documentDescendants(id: string): import('./types.js').DocumentRecord[] {
+    return documentDescendantsOf(this.store, id);
+  }
+
+  /** Reparents a document, enforcing existence, acyclicity, and the depth budget (10). */
+  moveDocument(id: string, newParentId: string | null, sortOrder = 0): boolean {
+    this.assertWritable('move a document');
+    return moveDocumentOf(this.store, id, newParentId, sortOrder);
+  }
+
+  /** Documents most similar to a target document (by id) or to free text, using mean chunk vectors. */
+  async documentSimilar(target: string, options: { limit?: number; threshold?: number } = {}): Promise<DocumentSimilarityResult[]> {
+    return documentSimilarOf(this.store, this.provider, target, options);
+  }
+
+  /** Pairs of documents whose mean vectors are near-duplicates (default cosine = 0.92). */
+  documentDuplicates(options: { limit?: number; threshold?: number } = {}): DocumentDuplicatePair[] {
+    return documentDuplicatesOf(this.store, options);
+  }
+
+  /** Increments a skill's usage counter. Returns false for unknown skills. */
+  recordSkillUsage(slug: string): boolean {
+    this.assertWritable('record skill usage');
+    return this.store.recordSkillUsage(slug);
+  }
+
+  /** Marks a skill approved/unapproved. Returns false for unknown skills. */
+  approveSkill(slug: string, approved = true): boolean {
+    this.assertWritable('approve a skill');
+    return this.store.setSkillApproved(slug, approved);
   }
 
   // ------------------------------------------------------------- export/import
@@ -829,7 +944,8 @@ export class RMemory {
   }
 
   async importJSONL(text: string): Promise<ImportResult> {
-    const result = await importMemoriesJSONL(this.portabilityDeps(), text);
+
+    this.assertWritable('import memories');    const result = await importMemoriesJSONL(this.portabilityDeps(), text);
     if (result.imported > 0) this.invalidateRecallCache();
     return result;
   }
@@ -838,8 +954,9 @@ export class RMemory {
     return buildFullExport(this.portabilityDeps());
   }
 
-  async importAll(bundle: FullExport): Promise<ImportResult & { rooms: number; edges: number; documents: number }> {
-    const result = await applyFullImport(this.portabilityDeps(), bundle);
+  async importAll(bundle: FullExport): Promise<FullImportResult> {
+
+    this.assertWritable('import a bundle');    const result = await applyFullImport(this.portabilityDeps(), bundle);
     if (result.imported > 0) this.invalidateRecallCache();
     return result;
   }
@@ -852,17 +969,20 @@ export class RMemory {
   }
 
   async setSemanticCache(queryText: string, responseText: string, ttlSeconds = 3600): Promise<void> {
-    const queryEmbedding = await this.provider.embedText(queryText, 'query');
+
+    this.assertWritable('write the semantic cache');    const queryEmbedding = await this.provider.embedText(queryText, 'query');
     this.store.setCache(queryText, responseText, queryEmbedding, ttlSeconds);
   }
 
   clearCache(): void {
-    this.store.clearCache();
+
+    this.assertWritable('clear the semantic cache');    this.store.clearCache();
   }
 
   /** Clears memories, vectors, tags, edges, and room links (rooms, documents, timeline, and tombstones are kept). */
   clear(): void {
-    this.invalidateRecallCache();
+
+    this.assertWritable('clear memories');    this.invalidateRecallCache();
     this.store.clear();
   }
 

@@ -52,6 +52,7 @@ export class RecallCache {
   private entries = new Map<string, { value: RecallCandidateSet; expiresAt: number }>();
   private hitCount = 0;
   private missCount = 0;
+  private seenDataVersion: number | null = null;
   readonly enabled: boolean;
   readonly maxEntries: number;
   readonly ttlMs: number;
@@ -104,6 +105,23 @@ export class RecallCache {
 
   clear(): void {
     this.entries.clear();
+  }
+
+  /**
+   * Cross-instance freshness guard: when the SQLite `data_version`
+   * changes (another connection committed writes), drop every cached
+   * candidate set. Same-instance writes never move this counter (and
+   * already invalidate explicitly), so this only fires for foreign
+   * writers. Returns true when a stale clear happened.
+   */
+  syncDataVersion(version: number): boolean {
+    if (this.seenDataVersion !== null && this.seenDataVersion !== version) {
+      this.entries.clear();
+      this.seenDataVersion = version;
+      return true;
+    }
+    this.seenDataVersion = version;
+    return false;
   }
 
   stats(): RecallCacheStats {

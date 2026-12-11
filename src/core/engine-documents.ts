@@ -12,11 +12,26 @@
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { basename } from 'node:path';
-import type { DocumentIngestOptions, DocumentSearchResult, EmbeddingProvider, PrivacyMode } from './types.js';
+import type { DocumentDuplicatePair, DocumentIngestOptions, DocumentRecord, DocumentSearchResult, DocumentSimilarityResult, EmbeddingProvider, PrivacyMode } from './types.js';
 import type { ChunkInsert, SQLiteStore } from './store.js';
 import { chunkTextDetailed, chunkTextParentChildDetailed, extractTextFromBuffer } from './documents.js';
 import { detectSecretKinds, maskSecrets } from './privacy.js';
-import { SecretDetectedError } from '../errors.js';
+import { NotFoundError, SecretDetectedError } from '../errors.js';
+import { DUPLICATE_THRESHOLD, SIMILAR_THRESHOLD, cosineDistance } from './scoring.js';
+import type { UpsertDocumentInput } from './types.js';
+
+export const MAX_DOCUMENT_DEPTH = 10;
+
+/** Validates a parent document placement (exists, depth budget). Returns the parent record or null. */
+function validateParentDocument(store: SQLiteStore, parentId: string | null | undefined) {
+  if (parentId === undefined || parentId === null) return null;
+  const parent = store.getDocument(parentId);
+  if (!parent) throw new NotFoundError('Document', parentId);
+  if (parent.depth + 1 > MAX_DOCUMENT_DEPTH) {
+    throw new RangeError(`Document hierarchy depth would exceed ${MAX_DOCUMENT_DEPTH}`);
+  }
+  return parent;
+}
 
 const MAX_LIMIT = 10000;
 
@@ -75,6 +90,7 @@ export async function ingestDocument(
     options.title ??
     (typeof options.pathOrBuffer === 'string' ? basename(options.pathOrBuffer) : `${options.type} document`);
   const title = applyPrivacyToText(rawTitle, privacyMode).text;
+  validateParentDocument(store, options.parentId);
   const now = Date.now();
   const rows: ChunkInsert[] = [];
   const chunkIds: string[] = [];
@@ -139,10 +155,76 @@ export async function ingestDocument(
   }
 
   store.insertDocumentWithChunks(
-    { id: docId, title, content: text, metadata: customMetadata, contentType: options.type, createdAt: now, updatedAt: now },
+    {
+      id: docId,
+      title,
+      content: text,
+      metadata: customMetadata,
+      contentType: options.type,
+      parentId: options.parentId ?? null,
+      sortOrder: options.sortOrder ?? 0,
+      createdAt: now,
+      updatedAt: now,
+    },
     rows,
   );
   return chunkIds;
+}
+
+/**
+ * Creates or replaces a document directly from text (no extraction step).
+ * Re-indexing an existing id replaces its chunks. Returns the document id.
+ */
+export async function upsertTextDocument(
+  store: SQLiteStore,
+  provider: EmbeddingProvider,
+  input: UpsertDocumentInput,
+  privacyMode: PrivacyMode,
+): Promise<string> {
+  if (typeof input.title !== 'string' || input.title.trim().length === 0) {
+    throw new TypeError('Document title must be a non-empty string');
+  }
+  if (typeof input.content !== 'string' || input.content.trim().length === 0) {
+    throw new TypeError('Document content must be a non-empty string');
+  }
+  const docId = input.id || randomUUID();
+  const processed = applyPrivacyToText(input.content, privacyMode);
+  const text = processed.text.replace(/\r\n?/g, '\n');
+  const title = applyPrivacyToText(input.title, privacyMode).text;
+  validateParentDocument(store, input.parentId);
+
+  const metadata: Record<string, unknown> = { ...(input.metadata ?? {}) };
+  if (processed.kinds.length > 0) metadata.redacted = { kinds: processed.kinds, count: processed.count };
+
+  const existing = store.getDocument(docId);
+  const now = Date.now();
+  const detailed = chunkTextDetailed(text, 800, 100);
+  const embeddings = detailed.length > 0 ? await provider.embedTexts(detailed.map((c) => c.text), 'passage') : [];
+  store.insertDocumentWithChunks(
+    {
+      id: docId,
+      title,
+      content: text,
+      metadata,
+      contentType: input.contentType ?? 'text',
+      parentId: input.parentId ?? null,
+      sortOrder: input.sortOrder ?? 0,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    },
+    detailed.map((chunk, i) => ({
+      id: `${docId}-chunk-${i}`,
+      chunkIndex: i,
+      heading: chunk.heading,
+      content: chunk.text,
+      charStart: chunk.start,
+      charEnd: chunk.end,
+      embedding: embeddings[i],
+      isParent: false,
+      parentId: null,
+    })),
+  );
+  return docId;
 }
 
 /**
@@ -218,3 +300,132 @@ export async function searchDocumentChunks(
   results.sort((a, b) => b.score - a.score || a.distance - b.distance);
   return results.slice(0, limit);
 }
+
+// --------------------------------------------------------- document hierarchy
+
+  /** Direct children of a document (roots when parentId is null/omitted). */
+  export function listDocumentChildrenOf(store: SQLiteStore, parentId: string | null = null, options: { limit?: number; offset?: number } = {}): DocumentRecord[] {
+    const limit = options.limit ?? 100;
+    assertLimit(limit);
+    return store.listDocumentChildren(parentId, limit, options.offset ?? 0);
+  }
+
+  /** Ancestor chain from the root down to (and including) the document itself. */
+  export function documentBreadcrumbsOf(store: SQLiteStore, id: string): DocumentRecord[] {
+    const chain: DocumentRecord[] = [];
+    const seen = new Set<string>();
+    let cursor: DocumentRecord | null = store.getDocument(id);
+    if (!cursor) throw new NotFoundError('Document', id);
+    while (cursor) {
+      if (seen.has(cursor.id)) break;
+      seen.add(cursor.id);
+      chain.unshift(cursor);
+      cursor = cursor.parentId ? store.getDocument(cursor.parentId) : null;
+    }
+    return chain;
+  }
+
+  /** All descendants of a document in breadth-first order (excluding itself). */
+  export function documentDescendantsOf(store: SQLiteStore, id: string): DocumentRecord[] {
+    if (!store.getDocument(id)) throw new NotFoundError('Document', id);
+    const out: DocumentRecord[] = [];
+    let frontier = [id];
+    while (frontier.length > 0 && out.length < MAX_LIMIT) {
+      const next: string[] = [];
+      for (const parentId of frontier) {
+        for (const child of store.listDocumentChildren(parentId, MAX_LIMIT)) {
+          out.push(child);
+          next.push(child.id);
+          if (out.length >= MAX_LIMIT) break;
+        }
+      }
+      frontier = next;
+    }
+    return out;
+  }
+
+  /** Reparents a document, enforcing existence, acyclicity, and the depth budget (10). */
+  export function moveDocumentOf(store: SQLiteStore, id: string, newParentId: string | null, sortOrder = 0): boolean {
+    const doc = store.getDocument(id);
+    if (!doc) throw new NotFoundError('Document', id);
+    if (newParentId !== null) {
+      if (newParentId === id) throw new TypeError('moveDocument would create a cycle');
+      const parent = store.getDocument(newParentId);
+      if (!parent) throw new NotFoundError('Document', newParentId);
+      // Cycle guard: walking up from the new parent must not meet id.
+      let cursor: DocumentRecord | null = parent;
+      const guard = new Set<string>();
+      while (cursor && !guard.has(cursor.id)) {
+        if (cursor.id === id) throw new TypeError('moveDocument would create a cycle');
+        guard.add(cursor.id);
+        cursor = cursor.parentId ? store.getDocument(cursor.parentId) : null;
+      }
+      // Depth guard: new parent depth + subtree height must stay <= MAX.
+      let height = 0;
+      let frontier = [id];
+      while (frontier.length > 0) {
+        const next: string[] = [];
+        for (const parentId of frontier) {
+          for (const child of store.listDocumentChildren(parentId, MAX_LIMIT)) next.push(child.id);
+        }
+        if (next.length > 0) height++;
+        frontier = next;
+      }
+      if (parent.depth + 1 + height > MAX_DOCUMENT_DEPTH) {
+        throw new RangeError(`Document hierarchy depth would exceed ${MAX_DOCUMENT_DEPTH}`);
+      }
+    }
+    return store.updateDocumentParent(id, newParentId, sortOrder);
+  }
+
+  /**
+   * Documents most similar to a target document (by id) or to free text
+   * (embedded on the fly), using mean chunk vectors. Default threshold is
+   * the `similar_to` auto-link level (0.8).
+   */
+  export async function documentSimilarOf(store: SQLiteStore, provider: EmbeddingProvider, target: string, options: { limit?: number; threshold?: number } = {}): Promise<DocumentSimilarityResult[]> {
+    const limit = options.limit ?? 5;
+    assertLimit(limit);
+    const threshold = options.threshold ?? SIMILAR_THRESHOLD;
+    if (!Number.isFinite(threshold) || threshold < -1 || threshold > 1) throw new RangeError('threshold must be between -1 and 1');
+    const vectors = store.documentMeanVectors();
+    const byIdMap = new Map(vectors.map((v) => [v.documentId, v.vector]));
+    let targetVector = byIdMap.get(target);
+    let selfId: string | null = null;
+    if (!targetVector) {
+      targetVector = await provider.embedText(target, 'query');
+    } else {
+      selfId = target;
+    }
+    const scored: DocumentSimilarityResult[] = [];
+    for (const entry of vectors) {
+      if (entry.documentId === selfId) continue;
+      const similarity = 1 - cosineDistance(targetVector, entry.vector);
+      if (similarity < threshold) continue;
+      const document = store.getDocument(entry.documentId);
+      if (document) scored.push({ document, similarity });
+    }
+    scored.sort((a, b) => b.similarity - a.similarity);
+    return scored.slice(0, limit);
+  }
+
+  /** Pairs of documents whose mean vectors are near-duplicates (default cosine ≥ 0.92). */
+  export function documentDuplicatesOf(store: SQLiteStore, options: { limit?: number; threshold?: number } = {}): DocumentDuplicatePair[] {
+    const limit = options.limit ?? 20;
+    assertLimit(limit);
+    const threshold = options.threshold ?? DUPLICATE_THRESHOLD;
+    if (!Number.isFinite(threshold) || threshold < -1 || threshold > 1) throw new RangeError('threshold must be between -1 and 1');
+    const vectors = store.documentMeanVectors();
+    const pairs: DocumentDuplicatePair[] = [];
+    for (let i = 0; i < vectors.length; i++) {
+      for (let j = i + 1; j < vectors.length; j++) {
+        const similarity = 1 - cosineDistance(vectors[i].vector, vectors[j].vector);
+        if (similarity < threshold) continue;
+        const a = store.getDocument(vectors[i].documentId);
+        const b = store.getDocument(vectors[j].documentId);
+        if (a && b) pairs.push({ aId: a.id, bId: b.id, a, b, similarity });
+      }
+    }
+    pairs.sort((x, y) => y.similarity - x.similarity);
+    return pairs.slice(0, limit);
+  }

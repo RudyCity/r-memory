@@ -13,9 +13,12 @@ import type {
   ExtractQueueOptions,
   ExtractQueueResult,
   Observation,
+  PrivacyMode,
 } from './types.js';
 import type { SQLiteStore } from './store.js';
 import { contentValueHash } from './store-support.js';
+import { detectSecretKinds, maskSecrets } from './privacy.js';
+import { SecretDetectedError } from '../errors.js';
 import type { EngineDeps } from './maintenance.js';
 
 export type CaptureDeps = Pick<EngineDeps, 'store' | 'remember'>;
@@ -38,17 +41,34 @@ function validateCaptureInput(input: CaptureTurnInput): { sessionId: string; rol
   };
 }
 
-/** Queues one conversation turn. Returns the observation id (existing id when the same turn was captured before). */
-export function captureTurnOf(store: SQLiteStore, input: CaptureTurnInput): string {
+/**
+ * Queues one conversation turn. Returns the observation id (existing id
+ * when the same turn was captured before). The privacy policy applies at
+ * capture time: secrets are masked before storage (strict mode refuses),
+ * so raw secrets never sit in the queue.
+ */
+export function captureTurnOf(store: SQLiteStore, input: CaptureTurnInput, privacyMode: PrivacyMode): string {
   const validated = validateCaptureInput(input);
-  const hash = contentValueHash(`${validated.sessionId}\u0000${validated.content}`);
+  let content = validated.content;
+  let redactedKinds: string[] = [];
+  if (privacyMode !== 'off') {
+    const kinds = detectSecretKinds(content);
+    if (kinds.length > 0) {
+      if (privacyMode === 'strict') throw new SecretDetectedError(kinds);
+      const masked = maskSecrets(content);
+      content = masked.text;
+      redactedKinds = masked.kinds;
+    }
+  }
+  const hash = contentValueHash(`${validated.sessionId}\u0000${content}`);
   const result = store.insertObservation({
     id: randomUUID(),
     sessionId: validated.sessionId,
     role: validated.role,
-    content: validated.content,
+    content,
     contentHash: hash,
     source: validated.source,
+    redactedKinds,
     capturedAt: Date.now(),
   });
   return result.id;
@@ -82,6 +102,11 @@ export async function extractQueueRunOf(deps: CaptureDeps, options: ExtractQueue
     throw new RangeError('maxAttempts must be a positive integer');
   }
   const extractor = options.extractor ?? offlineExtract;
+  const leaseMs = options.leaseMs ?? 900_000;
+  if (!Number.isFinite(leaseMs) || leaseMs < 0) throw new RangeError('leaseMs must be a finite number >= 0');
+
+  // Reap rows stuck in `extracting` from a dead extraction process first.
+  deps.store.reapStaleExtracting(leaseMs, maxAttempts);
 
   const claimed = deps.store.claimObservations(budget);
   const result: ExtractQueueResult = { processed: 0, memoriesCreated: 0, failed: 0, memoryIds: [] };
