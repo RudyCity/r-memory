@@ -1,13 +1,11 @@
-declare const Bun: any;
-
 /** Values the underlying SQLite drivers accept as bound parameters. */
 export type SqlParam = string | number | bigint | Uint8Array | null;
 
 export interface PreparedStatement {
-  /** Returns the first row, or undefined when there is none. */
-  get(...params: SqlParam[]): any;
-  all(...params: SqlParam[]): any[];
-  run(...params: SqlParam[]): any;
+  /** Returns the first row as T, or undefined when there is none. */
+  get<T = unknown>(...params: SqlParam[]): T | undefined;
+  all<T = unknown>(...params: SqlParam[]): T[];
+  run(...params: SqlParam[]): unknown;
 }
 
 /** Minimal synchronous SQLite surface used by SQLiteAdapter. */
@@ -19,38 +17,69 @@ export interface SqliteDriver {
   close(): void;
 }
 
+// Minimal structural surfaces for the two native drivers. Only the
+// members used below are declared, so callers stay fully typed.
+interface RawStatement {
+  get(...params: SqlParam[]): unknown;
+  all(...params: SqlParam[]): unknown[];
+  run(...params: SqlParam[]): unknown;
+}
+
+interface BunDatabase {
+  query(sql: string): RawStatement;
+  run(sql: string, ...params: SqlParam[]): unknown;
+  transaction<T>(fn: () => T): () => T;
+  loadExtension(path: string): void;
+  close(): void;
+}
+type BunCtor = new (path: string, options?: { create?: boolean }) => BunDatabase;
+
+interface BetterDatabase {
+  prepare(sql: string): RawStatement;
+  exec(sql: string): void;
+  transaction<T>(fn: () => T): () => T;
+  loadExtension(path: string): void;
+  close(): void;
+}
+type BetterCtor = new (path: string) => BetterDatabase;
+
+declare const Bun: { Database: BunCtor } | undefined;
+
 const isBun = typeof Bun !== 'undefined';
 
+function wrapStatement(raw: RawStatement): PreparedStatement {
+  return {
+    get: (...args: SqlParam[]) => {
+      const row = raw.get(...args);
+      return (row === null ? undefined : row) as never;
+    },
+    all: (...args: SqlParam[]) => raw.all(...args) as never,
+    run: (...args: SqlParam[]) => raw.run(...args),
+  };
+}
+
 class BunDriver implements SqliteDriver {
-  private db: any;
-  constructor(dbPath: string, Database: any) {
+  private db: BunDatabase;
+  constructor(dbPath: string, Database: BunCtor) {
     this.db = new Database(dbPath, { create: true });
   }
   exec(sql: string): void { this.db.run(sql); }
-  prepare(sql: string): PreparedStatement {
-    const query = this.db.query(sql);
-    return {
-      get: (...args: SqlParam[]) => query.get(...args) ?? undefined,
-      all: (...args: SqlParam[]) => query.all(...args),
-      run: (...args: SqlParam[]) => query.run(...args),
-    };
-  }
+  prepare(sql: string): PreparedStatement { return wrapStatement(this.db.query(sql)); }
   transaction<T>(fn: () => T): () => T { return this.db.transaction(fn); }
   loadExtension(path: string): void { this.db.loadExtension(path); }
   close(): void { this.db.close(); }
 }
 
 class BetterSqlite3Driver implements SqliteDriver {
-  private db: any;
-  constructor(dbPath: string, Database: any) { this.db = new Database(dbPath); }
+  private db: BetterDatabase;
+  constructor(dbPath: string, Database: BetterCtor) { this.db = new Database(dbPath); }
   exec(sql: string): void { this.db.exec(sql); }
-  prepare(sql: string): PreparedStatement { return this.db.prepare(sql); }
+  prepare(sql: string): PreparedStatement { return wrapStatement(this.db.prepare(sql)); }
   transaction<T>(fn: () => T): () => T { return this.db.transaction(fn); }
   loadExtension(path: string): void {
     if (typeof this.db.loadExtension === 'function') {
       this.db.loadExtension(path);
     } else {
-      // Older better-sqlite3 builds load extensions through the sqlite-vec helper.
       throw new Error('better-sqlite3 build without loadExtension support');
     }
   }
@@ -61,10 +90,10 @@ let driverFactory: (dbPath: string) => SqliteDriver;
 
 if (isBun) {
   const { Database } = await import('bun:sqlite');
-  driverFactory = (dbPath) => new BunDriver(dbPath, Database);
+  driverFactory = (dbPath) => new BunDriver(dbPath, Database as BunCtor);
 } else {
   const { default: BetterSqlite3 } = await import('better-sqlite3');
-  driverFactory = (dbPath) => new BetterSqlite3Driver(dbPath, BetterSqlite3);
+  driverFactory = (dbPath) => new BetterSqlite3Driver(dbPath, BetterSqlite3 as BetterCtor);
 }
 
 /** Opens a SQLite connection through bun:sqlite (Bun) or better-sqlite3 (Node). */

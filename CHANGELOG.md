@@ -26,6 +26,9 @@ preserved; the behavioural changes below are intentional fixes.
 * `RMemory.getById()` / `RMemory.count()` added; `consolidate()` now returns `{ clustersMerged, memoriesRemoved, memoriesAdded }`; inputs (`limit`, `decayFactor`, empty content, filter value types, cache TTL/threshold) are validated.
 * Removed unused dependencies (`sharp`, `dotenv`) and dev tooling (`vitest`, `ts-node`, `@types/better-sqlite3`); tests run entirely on `bun test`. `prepare` now runs `tsc` directly so git installs work without Bun. Package ships only `dist/`.
 
+* The SQLite driver boundary is fully typed: statements return rows through generics instead of erased types and assertion casts, and the local embedding providers declare the exact transformers.js surface they use.
+* `RMemory.consolidate()` now loads all candidate embeddings once and clusters via pairwise cosine distances in memory, instead of one vector scan plus one row fetch per memory (~1580ms → ~180ms at 600 memories); supported by a new optional `DatabaseAdapter.getAllWithEmbeddings(filter?)`.
+
 ### Performance (1000 rows × 384 dims, Bun + native vec)
 * Insert ×1000: ~4080ms → ~600ms; document ingestion (134 chunks): ~540ms → ~30ms; lexical search unchanged or faster via a two-phase FTS-only ranking.
 

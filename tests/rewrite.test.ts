@@ -274,3 +274,86 @@ describe("OpenAIEmbeddingProvider", () => {
     await expect(provider.embedText("x")).rejects.toThrow(/timed out/);
   });
 });
+
+describe("consolidate at scale (r-rewrite component)", () => {
+  function rng(seedValue: number): () => number {
+    let a = seedValue >>> 0;
+    return () => {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296 - 0.5;
+    };
+  }
+  const dims = 384;
+  const bigProvider: EmbeddingProvider = {
+    dimensions: dims,
+    embedText: async () => new Array(dims).fill(0),
+    embedTexts: async (ts: string[]) => Promise.all(ts.map((t) => bigProvider.embedText(t))),
+    embedImage: async () => new Array(dims).fill(0),
+  };
+  function randomVec(seedValue: number): number[] {
+    const r = rng(seedValue);
+    return Array.from({ length: dims }, () => r());
+  }
+
+  it("merges duplicate pairs and leaves singletons at scale", async () => {
+    const memory = new RMemory({ dbPath: tempDb(), collectionName: "consolbig", embeddingProvider: bigProvider });
+    try {
+      const rows: { id: string; content: string; embedding: number[]; metadata: Record<string, unknown> }[] = [];
+      for (let i = 0; i < 100; i++) {
+        rows.push({ id: `s${i}`, content: `singleton ${i}`, embedding: randomVec(i + 1), metadata: {} });
+      }
+      for (let p = 0; p < 10; p++) {
+        const base = randomVec(1000 + p);
+        rows.push({ id: `pa${p}`, content: `pair ${p} a`, embedding: base, metadata: {} });
+        rows.push({ id: `pb${p}`, content: `pair ${p} b`, embedding: base.map((v) => v + 0.0005), metadata: {} });
+      }
+      (memory as any).db.insertMany(rows);
+      const res = await memory.consolidate(async (texts) => texts.join(" + "), { threshold: 0.01 });
+      expect(res.clustersMerged).toBe(10);
+      expect(res.memoriesRemoved).toBe(20);
+      expect(res.memoriesAdded).toBe(10);
+      expect(memory.count()).toBe(110);
+    } finally { memory.close(); }
+  });
+
+  it("consolidates 600 singletons within the rewrite budget", async () => {
+    const memory = new RMemory({ dbPath: tempDb(), collectionName: "consol600", embeddingProvider: bigProvider });
+    try {
+      (memory as any).db.insertMany(Array.from({ length: 600 }, (_, i) => ({
+        id: `m${i}`, content: `unique fact ${i}`, embedding: randomVec(i + 1), metadata: {},
+      })));
+      const t0 = performance.now();
+      const res = await memory.consolidate(async () => "merged", { threshold: 0.05 });
+      const elapsed = performance.now() - t0;
+      expect(res.clustersMerged).toBe(0);
+      expect(memory.count()).toBe(600);
+      // Pre-rewrite loop measured ~1460-1700ms here; pairwise path is ~180ms.
+      expect(elapsed).toBeLessThan(1000);
+    } finally { memory.close(); }
+  });
+
+  it("maxNeighbors=1 disables merging (previous cap semantics)", async () => {
+    const memory = new RMemory({ dbPath: tempDb(), collectionName: "consolcap", embeddingProvider: simpleProvider });
+    try {
+      await memory.addMemory({ content: "Budi suka rendang" });
+      await memory.addMemory({ content: "Budi suka nasi padang" });
+      const res = await memory.consolidate(async () => "merged", { threshold: 0.15, maxNeighbors: 1 });
+      expect(res.clustersMerged).toBe(0);
+      expect(memory.count()).toBe(2);
+    } finally { memory.close(); }
+  });
+
+  it("getAllWithEmbeddings returns embeddings in one pass", () => {
+    const db = new SQLiteAdapter(tempDb(), "withboth", 3);
+    try {
+      db.insert("one", "alpha", [1, 0, 0], { scope: "project" });
+      db.insert("two", "beta", [0, 1, 0], { scope: "global" });
+      const all = db.getAllWithEmbeddings();
+      expect(all).toHaveLength(2);
+      expect(all.find((m) => m.id === "one")?.embedding).toEqual([1, 0, 0]);
+      expect(db.getAllWithEmbeddings({ scope: "global" }).map((m) => m.id)).toEqual(["two"]);
+    } finally { db.close(); }
+  });
+});

@@ -1,12 +1,31 @@
 import type { EmbeddingProvider, LocalEmbeddingConfig } from '../types.js';
 import { normalizeVector, splitBatchEmbeddings, assertFiniteVector } from './shared.js';
 
-// Lazy load transformers.js to avoid loading it if only remote providers are used
-let transformersModule: any = null;
+/** Minimal structural view of the transformers.js surface used below. */
+interface FeatureExtractionOutput { data: Float32Array }
+type FeatureExtractor = (input: string[], options: { pooling: 'mean'; normalize: true }) => Promise<FeatureExtractionOutput>;
+type TokenizerFn = (texts: string[], options: { padding: true; truncation: true }) => unknown;
+type TextModelFn = (inputs: unknown) => Promise<{ text_embeds: { data: Float32Array } }>;
+type ProcessorFn = (image: unknown) => Promise<unknown>;
+type VisionModelFn = (inputs: unknown) => Promise<{ image_embeds: { data: Float32Array } }>;
+interface Pretrained<T> {
+  from_pretrained(model: string, options?: { device: string; dtype: string }): Promise<T>;
+}
+interface TransformersModule {
+  pipeline(task: 'feature-extraction', model: string, options: { device: string; dtype: string }): Promise<FeatureExtractor>;
+  AutoTokenizer: Pretrained<TokenizerFn>;
+  AutoProcessor: Pretrained<ProcessorFn>;
+  CLIPTextModelWithProjection: Pretrained<TextModelFn>;
+  CLIPVisionModelWithProjection: Pretrained<VisionModelFn>;
+  RawImage: { read(input: string | Blob): Promise<unknown> };
+}
 
-async function getTransformers() {
+// Loaded on first use so text-only consumers never pay the import cost.
+let transformersModule: TransformersModule | null = null;
+
+async function getTransformers(): Promise<TransformersModule> {
   if (!transformersModule) {
-    transformersModule = await import('@huggingface/transformers');
+    transformersModule = (await import('@huggingface/transformers')) as unknown as TransformersModule;
   }
   return transformersModule;
 }
@@ -21,7 +40,7 @@ export class LocalTextEmbeddingProvider implements EmbeddingProvider {
   private modelName: string;
   private device: string;
   private dtype: string;
-  private extractorPromise: Promise<any> | null = null;
+  private extractorPromise: Promise<FeatureExtractor> | null = null;
 
   constructor(config: LocalEmbeddingConfig = {}) {
     this.modelName = config.modelName || 'Xenova/multilingual-e5-small';
@@ -29,7 +48,7 @@ export class LocalTextEmbeddingProvider implements EmbeddingProvider {
     this.dtype = config.dtype || 'fp32';
   }
 
-  private getExtractor(): Promise<any> {
+  private getExtractor(): Promise<FeatureExtractor> {
     // Memoize the promise itself so concurrent first calls share one load.
     if (!this.extractorPromise) {
       this.extractorPromise = (async () => {
@@ -76,12 +95,8 @@ export class LocalCLIPEmbeddingProvider implements EmbeddingProvider {
   private modelId: string;
   private device: string;
   private dtype: string;
-  private textInitPromise: Promise<void> | null = null;
-  private visionInitPromise: Promise<void> | null = null;
-  private tokenizer: any = null;
-  private textModel: any = null;
-  private processor: any = null;
-  private visionModel: any = null;
+  private textInitPromise: Promise<{ tokenizer: TokenizerFn; textModel: TextModelFn }> | null = null;
+  private visionInitPromise: Promise<{ processor: ProcessorFn; visionModel: VisionModelFn }> | null = null;
 
   constructor(config: LocalEmbeddingConfig = {}) {
     this.modelId = config.modelName || 'Xenova/clip-vit-base-patch32';
@@ -89,30 +104,32 @@ export class LocalCLIPEmbeddingProvider implements EmbeddingProvider {
     this.dtype = config.dtype || 'fp32';
   }
 
-  private initTextModel(): Promise<void> {
+  private initTextModel(): Promise<{ tokenizer: TokenizerFn; textModel: TextModelFn }> {
     if (!this.textInitPromise) {
       this.textInitPromise = (async () => {
         const { AutoTokenizer, CLIPTextModelWithProjection } = await getTransformers();
-        this.tokenizer = await AutoTokenizer.from_pretrained(this.modelId);
-        this.textModel = await CLIPTextModelWithProjection.from_pretrained(this.modelId, {
+        const tokenizer = await AutoTokenizer.from_pretrained(this.modelId);
+        const textModel = await CLIPTextModelWithProjection.from_pretrained(this.modelId, {
           device: this.device,
           dtype: this.dtype,
         });
+        return { tokenizer, textModel };
       })();
       this.textInitPromise.catch(() => { this.textInitPromise = null; });
     }
     return this.textInitPromise;
   }
 
-  private initVisionModel(): Promise<void> {
+  private initVisionModel(): Promise<{ processor: ProcessorFn; visionModel: VisionModelFn }> {
     if (!this.visionInitPromise) {
       this.visionInitPromise = (async () => {
         const { AutoProcessor, CLIPVisionModelWithProjection } = await getTransformers();
-        this.processor = await AutoProcessor.from_pretrained(this.modelId);
-        this.visionModel = await CLIPVisionModelWithProjection.from_pretrained(this.modelId, {
+        const processor = await AutoProcessor.from_pretrained(this.modelId);
+        const visionModel = await CLIPVisionModelWithProjection.from_pretrained(this.modelId, {
           device: this.device,
           dtype: this.dtype,
         });
+        return { processor, visionModel };
       })();
       this.visionInitPromise.catch(() => { this.visionInitPromise = null; });
     }
@@ -126,27 +143,26 @@ export class LocalCLIPEmbeddingProvider implements EmbeddingProvider {
 
   async embedTexts(texts: string[], context?: 'query' | 'passage'): Promise<number[][]> {
     if (texts.length === 0) return [];
-    await this.initTextModel();
-    const textInputs = this.tokenizer(texts, { padding: true, truncation: true });
-    const { text_embeds } = await this.textModel(textInputs);
+    const { tokenizer, textModel } = await this.initTextModel();
+    const textInputs = tokenizer(texts, { padding: true, truncation: true });
+    const { text_embeds } = await textModel(textInputs);
     return splitBatchEmbeddings(text_embeds.data, this.dimensions, texts.length)
       .map((vector) => normalizeVector(vector));
   }
 
   async embedImage(imageInput: string | Buffer | Uint8Array): Promise<number[]> {
-    await this.initVisionModel();
+    const { processor, visionModel } = await this.initVisionModel();
     const { RawImage } = await getTransformers();
 
-    let rawImage;
+    let rawImage: unknown;
     if (typeof imageInput === 'string') {
       rawImage = await RawImage.read(imageInput);
     } else {
-      const blob = new Blob([imageInput]);
-      rawImage = await RawImage.read(blob as any);
+      rawImage = await RawImage.read(new Blob([imageInput]));
     }
 
-    const imageInputs = await this.processor(rawImage);
-    const { image_embeds } = await this.visionModel(imageInputs);
-    return normalizeVector(Array.from(image_embeds.data) as number[]);
+    const imageInputs = await processor(rawImage);
+    const { image_embeds } = await visionModel(imageInputs);
+    return normalizeVector(image_embeds.data);
   }
 }

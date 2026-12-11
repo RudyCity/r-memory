@@ -58,6 +58,18 @@ function assertLimit(limit: number): void {
   }
 }
 
+/** Unit-normalized copy of a vector (zero vectors stay zero). */
+function normalizeForConsolidation(input: number[]): Float32Array {
+  const out = new Float32Array(input);
+  let sumSq = 0;
+  for (let i = 0; i < out.length; i++) sumSq += out[i] * out[i];
+  const magnitude = Math.sqrt(sumSq);
+  if (magnitude > 0) {
+    for (let i = 0; i < out.length; i++) out[i] /= magnitude;
+  }
+  return out;
+}
+
 export class RMemory {
   private db: SQLiteAdapter;
   private provider: EmbeddingProvider;
@@ -303,28 +315,43 @@ export class RMemory {
     assertLimit(maxNeighbors);
     const onError = options.onError ?? ((error: unknown) => console.error('Error consolidating cluster:', error));
 
-    const allMemories = this.db.getAll(options.filter);
-    if (allMemories.length <= 1) return result;
+    // Load every candidate embedding once, then cluster with pairwise
+    // cosine distances in memory. The previous shape issued one vector
+    // scan plus one row fetch per memory (O(N) database round-trips).
+    const dimensions = this.provider.dimensions;
+    const items = this.db.getAllWithEmbeddings(options.filter)
+      .filter((m): m is Memory & { embedding: number[] } =>
+        !m.metadata._isParent && m.embedding !== undefined && m.embedding.length === dimensions)
+      .map((m) => ({ memory: m, vector: normalizeForConsolidation(m.embedding) }));
+    if (items.length <= 1) return result;
 
     const visited = new Set<string>();
 
-    for (const current of allMemories) {
-      if (visited.has(current.id) || current.metadata._isParent) continue;
-      visited.add(current.id);
+    for (let i = 0; i < items.length; i++) {
+      const seed = items[i];
+      if (visited.has(seed.memory.id)) continue;
 
-      const fullCurrent = this.db.getById(current.id);
-      if (!fullCurrent?.embedding) continue;
+      // Seed plus every unvisited memory within the distance threshold.
+      // Cosine distance over unit vectors is 1 - dot product.
+      const cluster: { memory: Memory; distance: number }[] = [{ memory: seed.memory, distance: 0 }];
+      for (let j = i + 1; j < items.length; j++) {
+        const candidate = items[j];
+        if (visited.has(candidate.memory.id)) continue;
+        let dot = 0;
+        const a = seed.vector;
+        const b = candidate.vector;
+        for (let d = 0; d < dimensions; d++) dot += a[d] * b[d];
+        const distance = 1 - dot;
+        if (distance <= threshold) cluster.push({ memory: candidate.memory, distance });
+      }
 
-      const matches = this.db.query(fullCurrent.embedding, maxNeighbors, options.filter);
-      const cluster = matches.filter(
-        (m) => m.distance <= threshold && !m.memory.metadata._isParent
-      );
-      // db.query already excludes parents and visited-skipping is handled
-      // below; keep only unvisited members so clusters never overlap.
-      const fresh = cluster.filter((m) => !visited.has(m.memory.id) || m.memory.id === current.id);
-      if (fresh.length <= 1) continue;
+      const limited = cluster.sort((x, y) => x.distance - y.distance).slice(0, maxNeighbors);
+      if (limited.length <= 1) {
+        visited.add(seed.memory.id);
+        continue;
+      }
 
-      const clusterMemories = fresh.map((m) => m.memory);
+      const clusterMemories = limited.map((m) => m.memory);
       try {
         const summary = await summarizer(clusterMemories.map((m) => m.content));
         const mergedMetadata: Record<string, any> = {};

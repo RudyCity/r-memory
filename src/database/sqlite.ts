@@ -45,7 +45,7 @@ function toRowid(value: number | bigint): bigint {
   return BigInt(value);
 }
 
-/** Bind filter values safely; anything non-scalar is rejected instead of coerced. */
+/** Bind filter values safely; non-scalar values are rejected instead of coerced. */
 function sqlValue(value: unknown): SqlParam {
   switch (typeof value) {
     case 'string':
@@ -74,15 +74,12 @@ function buildFilter(filter: Record<string, unknown> | undefined, alias: string)
   return { clauses, params };
 }
 
-/** Parent chunks hold the context but must never pollute semantic results. */
+/** Parent chunks hold context but must never pollute semantic results. */
 function parentExclusion(alias: string): string {
   return `json_extract(${alias}metadata, '$._isParent') IS NOT 1`;
 }
 
-/**
- * Turns free text into a safe FTS5 MATCH expression: word tokens only,
- * each quoted, combined with AND. Raw user input never reaches MATCH.
- */
+/** Safe FTS5 MATCH expression: word tokens only, quoted, combined with AND. */
 function buildFtsMatch(text: string): string | null {
   const tokens = text.match(/[\p{L}\p{N}_]+/gu);
   if (!tokens || tokens.length === 0) return null;
@@ -148,17 +145,16 @@ export class SQLiteAdapter implements DatabaseAdapter {
     if (!disableNativeVector) {
       try {
         this.db.loadExtension(sqliteVec.getLoadablePath());
-        const version = this.db.prepare('SELECT vec_version() AS v').get();
+        const version = this.db.prepare('SELECT vec_version() AS v').get<{ v: string }>();
         this.isVectorExtensionLoaded = Boolean(version?.v);
       } catch {
         this.isVectorExtensionLoaded = false;
       }
     }
 
-    // Unified schema: embeddings always live in the main table. The vec0
-    // tables are an optional index over the same data, so a database
-    // created in fallback mode can gain native acceleration later (and
-    // vice versa) without migration of the source of truth.
+    // Unified schema: embeddings always live in the main table; vec0 tables
+    // are an optional index over the same data, so databases created in
+    // fallback mode gain native acceleration later without migration.
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS ${this.tableName} (
         rowid INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -181,8 +177,8 @@ export class SQLiteAdapter implements DatabaseAdapter {
     this.ensureColumn(this.cacheTableName, 'embedding', 'BLOB');
 
     if (this.isVectorExtensionLoaded) {
-      // Recover any vec-only embeddings into the main table first: from
-      // here on the BLOB columns are the source of truth.
+      // Recover vec-only embeddings into the main table first; from here
+      // on the BLOB columns are the source of truth.
       this.backfillBlobsFromVec(this.tableName, this.vecTableName);
       this.backfillBlobsFromVec(this.cacheTableName, this.vecCacheTableName);
 
@@ -236,7 +232,7 @@ export class SQLiteAdapter implements DatabaseAdapter {
 
   private schemaVersion(): number {
     this.db.exec('CREATE TABLE IF NOT EXISTS rmemory_schema_versions (collection TEXT PRIMARY KEY, version INTEGER NOT NULL)');
-    const row = this.db.prepare('SELECT version FROM rmemory_schema_versions WHERE collection = ?').get(this.collection) as { version: number } | undefined;
+    const row = this.db.prepare('SELECT version FROM rmemory_schema_versions WHERE collection = ?').get<{ version: number }>(this.collection);
     return row?.version ?? 0;
   }
 
@@ -248,7 +244,7 @@ export class SQLiteAdapter implements DatabaseAdapter {
   }
 
   private ensureColumn(table: string, column: string, ddlType: string): void {
-    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all<{ name: string }>();
     if (!cols.some((c) => c.name === column)) {
       this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddlType}`);
     }
@@ -257,11 +253,11 @@ export class SQLiteAdapter implements DatabaseAdapter {
   private backfillVecIndex(table: string, vecTable: string): void {
     const missing = this.db.prepare(
       `SELECT m.rowid AS rowid FROM ${table} m LEFT JOIN ${vecTable} v ON v.rowid = m.rowid WHERE v.rowid IS NULL AND m.embedding IS NOT NULL`
-    ).all() as Array<{ rowid: number | bigint }>;
+    ).all<{ rowid: number | bigint }>();
     const insertVec = this.db.prepare(`INSERT INTO ${vecTable} (rowid, embedding) VALUES (?, ?)`);
     const selectEmbedding = this.db.prepare(`SELECT embedding FROM ${table} WHERE rowid = ?`);
     for (const row of missing) {
-      const source = selectEmbedding.get(toRowid(row.rowid)) as { embedding: Uint8Array } | undefined;
+      const source = selectEmbedding.get<{ embedding: Uint8Array }>(toRowid(row.rowid));
       if (source?.embedding) insertVec.run(toRowid(row.rowid), source.embedding);
     }
   }
@@ -269,12 +265,12 @@ export class SQLiteAdapter implements DatabaseAdapter {
   private backfillBlobsFromVec(table: string, vecTable: string): void {
     // Only possible when vec0 tables exist and are readable in this session.
     try {
-      const missing = this.db.prepare(`SELECT rowid FROM ${table} WHERE embedding IS NULL`).all() as Array<{ rowid: number | bigint }>;
+      const missing = this.db.prepare(`SELECT rowid FROM ${table} WHERE embedding IS NULL`).all<{ rowid: number | bigint }>();
       if (missing.length === 0) return;
       const selectVec = this.db.prepare(`SELECT embedding FROM ${vecTable} WHERE rowid = ?`);
       const update = this.db.prepare(`UPDATE ${table} SET embedding = ? WHERE rowid = ?`);
       for (const row of missing) {
-        const source = selectVec.get(toRowid(row.rowid)) as { embedding: Uint8Array } | undefined;
+        const source = selectVec.get<{ embedding: Uint8Array }>(toRowid(row.rowid));
         if (source?.embedding) update.run(source.embedding, toRowid(row.rowid));
       }
     } catch {
@@ -320,7 +316,7 @@ export class SQLiteAdapter implements DatabaseAdapter {
     const metadataStr = JSON.stringify(row.metadata ?? {});
 
     if (this.isVectorExtensionLoaded) {
-      const existing = this.stmt(`SELECT rowid FROM ${this.tableName} WHERE id = ?`).get(row.id) as { rowid: number | bigint } | undefined;
+      const existing = this.stmt(`SELECT rowid FROM ${this.tableName} WHERE id = ?`).get<{ rowid: number | bigint }>(row.id);
       if (existing) {
         this.stmt(`DELETE FROM ${this.vecTableName} WHERE rowid = ?`).run(toRowid(existing.rowid));
       }
@@ -337,14 +333,14 @@ export class SQLiteAdapter implements DatabaseAdapter {
     `).run(row.id, row.content, metadataStr, buffer, createdAt);
 
     if (this.isVectorExtensionLoaded) {
-      const actual = this.stmt(`SELECT rowid FROM ${this.tableName} WHERE id = ?`).get(row.id) as { rowid: number | bigint } | undefined;
+      const actual = this.stmt(`SELECT rowid FROM ${this.tableName} WHERE id = ?`).get<{ rowid: number | bigint }>(row.id);
       if (!actual) throw new Error('Failed to resolve memory rowid after upsert');
       this.stmt(`INSERT INTO ${this.vecTableName} (rowid, embedding) VALUES (?, ?)`).run(toRowid(actual.rowid), buffer);
     }
   }
 
   private hasParents(): boolean {
-    const row = this.stmt(`SELECT COUNT(*) AS c FROM ${this.tableName} WHERE json_extract(metadata, '$._isParent') = 1`).get() as { c: number };
+    const row = this.stmt(`SELECT COUNT(*) AS c FROM ${this.tableName} WHERE json_extract(metadata, '$._isParent') = 1`).get<{ c: number }>();
     return (row?.c ?? 0) > 0;
   }
 
@@ -355,34 +351,34 @@ export class SQLiteAdapter implements DatabaseAdapter {
     const { clauses, params } = buildFilter(filter, 'm.');
     const where = [parentExclusion('m.'), ...clauses].join(' AND ');
 
-    const totalRow = this.stmt(`SELECT COUNT(*) AS c FROM ${this.tableName}`).get() as { c: number };
+    const totalRow = this.stmt(`SELECT COUNT(*) AS c FROM ${this.tableName}`).get<{ c: number }>();
     const total = totalRow?.c ?? 0;
     if (total === 0) return [];
 
     if (this.isVectorExtensionLoaded) {
-      // vec0 applies MATCH + k before any other WHERE clause. With no
-      // filter and no parent rows to exclude, k = limit is exact and
-      // fastest; otherwise k must cover every row so post-filtering
-      // cannot drop matches (vec0 scans brute-force either way).
+      // vec0 applies MATCH + k before other WHERE clauses. With no filter
+      // and no parent rows to exclude, k = limit is exact and fastest;
+      // otherwise k must cover every row so post-filtering cannot drop
+      // matches (vec0 scans brute-force either way).
       const k = clauses.length === 0 && !this.hasParents() ? limit : total;
       const rows = this.stmt(`
         SELECT m.id, m.content, m.metadata, m.created_at, v.distance
         FROM ${this.vecTableName} v
         JOIN ${this.tableName} m ON m.rowid = v.rowid
         WHERE v.embedding MATCH ? AND k = ? AND ${where}
-      `).all(buffer, k, ...params) as Array<MemoryRow & { distance: number }>;
+      `).all<MemoryRow & { distance: number }>(buffer, k, ...params);
 
       return rows.slice(0, limit).map((row) => ({ memory: this.toMemory(row), distance: row.distance }));
     }
 
-    // Parent exclusion happens in JS below (metadata is parsed anyway),
+    // Parent exclusion happens in JS below (metadata is parsed regardless),
     // so the SQL only carries the caller's filter clauses.
     const fallbackWhere = clauses.length > 0 ? clauses.join(' AND ') : '1=1';
     const rows = this.stmt(`
       SELECT m.id, m.content, m.metadata, m.created_at, m.embedding
       FROM ${this.tableName} m
       WHERE ${fallbackWhere}
-    `).all(...params) as MemoryRow[];
+    `).all<MemoryRow>(...params);
 
     const queryArr = new Float32Array(queryEmbedding);
     const results: QueryResult[] = [];
@@ -404,18 +400,18 @@ export class SQLiteAdapter implements DatabaseAdapter {
     const { clauses, params } = buildFilter(filter, 'm.');
 
     // Fast path (no filter, no parents): rank inside FTS alone, then fetch
-    // only the winning rows. Joining the wide main table before LIMIT
-    // would touch every matched row's embedding blob during the scan.
+    // only winning rows. Joining the wide main table before LIMIT would
+    // touch every matched row's embedding blob during the scan.
     if (clauses.length === 0 && !this.hasParents()) {
       const ranked = this.stmt(`
         SELECT f.rowid AS rowid, bm25(${this.ftsTableName}) AS score
         FROM ${this.ftsTableName} f
         WHERE f.content MATCH ?
         ORDER BY score ASC LIMIT ?
-      `).all(match, limit) as Array<{ rowid: number | bigint; score: number }>;
+      `).all<{ rowid: number | bigint; score: number }>(match, limit);
       const results: QueryResult[] = [];
       for (const hit of ranked) {
-        const row = this.stmt(`SELECT id, content, metadata, created_at FROM ${this.tableName} WHERE rowid = ?`).get(toRowid(hit.rowid)) as MemoryRow | undefined;
+        const row = this.stmt(`SELECT id, content, metadata, created_at FROM ${this.tableName} WHERE rowid = ?`).get<MemoryRow>(toRowid(hit.rowid));
         if (row) results.push({ memory: this.toMemory(row), distance: hit.score });
       }
       return results;
@@ -428,7 +424,7 @@ export class SQLiteAdapter implements DatabaseAdapter {
       JOIN ${this.tableName} m ON m.rowid = f.rowid
       WHERE f.content MATCH ? AND ${where}
       ORDER BY score ASC LIMIT ?
-    `).all(match, ...params, limit) as Array<MemoryRow & { score: number }>;
+    `).all<MemoryRow & { score: number }>(match, ...params, limit);
 
     return rows.map((row) => ({ memory: this.toMemory(row), distance: row.score }));
   }
@@ -443,7 +439,7 @@ export class SQLiteAdapter implements DatabaseAdapter {
   }
 
   getById(id: string): Memory | null {
-    const row = this.stmt(`SELECT id, content, metadata, embedding, created_at FROM ${this.tableName} WHERE id = ?`).get(id) as MemoryRow | undefined;
+    const row = this.stmt(`SELECT id, content, metadata, embedding, created_at FROM ${this.tableName} WHERE id = ?`).get<MemoryRow>(id);
     if (!row) return null;
     let embedding: number[] | undefined;
     if (row.embedding) {
@@ -455,21 +451,34 @@ export class SQLiteAdapter implements DatabaseAdapter {
   getAll(filter?: Record<string, any>): Memory[] {
     const { clauses, params } = buildFilter(filter, '');
     const where = clauses.length > 0 ? ` WHERE ${clauses.join(' AND ')}` : '';
-    const rows = this.stmt(`SELECT id, content, metadata, created_at FROM ${this.tableName}${where}`).all(...params) as MemoryRow[];
+    const rows = this.stmt(`SELECT id, content, metadata, created_at FROM ${this.tableName}${where}`).all<MemoryRow>(...params);
     return rows.map((row) => this.toMemory(row));
+  }
+
+  getAllWithEmbeddings(filter?: Record<string, any>): Memory[] {
+    const { clauses, params } = buildFilter(filter, '');
+    const where = clauses.length > 0 ? ` WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.stmt(`SELECT id, content, metadata, embedding, created_at FROM ${this.tableName}${where}`).all<MemoryRow>(...params);
+    return rows.map((row) => {
+      const memory = this.toMemory(row);
+      if (row.embedding) {
+        try { memory.embedding = Array.from(decodeVector(row.embedding)); } catch { /* leave undefined */ }
+      }
+      return memory;
+    });
   }
 
   count(filter?: Record<string, any>): number {
     const { clauses, params } = buildFilter(filter, '');
     const where = clauses.length > 0 ? ` WHERE ${clauses.join(' AND ')}` : '';
-    const row = this.stmt(`SELECT COUNT(*) AS c FROM ${this.tableName}${where}`).get(...params) as { c: number };
+    const row = this.stmt(`SELECT COUNT(*) AS c FROM ${this.tableName}${where}`).get<{ c: number }>(...params);
     return row?.c ?? 0;
   }
 
   delete(id: string): void {
     const runTx = this.db.transaction(() => {
       if (this.isVectorExtensionLoaded) {
-        const row = this.stmt(`SELECT rowid FROM ${this.tableName} WHERE id = ?`).get(id) as { rowid: number | bigint } | undefined;
+        const row = this.stmt(`SELECT rowid FROM ${this.tableName} WHERE id = ?`).get<{ rowid: number | bigint }>(id);
         if (row) this.stmt(`DELETE FROM ${this.vecTableName} WHERE rowid = ?`).run(toRowid(row.rowid));
       }
       this.stmt(`DELETE FROM ${this.tableName} WHERE id = ?`).run(id);
@@ -485,7 +494,7 @@ export class SQLiteAdapter implements DatabaseAdapter {
 
     const runTx = this.db.transaction(() => {
       if (this.isVectorExtensionLoaded) {
-        const existing = this.stmt(`SELECT rowid FROM ${this.cacheTableName} WHERE query_text = ?`).get(queryText) as { rowid: number | bigint } | undefined;
+        const existing = this.stmt(`SELECT rowid FROM ${this.cacheTableName} WHERE query_text = ?`).get<{ rowid: number | bigint }>(queryText);
         if (existing) this.stmt(`DELETE FROM ${this.vecCacheTableName} WHERE rowid = ?`).run(toRowid(existing.rowid));
       }
       this.stmt(`
@@ -499,7 +508,7 @@ export class SQLiteAdapter implements DatabaseAdapter {
       `).run(queryText, responseText, buffer, createdAt, ttlSeconds);
 
       if (this.isVectorExtensionLoaded) {
-        const actual = this.stmt(`SELECT rowid FROM ${this.cacheTableName} WHERE query_text = ?`).get(queryText) as { rowid: number | bigint } | undefined;
+        const actual = this.stmt(`SELECT rowid FROM ${this.cacheTableName} WHERE query_text = ?`).get<{ rowid: number | bigint }>(queryText);
         if (!actual) throw new Error('Failed to resolve cache rowid after upsert');
         this.stmt(`INSERT INTO ${this.vecCacheTableName} (rowid, embedding) VALUES (?, ?)`).run(toRowid(actual.rowid), buffer);
       }
@@ -513,25 +522,25 @@ export class SQLiteAdapter implements DatabaseAdapter {
     const buffer = encodeVector(queryEmbedding);
     const now = Math.floor(Date.now() / 1000);
     const unexpired = `(created_at + ttl_seconds > ?)`;
-    const countRow = this.stmt(`SELECT COUNT(*) AS c FROM ${this.cacheTableName} WHERE ${unexpired}`).get(now) as { c: number };
+    const countRow = this.stmt(`SELECT COUNT(*) AS c FROM ${this.cacheTableName} WHERE ${unexpired}`).get<{ c: number }>(now);
     if (!countRow || countRow.c === 0) return null;
 
     if (this.isVectorExtensionLoaded) {
       // k covers every cache row (vec0 ranks before filtering), so an
       // expired nearest neighbour can never shadow a valid one behind it.
-      const totalRow = this.stmt(`SELECT COUNT(*) AS c FROM ${this.cacheTableName}`).get() as { c: number };
+      const totalRow = this.stmt(`SELECT COUNT(*) AS c FROM ${this.cacheTableName}`).get<{ c: number }>();
       const rows = this.stmt(`
         SELECT c.response_text, v.distance
         FROM ${this.vecCacheTableName} v
         JOIN ${this.cacheTableName} c ON c.rowid = v.rowid
         WHERE v.embedding MATCH ? AND k = ? AND (c.created_at + c.ttl_seconds > ?)
-      `).all(buffer, totalRow.c, now) as Array<{ response_text: string; distance: number }>;
+      `).all<{ response_text: string; distance: number }>(buffer, totalRow?.c ?? 0, now);
       rows.sort((a, b) => a.distance - b.distance);
       const hit = rows.find((r) => r.distance <= threshold);
       return hit ? hit.response_text : null;
     }
 
-    const rows = this.stmt(`SELECT response_text, embedding FROM ${this.cacheTableName} WHERE ${unexpired}`).all(now) as Array<{ response_text: string; embedding?: Uint8Array | null }>;
+    const rows = this.stmt(`SELECT response_text, embedding FROM ${this.cacheTableName} WHERE ${unexpired}`).all<{ response_text: string; embedding?: Uint8Array | null }>(now);
     const queryArr = new Float32Array(queryEmbedding);
     let best: string | null = null;
     let minDistance = Infinity;

@@ -82,6 +82,8 @@ export interface DatabaseAdapter {
   queryLexical(queryText: string, limit: number, filter?: Record<string, any>): QueryResult[];
   getById(id: string): Memory | null;
   getAll(filter?: Record<string, any>): Memory[];
+  /** Like getAll, but each returned memory carries its embedding. */
+  getAllWithEmbeddings?(filter?: Record<string, any>): Memory[];
   count(filter?: Record<string, any>): number;
   delete(id: string): void;
   clear(): void;

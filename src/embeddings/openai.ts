@@ -1,6 +1,15 @@
 import type { EmbeddingProvider } from '../types.js';
 import { normalizeVector, assertFiniteVector } from './shared.js';
 
+interface EmbeddingItem {
+  index?: number;
+  embedding?: number[];
+}
+
+interface EmbeddingsResponse {
+  data?: EmbeddingItem[];
+}
+
 export interface OpenAIEmbeddingConfig {
   baseURL?: string;
   apiKey?: string;
@@ -94,17 +103,17 @@ export class OpenAIEmbeddingProvider implements EmbeddingProvider {
       throw new Error(`OpenAI API Error (${response.status}): ${errorText}`);
     }
 
-    const resJson = (await response.json()) as any;
-    if (!resJson?.data || !Array.isArray(resJson.data) || resJson.data.length !== inputs.length) {
+    const resJson = (await response.json()) as EmbeddingsResponse;
+    if (!resJson?.data || resJson.data.length !== inputs.length) {
       throw new Error(`Invalid response format from OpenAI embeddings API: expected ${inputs.length} embedding(s)`);
     }
 
     // Honour the returned index when present so ordering matches inputs.
-    const ordered = resJson.data.every((item: any) => typeof item?.index === 'number')
-      ? [...resJson.data].sort((a: any, b: any) => a.index - b.index)
+    const ordered = resJson.data.every((item) => typeof item.index === 'number')
+      ? [...resJson.data].sort((a, b) => (a.index ?? 0) - (b.index ?? 0))
       : resJson.data;
 
-    return ordered.map((item: any) => this.adjustEmbedding(item?.embedding));
+    return ordered.map((item) => this.adjustEmbedding(item.embedding));
   }
 
   private adjustEmbedding(embedding: unknown): number[] {
