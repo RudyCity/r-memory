@@ -14,6 +14,7 @@ import type {
   AgingOptions,
   AgingPreview,
   BulkForgetOptions,
+  RememberManyOptions,
   BulkForgetResult,
   CaptureStatus,
   CaptureTurnInput,
@@ -129,6 +130,7 @@ import {
   forgetColdOf,
   contradictionsOf,
   feedbackOf,
+  autoLinkSimilarOf,
   rememberManyOf,
   undoContradictionOf,
   undoSupersedeOf,
@@ -296,6 +298,8 @@ export class RMemory {
     validFrom?: number | null;
     validUntil?: number | null;
     createdAt?: number;
+    /** Cosine auto-linking against the corpus (default: true). Set false for bulk imports. */
+    autoLink?: boolean;
   }): Promise<string> {
     const validated = validateContent(input.content);
     this.assertWritable('store a memory');
@@ -367,18 +371,20 @@ export class RMemory {
       this.store.linkMemoryToRoom(room.slug, id, author);
     }
 
-    try {
-      const neighbours = this.store.queryVector(embedding, 21, {});
-      for (const hit of neighbours) {
-        if (hit.memory.id === id || hit.similarity === undefined) continue;
-        if (hit.similarity >= DUPLICATE_THRESHOLD) {
-          this.store.addEdge(id, hit.memory.id, 'possible_duplicate');
-        } else if (hit.similarity >= SIMILAR_THRESHOLD) {
-          this.store.addEdge(id, hit.memory.id, 'similar_to');
+    if (input.autoLink !== false) {
+      try {
+        const neighbours = this.store.queryVector(embedding, 21, {});
+        for (const hit of neighbours) {
+          if (hit.memory.id === id || hit.similarity === undefined) continue;
+          if (hit.similarity >= DUPLICATE_THRESHOLD) {
+            this.store.addEdge(id, hit.memory.id, 'possible_duplicate');
+          } else if (hit.similarity >= SIMILAR_THRESHOLD) {
+            this.store.addEdge(id, hit.memory.id, 'similar_to');
+          }
         }
+      } catch {
+        /* auto-linking is best-effort and must never fail a write */
       }
-    } catch {
-      /* auto-linking is best-effort and must never fail a write */
     }
 
     return id;
@@ -879,9 +885,21 @@ export class RMemory {
   // ------------------------------------------------------- batch & bulk verbs
 
   /** Stores many memories after validating every input up front. See `rememberManyOf`. */
-  async rememberMany(inputs: RememberInput[]): Promise<string[]> {
+  async rememberMany(inputs: RememberInput[], options: RememberManyOptions = {}): Promise<string[]> {
     this.assertWritable('store memories in batch');
-    return rememberManyOf(this.engineDeps(), inputs);
+    return rememberManyOf(this.engineDeps(), inputs, options);
+  }
+
+  /**
+   * Rebuilds cosine auto-link edges across the active corpus (one
+   * neighbour query per memory). Use after bulk imports made with
+   * auto-linking disabled. Returns how many edges were added.
+   */
+  autoLinkSimilar(): { edgesAdded: number; considered: number } {
+    this.assertWritable('rebuild auto-link edges');
+    const result = autoLinkSimilarOf(this.engineDeps());
+    if (result.edgesAdded > 0) this.invalidateRecallCache();
+    return result;
   }
 
   /** Soft-deletes (or hard-erases) every active memory carrying a tag. */

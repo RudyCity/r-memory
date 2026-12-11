@@ -208,6 +208,22 @@ export interface RememberInput {
   validUntil?: number | null;
   /** Backfill/import support: explicit creation time in epoch ms. */
   createdAt?: number;
+  /**
+   * Cosine auto-linking against the existing corpus (default: true).
+   * Set false for bulk imports where the per-write neighbour scan would
+   * dominate; rebuild links later with `autoLinkSimilar()`.
+   */
+  autoLink?: boolean;
+}
+
+export interface RememberManyOptions {
+  /**
+   * Auto-link strategy for the batch:
+   * - `'batch'` (default): link only within the batch (pairwise cosine)
+   * - `'full'`: per-item corpus neighbour scan (same as single `remember`)
+   * - `false`: no auto-linking (fastest; rebuild later with `autoLinkSimilar()`)
+   */
+  autoLink?: boolean | 'batch' | 'full';
 }
 
 /** Options for `recall()`. */

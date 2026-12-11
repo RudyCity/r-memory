@@ -65,12 +65,14 @@ import {
   buildStoreTables,
   createAuxiliaryTables,
   createFtsTables,
+  createScaleIndexes,
   ensureColumn,
   MEMORY_COLUMNS,
   migrateToV3,
   migrateToV4,
   migrateToV5,
   migrateToV6,
+  migrateToV7,
   schemaVersionOf,
   setSchemaVersionOf,
   type MemoryRow,
@@ -89,7 +91,7 @@ import { MemoryWriteStore } from './store-write.js';
 export type { ChunkInsert };
 export type { ObservationInsert };
 
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 
 /** Query scope shared by vector, lexical, list, and count reads. */
 export interface MemoryScope {
@@ -410,15 +412,19 @@ export class SQLiteStore {
       version = 5;
       setSchemaVersionOf(this.db, this.collection, 5);
     }
-    if (version < SCHEMA_VERSION) {
+    if (version < 6) {
       migrateToV6(this.db, this.t);
+      version = 6;
+      setSchemaVersionOf(this.db, this.collection, 6);
+    }
+    if (version < SCHEMA_VERSION) {
+      migrateToV7(this.db, this.t);
       setSchemaVersionOf(this.db, this.collection, SCHEMA_VERSION);
     }
 
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_${t.memories}_created ON ${t.memories}(created_at);
       CREATE INDEX IF NOT EXISTS idx_${t.memories}_type ON ${t.memories}(memory_type);
-      CREATE INDEX IF NOT EXISTS idx_${t.memories}_deprecated ON ${t.memories}(deprecated_at);
       CREATE INDEX IF NOT EXISTS idx_${t.memories}_hash ON ${t.memories}(content_hash);
       CREATE INDEX IF NOT EXISTS idx_${t.tags}_tag ON ${t.tags}(tag);
       CREATE INDEX IF NOT EXISTS idx_${t.edges}_src ON ${t.edges}(source_id);
@@ -430,6 +436,11 @@ export class SQLiteStore {
       CREATE INDEX IF NOT EXISTS idx_${t.documents}_type ON ${t.documents}(content_type);
       CREATE INDEX IF NOT EXISTS idx_${t.memories}_meta_session ON ${t.memories}(json_extract(metadata, '$.session'));
     `);
+    // Idempotent on every open (like the indexes above); the v7 migration
+    // additionally drops the superseded single-column deprecated index
+    // and runs ANALYZE once. Note that index is intentionally not
+    // recreated here - idx_..._dep_created covers it by prefix.
+    createScaleIndexes(this.db, this.t);
   }
 
   /** Dimension guard: reopening with a different width than the stored vec table fails clearly. */
@@ -686,9 +697,14 @@ export class SQLiteStore {
       let k = clauses.length === 0 ? limit : Math.min(vecTotal, Math.max(limit, Math.min(vecTotal, limit * 3)));
       let rows: Array<MemoryRow & { distance: number }> = [];
       for (;;) {
+        // CROSS JOIN + NOT INDEXED pin the vec table as the driving side
+        // and force a rowid PK lookup into memories. With the v7 scale
+        // indexes (and ANALYZE stats) the planner otherwise drove from
+        // memories via idx_dep_created and rescanned the vec table per
+        // row (~250x: 8.5s vs 33ms per 100 queries at 300 rows, measured).
         rows = this.stmt(`
           SELECT ${MEMORY_COLUMNS.split(', ').map((c) => `m.${c}`).join(', ')}, v.distance
-          FROM ${t.vec} v JOIN ${t.memories} m ON m.rowid = v.rowid
+          FROM ${t.vec} v CROSS JOIN ${t.memories} m NOT INDEXED ON m.rowid = v.rowid
           WHERE v.embedding MATCH ? AND k = ? AND ${where}
         `).all<MemoryRow & { distance: number }>(encodeVector(queryEmbedding), k, ...params);
         if (rows.length >= limit || k >= vecTotal) break;
@@ -739,7 +755,7 @@ export class SQLiteStore {
 
     const rows = this.stmt(`
       SELECT ${MEMORY_COLUMNS.split(', ').map((c) => `m.${c}`).join(', ')}, bm25(${t.fts}) AS score
-      FROM ${t.fts} JOIN ${t.memories} m ON m.rowid = ${t.fts}.rowid
+      FROM ${t.fts} CROSS JOIN ${t.memories} m NOT INDEXED ON m.rowid = ${t.fts}.rowid
       WHERE ${t.fts} MATCH ? AND ${clauses.join(' AND ')}
       ORDER BY score ASC LIMIT ?
     `).all<MemoryRow & { score: number }>(match, ...params, limit);

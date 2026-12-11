@@ -108,6 +108,7 @@ export type {
   RecallSettings,
   RecallStrategy,
   RememberInput,
+  RememberManyOptions,
   RepairOptions,
   RepairReport,
   RMemoryConfig,

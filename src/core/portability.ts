@@ -146,6 +146,9 @@ function applyPrivacyToImportedText(text: string, mode: PrivacyMode): { text: st
           validFrom: entry.validFrom ?? null,
           validUntil: entry.validUntil ?? null,
           createdAt: typeof entry.createdAt === 'number' ? entry.createdAt : undefined,
+          // Imports skip per-row neighbour scans (O(corpus) each); rebuild
+          // links afterwards with autoLinkSimilar() when wanted.
+          autoLink: false,
         });
         result.imported++;
       } catch (error) {
