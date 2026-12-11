@@ -8,9 +8,10 @@
  * main tables; without the extension every vector query falls back to an
  * exact JS cosine scan with identical distances.
  *
- * Schema version 3 (per collection, in `rmemory_schema_versions`):
- * migrates pre-v2 and v2 databases in place - embeddings are recovered
- * from old vec-only tables before the index is recreated with cosine.
+ * Schema version 4 (per collection, in `rmemory_schema_versions`):
+ * migrates pre-v2, v2, and v3 databases in place - embeddings are
+ * recovered from old vec-only tables before the index is recreated with
+ * cosine, tags/type join the FTS index, and chunks gain a vec0 index.
  */
 
 import * as sqliteVec from 'sqlite-vec';
@@ -58,6 +59,7 @@ import {
   ensureColumn,
   MEMORY_COLUMNS,
   migrateToV3,
+  migrateToV4,
   schemaVersionOf,
   setSchemaVersionOf,
   type MemoryRow,
@@ -72,7 +74,7 @@ import { AuditStore } from './store-audit.js';
 
 export type { ChunkInsert };
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 /** Query scope shared by vector, lexical, list, and count reads. */
 export interface MemoryScope {
@@ -132,7 +134,7 @@ export class SQLiteStore {
     this.dimensions = dimensions;
     this.t = buildStoreTables(collectionName);
     this.db = openDatabase(dbPath);
-    this.documents = new DocumentStore(this.db, this.t);
+    this.documents = new DocumentStore(this.db, this.t, this.dimensions, () => this.isVectorExtensionLoaded);
     this.cache = new CacheStore(this.db, this.t, this.dimensions, () => this.isVectorExtensionLoaded);
     this.graph = new GraphStore(this.db, this.t);
     this.query = new QueryStore(this.db, this.t);
@@ -202,7 +204,8 @@ export class SQLiteStore {
         deprecated_at INTEGER,
         valid_from INTEGER,
         valid_until INTEGER,
-        content_hash TEXT
+        content_hash TEXT,
+        tags_text TEXT NOT NULL DEFAULT ''
       );
       CREATE TABLE IF NOT EXISTS ${t.cache} (
         rowid INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -231,9 +234,12 @@ export class SQLiteStore {
     ensureColumn(this.db, t.memories, 'valid_from', 'INTEGER');
     ensureColumn(this.db, t.memories, 'valid_until', 'INTEGER');
     ensureColumn(this.db, t.memories, 'content_hash', 'TEXT');
+    ensureColumn(this.db, t.memories, 'tags_text', "TEXT NOT NULL DEFAULT ''");
     ensureColumn(this.db, t.cache, 'embedding', 'BLOB');
 
     createAuxiliaryTables(this.db, this.t);
+    ensureColumn(this.db, t.chunks, 'char_start', 'INTEGER');
+    ensureColumn(this.db, t.chunks, 'char_end', 'INTEGER');
 
     if (this.isVectorExtensionLoaded) {
       // Recover vec-only embeddings into the main table first; from here
@@ -250,6 +256,7 @@ export class SQLiteStore {
         setSchemaVersionOf(this.db, this.collection, 2);
       }
       assertVectorDimensions(this.db, this.t.vec, this.dimensions, this.collection);
+      assertVectorDimensions(this.db, this.t.vecChunks, this.dimensions, this.collection);
       this.db.exec(`
         CREATE VIRTUAL TABLE IF NOT EXISTS ${t.vec} USING vec0(
           rowid INTEGER PRIMARY KEY,
@@ -259,9 +266,14 @@ export class SQLiteStore {
           rowid INTEGER PRIMARY KEY,
           embedding float[${this.dimensions}] distance_metric=cosine
         );
+        CREATE VIRTUAL TABLE IF NOT EXISTS ${t.vecChunks} USING vec0(
+          rowid INTEGER PRIMARY KEY,
+          embedding float[${this.dimensions}] distance_metric=cosine
+        );
       `);
       backfillVecIndex(this.db, t.memories, t.vec);
       backfillVecIndex(this.db, t.cache, t.vecCache);
+      backfillVecIndex(this.db, t.chunks, t.vecChunks);
     } else {
       backfillBlobsFromVec(this.db, t.memories, t.vec);
       backfillBlobsFromVec(this.db, t.cache, t.vecCache);
@@ -269,8 +281,15 @@ export class SQLiteStore {
 
     createFtsTables(this.db, this.t);
 
-    if (version < SCHEMA_VERSION) {
+    if (version < 3) {
       migrateToV3(this.db, this.t, this.isVectorExtensionLoaded);
+      // Legacy document rows just moved into chunks need vec index rows too.
+      if (this.isVectorExtensionLoaded) backfillVecIndex(this.db, t.chunks, t.vecChunks);
+      version = 3;
+      setSchemaVersionOf(this.db, this.collection, 3);
+    }
+    if (version < SCHEMA_VERSION) {
+      migrateToV4(this.db, this.t, this.isVectorExtensionLoaded, this.dimensions);
       setSchemaVersionOf(this.db, this.collection, SCHEMA_VERSION);
     }
 
@@ -364,8 +383,8 @@ export class SQLiteStore {
     this.stmt(`
       INSERT INTO ${t.memories} (id, content, metadata, embedding, created_at, updated_at, memory_type, importance, pinned,
         author, author_type, source, source_type, slug, access_count, recall_count, last_accessed_at, deprecated_at,
-        valid_from, valid_until, content_hash)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, NULL, NULL, ?, ?, ?)
+        valid_from, valid_until, content_hash, tags_text)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, NULL, NULL, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         content = excluded.content,
         metadata = excluded.metadata,
@@ -383,7 +402,8 @@ export class SQLiteStore {
         deprecated_at = NULL,
         valid_from = excluded.valid_from,
         valid_until = excluded.valid_until,
-        content_hash = excluded.content_hash
+        content_hash = excluded.content_hash,
+        tags_text = excluded.tags_text
     `).run(
       row.id,
       row.content,
@@ -402,6 +422,7 @@ export class SQLiteStore {
       row.validFrom ?? null,
       row.validUntil ?? null,
       contentValueHash(row.content),
+      (row.tags ?? []).join(' '),
     );
 
     if (this.isVectorExtensionLoaded) {
@@ -480,6 +501,10 @@ export class SQLiteStore {
     if (patch.validUntil !== undefined) {
       sets.push('valid_until = ?');
       params.push(patch.validUntil);
+    }
+    if (patch.tags !== undefined) {
+      sets.push('tags_text = ?');
+      params.push(patch.tags.join(' '));
     }
 
     const runTx = this.db.transaction(() => {
@@ -577,15 +602,22 @@ export class SQLiteStore {
     if (total === 0) return [];
 
     if (this.isVectorExtensionLoaded) {
-      // vec0 applies MATCH + k before other WHERE clauses. With no scope
-      // clauses k = limit is exact; otherwise k must cover every row so
-      // post-filtering cannot drop matches (vec0 scans brute-force either way).
-      const k = clauses.length === 0 ? limit : total;
-      const rows = this.stmt(`
-        SELECT ${MEMORY_COLUMNS.split(', ').map((c) => `m.${c}`).join(', ')}, v.distance
-        FROM ${t.vec} v JOIN ${t.memories} m ON m.rowid = v.rowid
-        WHERE v.embedding MATCH ? AND k = ? AND ${where}
-      `).all<MemoryRow & { distance: number }>(encodeVector(queryEmbedding), k, ...params);
+      // vec0 applies MATCH + k before other WHERE clauses, so filtered
+      // queries over-fetch adaptively: start at k = limit (x3 steps),
+      // widening until enough rows survive the scope filters or the whole
+      // index was scanned. Results are exact either way.
+      const vecTotal = this.stmt(`SELECT COUNT(*) AS c FROM ${t.vec}`).get<{ c: number }>()?.c ?? total;
+      let k = clauses.length === 0 ? limit : Math.min(vecTotal, Math.max(limit, Math.min(vecTotal, limit * 3)));
+      let rows: Array<MemoryRow & { distance: number }> = [];
+      for (;;) {
+        rows = this.stmt(`
+          SELECT ${MEMORY_COLUMNS.split(', ').map((c) => `m.${c}`).join(', ')}, v.distance
+          FROM ${t.vec} v JOIN ${t.memories} m ON m.rowid = v.rowid
+          WHERE v.embedding MATCH ? AND k = ? AND ${where}
+        `).all<MemoryRow & { distance: number }>(encodeVector(queryEmbedding), k, ...params);
+        if (rows.length >= limit || k >= vecTotal) break;
+        k = Math.min(vecTotal, Math.max(k * 3, limit * 3));
+      }
       rows.sort((a, b) => a.distance - b.distance);
       return rows.slice(0, limit).map((row) => ({
         memory: this.toMemory(row, []),
@@ -618,8 +650,8 @@ export class SQLiteStore {
 
     if (clauses.length === 0) {
       const ranked = this.stmt(`
-        SELECT f.rowid AS rowid, bm25(${t.fts}) AS score
-        FROM ${t.fts} f WHERE f.content MATCH ? ORDER BY score ASC LIMIT ?
+        SELECT ${t.fts}.rowid AS rowid, bm25(${t.fts}) AS score
+        FROM ${t.fts} WHERE ${t.fts} MATCH ? ORDER BY score ASC LIMIT ?
       `).all<{ rowid: number | bigint; score: number }>(match, limit);
       const results: QueryResult[] = [];
       for (const hit of ranked) {
@@ -631,8 +663,8 @@ export class SQLiteStore {
 
     const rows = this.stmt(`
       SELECT ${MEMORY_COLUMNS.split(', ').map((c) => `m.${c}`).join(', ')}, bm25(${t.fts}) AS score
-      FROM ${t.fts} f JOIN ${t.memories} m ON m.rowid = f.rowid
-      WHERE f.content MATCH ? AND ${clauses.join(' AND ')}
+      FROM ${t.fts} JOIN ${t.memories} m ON m.rowid = ${t.fts}.rowid
+      WHERE ${t.fts} MATCH ? AND ${clauses.join(' AND ')}
       ORDER BY score ASC LIMIT ?
     `).all<MemoryRow & { score: number }>(match, ...params, limit);
     return rows.map((row) => ({ memory: this.toMemory(row, []), distance: row.score }));
@@ -808,6 +840,13 @@ export class SQLiteStore {
     return this.documents.queryChunksLexical(text, limit, mode);
   }
 
+  queryChunksVector(
+    queryEmbedding: number[],
+    limit: number,
+  ): Array<{ chunk: DocumentChunk; document: DocumentRecord; distance: number; similarity: number }> {
+    return this.documents.queryChunksVector(queryEmbedding, limit);
+  }
+
   listDocumentChunks(documentId: string): DocumentChunk[] {
     return this.documents.listDocumentChunks(documentId);
   }
@@ -893,13 +932,15 @@ export class SQLiteStore {
   }
 
   /** Integrity snapshot for the dream `verify` phase. */
-  verifyCounts(): { activeMemories: number; vectorRows: number | null } {
+  verifyCounts(): { activeMemories: number; vectorRows: number | null; chunkVectorRows: number | null } {
     const active = this.countMemories({});
     let vectorRows: number | null = null;
+    let chunkVectorRows: number | null = null;
     if (this.isVectorExtensionLoaded) {
       vectorRows = this.stmt(`SELECT COUNT(*) AS c FROM ${this.t.vec}`).get<{ c: number }>()?.c ?? 0;
+      chunkVectorRows = this.stmt(`SELECT COUNT(*) AS c FROM ${this.t.vecChunks}`).get<{ c: number }>()?.c ?? 0;
     }
-    return { activeMemories: active, vectorRows };
+    return { activeMemories: active, vectorRows, chunkVectorRows };
   }
 
   /** Clears memories, vectors, tags, edges, room links, and the semantic cache (rooms/documents/timeline/tombstones are kept). */

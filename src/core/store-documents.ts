@@ -8,7 +8,8 @@
 
 import type { DocumentChunk, DocumentRecord } from './types.js';
 import type { PreparedStatement, SqliteDriver } from '../database/driver.js';
-import { buildFtsMatch, decodeVector, encodeVector, type FtsMatchMode } from './store-support.js';
+import { assertEmbeddingDimensions, buildFtsMatch, decodeVector, encodeVector, toRowid, type FtsMatchMode } from './store-support.js';
+import { cosineDistance } from './scoring.js';
 import type { StoreTables } from './store-schema.js';
 
 export interface ChunkInsert {
@@ -16,6 +17,8 @@ export interface ChunkInsert {
   chunkIndex: number;
   heading: string | null;
   content: string;
+  charStart?: number | null;
+  charEnd?: number | null;
   embedding: number[] | null;
   isParent: boolean;
   parentId: string | null;
@@ -37,6 +40,8 @@ export class DocumentStore {
   constructor(
     private db: SqliteDriver,
     private t: StoreTables,
+    private dimensions: number,
+    private vecLoaded: () => boolean,
   ) {}
 
   private stmt(sql: string): PreparedStatement {
@@ -76,9 +81,12 @@ export class DocumentStore {
         ON CONFLICT(id) DO UPDATE SET title = excluded.title, content = excluded.content,
           metadata = excluded.metadata, content_type = excluded.content_type, updated_at = excluded.updated_at
       `).run(record.id, record.title, record.content, JSON.stringify(record.metadata), record.contentType, record.createdAt, record.updatedAt);
+      if (this.vecLoaded()) {
+        this.stmt(`DELETE FROM ${t.vecChunks} WHERE rowid IN (SELECT rowid FROM ${t.chunks} WHERE document_id = ?)`).run(record.id);
+      }
       this.stmt(`DELETE FROM ${t.chunks} WHERE document_id = ?`).run(record.id);
       const insert = this.db.prepare(
-        `INSERT INTO ${t.chunks} (id, document_id, chunk_index, heading, content, embedding, is_parent, parent_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO ${t.chunks} (id, document_id, chunk_index, heading, content, embedding, is_parent, parent_id, char_start, char_end, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       const now = Date.now();
       for (const chunk of chunks) {
@@ -91,8 +99,16 @@ export class DocumentStore {
           chunk.embedding ? encodeVector(chunk.embedding) : null,
           chunk.isParent ? 1 : 0,
           chunk.parentId,
+          chunk.charStart ?? null,
+          chunk.charEnd ?? null,
           now,
         );
+        if (chunk.embedding && !chunk.isParent && this.vecLoaded()) {
+          const row = this.stmt(`SELECT rowid FROM ${t.chunks} WHERE id = ?`).get<{ rowid: number | bigint }>(chunk.id);
+          if (row) {
+            this.stmt(`INSERT OR IGNORE INTO ${t.vecChunks} (rowid, embedding) VALUES (?, ?)`).run(toRowid(row.rowid), encodeVector(chunk.embedding));
+          }
+        }
       }
     });
     runTx();
@@ -134,19 +150,24 @@ export class DocumentStore {
 
   deleteDocument(id: string): boolean {
     const runTx = this.db.transaction(() => {
+      if (this.vecLoaded()) {
+        this.stmt(`DELETE FROM ${this.t.vecChunks} WHERE rowid IN (SELECT rowid FROM ${this.t.chunks} WHERE document_id = ?)`).run(id);
+      }
       this.stmt(`DELETE FROM ${this.t.chunks} WHERE document_id = ?`).run(id);
       return this.changesOf(this.stmt(`DELETE FROM ${this.t.documents} WHERE id = ?`).run(id));
     });
     return runTx() > 0;
   }
 
-  private toChunk(row: { id: string; document_id: string; chunk_index: number; heading: string | null; content: string; is_parent: number; parent_id: string | null; created_at: number }): DocumentChunk {
+  private toChunk(row: { id: string; document_id: string; chunk_index: number; heading: string | null; content: string; is_parent: number; parent_id: string | null; created_at: number; char_start?: number | null; char_end?: number | null }): DocumentChunk {
     return {
       id: row.id,
       documentId: row.document_id,
       chunkIndex: row.chunk_index,
       heading: row.heading,
       content: row.content,
+      charStart: row.char_start ?? null,
+      charEnd: row.char_end ?? null,
       isParent: row.is_parent === 1,
       parentId: row.parent_id,
       createdAt: row.created_at,
@@ -155,7 +176,7 @@ export class DocumentStore {
 
   getChunk(id: string): DocumentChunk | null {
     const row = this.stmt(
-      `SELECT id, document_id, chunk_index, heading, content, is_parent, parent_id, created_at FROM ${this.t.chunks} WHERE id = ?`,
+      `SELECT id, document_id, chunk_index, heading, content, is_parent, parent_id, char_start, char_end, created_at FROM ${this.t.chunks} WHERE id = ?`,
     ).get<{ id: string; document_id: string; chunk_index: number; heading: string | null; content: string; is_parent: number; parent_id: string | null; created_at: number }>(id);
     return row ? this.toChunk(row) : null;
   }
@@ -163,7 +184,7 @@ export class DocumentStore {
   /** Non-parent chunks with decodable embeddings, for semantic document search. */
   listSearchableChunks(): Array<{ chunk: DocumentChunk; embedding: number[] }> {
     const rows = this.stmt(
-      `SELECT id, document_id, chunk_index, heading, content, embedding, is_parent, parent_id, created_at FROM ${this.t.chunks} WHERE is_parent = 0 AND embedding IS NOT NULL`,
+      `SELECT id, document_id, chunk_index, heading, content, embedding, is_parent, parent_id, char_start, char_end, created_at FROM ${this.t.chunks} WHERE is_parent = 0 AND embedding IS NOT NULL`,
     ).all<{ id: string; document_id: string; chunk_index: number; heading: string | null; content: string; embedding: Uint8Array; is_parent: number; parent_id: string | null; created_at: number }>();
     const out: Array<{ chunk: DocumentChunk; embedding: number[] }> = [];
     for (const row of rows) {
@@ -211,9 +232,72 @@ export class DocumentStore {
     }));
   }
 
+  /**
+   * Semantic chunk search. Native path uses the vec0 chunk index; the
+   * fallback path scans embedding BLOBs with exact JS cosine (identical
+   * distances). Parent chunks never rank.
+   */
+  queryChunksVector(
+    queryEmbedding: number[],
+    limit: number,
+  ): Array<{ chunk: DocumentChunk; document: DocumentRecord; distance: number; similarity: number }> {
+    assertEmbeddingDimensions(this.dimensions, queryEmbedding);
+    this.requireLimit(limit);
+    const t = this.t;
+
+    if (this.vecLoaded()) {
+      const rows = this.stmt(`
+        SELECT c.id, c.document_id, c.chunk_index, c.heading, c.content, c.is_parent, c.parent_id, c.char_start, c.char_end, c.created_at,
+               d.title, d.content AS doc_content, d.metadata, d.content_type, d.created_at AS doc_created, d.updated_at AS doc_updated,
+               v.distance
+        FROM ${t.vecChunks} v
+        JOIN ${t.chunks} c ON c.rowid = v.rowid
+        JOIN ${t.documents} d ON d.id = c.document_id
+        WHERE v.embedding MATCH ? AND k = ? AND c.is_parent = 0
+        ORDER BY v.distance ASC
+      `).all<{
+        id: string; document_id: string; chunk_index: number; heading: string | null; content: string;
+        is_parent: number; parent_id: string | null; char_start: number | null; char_end: number | null; created_at: number;
+        title: string; doc_content: string; metadata: string; content_type: string; doc_created: number; doc_updated: number;
+        distance: number;
+      }>(encodeVector(queryEmbedding), limit);
+      return rows.map((row) => ({
+        chunk: this.toChunk(row),
+        document: this.toDocumentRecord({
+          id: row.document_id,
+          title: row.title,
+          content: row.doc_content,
+          metadata: row.metadata,
+          content_type: row.content_type,
+          created_at: row.doc_created,
+          updated_at: row.doc_updated,
+        }),
+        distance: row.distance,
+        similarity: 1 - row.distance,
+      }));
+    }
+
+    const queryArr = new Float32Array(queryEmbedding);
+    const documents = new Map<string, DocumentRecord>();
+    return this.listSearchableChunks()
+      .map((entry) => ({ ...entry, distance: cosineDistance(entry.embedding, queryArr) }))
+      .sort((a, b) => a.distance - b.distance)
+      .slice(0, limit)
+      .flatMap((entry) => {
+        let document = documents.get(entry.chunk.documentId);
+        if (!document) {
+          const fetched = this.getDocument(entry.chunk.documentId);
+          if (!fetched) return [];
+          document = fetched;
+          documents.set(entry.chunk.documentId, fetched);
+        }
+        return [{ chunk: entry.chunk, document, distance: entry.distance, similarity: 1 - entry.distance }];
+      });
+  }
+
   listDocumentChunks(documentId: string): DocumentChunk[] {
     return this.stmt(
-      `SELECT id, document_id, chunk_index, heading, content, is_parent, parent_id, created_at FROM ${this.t.chunks} WHERE document_id = ? ORDER BY chunk_index ASC`,
+      `SELECT id, document_id, chunk_index, heading, content, is_parent, parent_id, char_start, char_end, created_at FROM ${this.t.chunks} WHERE document_id = ? ORDER BY chunk_index ASC`,
     )
       .all<{ id: string; document_id: string; chunk_index: number; heading: string | null; content: string; is_parent: number; parent_id: string | null; created_at: number }>(documentId)
       .map((row) => this.toChunk(row));

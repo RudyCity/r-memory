@@ -60,12 +60,31 @@ export interface Memory {
   embedding?: number[];
 }
 
+/** Per-stage ranking breakdown for one hit, populated when `explain: true` is requested. */
+export interface RecallExplanation {
+  strategy: RecallStrategy;
+  /** Score before salience/recency boosts (includes the graph contribution for the graph strategy). */
+  baseScore: number;
+  vectorContribution: number;
+  lexicalContribution: number;
+  hybridContribution: number;
+  graphContribution: number;
+  salienceBoost: number;
+  recencyBoost: number;
+  finalScore: number;
+  vecRank?: number;
+  lexRank?: number;
+  hybridRank?: number;
+  similarity?: number;
+}
+
 /** One ranked recall/search hit. `score` is strategy-dependent; `similarity` is raw vector cosine similarity when available. */
 export interface QueryResult {
   memory: Memory;
   distance: number;
   score?: number;
   similarity?: number;
+  explain?: RecallExplanation;
 }
 
 /** Alias matching the reference vocabulary. */
@@ -98,6 +117,12 @@ export interface EmbeddingProvider {
   embedText(text: string, context?: 'query' | 'passage'): Promise<number[]>;
   embedTexts(texts: string[], context?: 'query' | 'passage'): Promise<number[][]>;
   embedImage(image: string | Buffer | Uint8Array): Promise<number[]>;
+  /**
+   * Stable identity of the embedding space (model + dimensions), used as
+   * the persistent embedding-cache namespace. Never include credentials.
+   * Defaults to the constructor name + dimensions when unset.
+   */
+  readonly identity?: string;
 }
 
 export interface PrivacyConfig {
@@ -111,12 +136,38 @@ export interface RecallSettings {
   recencyWeight?: number;
 }
 
+export interface RecallCacheConfig {
+  /** Enable the in-memory recall candidate cache (default: true). */
+  enabled?: boolean;
+  /** Max cached candidate sets before LRU eviction (default: 256). */
+  maxEntries?: number;
+  /** Candidate-set TTL in milliseconds (default: 300000). */
+  ttlMs?: number;
+}
+
+export interface RecallCacheStats {
+  hits: number;
+  misses: number;
+  size: number;
+  maxEntries: number;
+  ttlMs: number;
+  enabled: boolean;
+}
+
 export interface RMemoryConfig {
   dbPath: string;
   collectionName?: string;
   embeddingProvider: EmbeddingProvider;
   privacy?: PrivacyMode | PrivacyConfig;
   recall?: RecallSettings;
+  /** In-memory recall candidate cache settings. */
+  recallCache?: RecallCacheConfig;
+  /**
+   * Path of the persistent embedding cache database. When set, every
+   * embedding call is memoized on disk (keyed by provider identity), so
+   * repeated texts across processes are never re-embedded.
+   */
+  embeddingCachePath?: string;
 }
 
 /** Input for `remember()`. Omitted fields get typed defaults (type is inferred). */
@@ -180,6 +231,8 @@ export interface RecallOptions {
    */
   decayFactor?: number;
   excludeIds?: string[];
+  /** Attach a per-stage `explain` breakdown to every hit. */
+  explain?: boolean;
 }
 
 /** Options for the keyword-only `search()`. */
@@ -194,6 +247,8 @@ export interface SearchOptions {
   after?: number;
   before?: number;
   excludeIds?: string[];
+  /** Attach a per-stage `explain` breakdown to every hit. */
+  explain?: boolean;
 }
 
 /** Partial update payload for `update()`. Only provided fields change. */
@@ -297,6 +352,10 @@ export interface DocumentChunk {
   chunkIndex: number;
   heading: string | null;
   content: string;
+  /** Character offset of this chunk's text in the stored document content (null for legacy rows). */
+  charStart: number | null;
+  /** Exclusive character end offset in the stored document content (null for legacy rows). */
+  charEnd: number | null;
   isParent: boolean;
   parentId: string | null;
   createdAt: number;
@@ -359,6 +418,53 @@ export interface DreamReport {
   phases: DreamPhaseResult[];
   startedAt: number;
   finishedAt: number;
+}
+
+export interface DreamOptions {
+  orphanLimit?: number;
+  /** Max memories scanned by the contradict phase (default: 200). */
+  contradictMaxMemories?: number;
+  /** Minimum cosine similarity for a contradiction candidate pair (default: 0.5). */
+  contradictSimilarityThreshold?: number;
+  /** Minimum tag Jaccard for a contradiction candidate pair (default: 0.4). */
+  contradictTagJaccardMin?: number;
+}
+
+export interface AgingOptions {
+  /** Deprecate memories created more than this many days ago (default: 90). */
+  maxAgeDays?: number;
+  /** Only memories whose access signal is at most this (default: 3). */
+  maxAccessCount?: number;
+  /** Percentage of active memories that may be deprecated per cycle (default: 1). */
+  maxDeprecatePercent?: number;
+  /** Minimum deprecations per cycle when candidates exist (default: 1). */
+  minDeprecatePerCycle?: number;
+  /** Maximum deprecations per cycle (default: 50). */
+  maxDeprecatePerCycle?: number;
+}
+
+export interface AgingPreview {
+  /** Capped candidate list, oldest first. */
+  candidates: Memory[];
+  /** Total candidates before the per-cycle cap. */
+  totalCandidates: number;
+  /** Per-cycle cap that was applied. */
+  cap: number;
+}
+
+export interface AgingCleanupResult {
+  deprecatedIds: string[];
+  preview: AgingPreview;
+}
+
+export interface LifecycleOptions extends AgingOptions {
+  /** Hard-prune deprecated memories older than this many days in phase 2 (default: 30). */
+  deprecatedTtlDays?: number;
+}
+
+export interface LifecycleResult {
+  deprecatedIds: string[];
+  prunedIds: string[];
 }
 
 export interface OrphanInfo {

@@ -50,6 +50,7 @@ function needsE5Prefix(modelName: string): boolean {
 
 export class LocalTextEmbeddingProvider implements EmbeddingProvider {
   readonly dimensions: number;
+  readonly identity: string;
   private modelName: string;
   private device: string;
   private dtype: string;
@@ -63,6 +64,7 @@ export class LocalTextEmbeddingProvider implements EmbeddingProvider {
     if (!Number.isSafeInteger(this.dimensions) || this.dimensions < 1) {
       throw new RangeError('dimensions must be a positive integer');
     }
+    this.identity = `local-text:${this.modelName}:${this.device}:${this.dtype}:${this.dimensions}`;
   }
 
   private getExtractor(): Promise<FeatureExtractor> {
@@ -118,6 +120,7 @@ interface SiglipRuntime {
 
 export class LocalSiglipEmbeddingProvider implements EmbeddingProvider {
   readonly dimensions: number;
+  readonly identity: string;
   private modelId: string;
   private device: string;
   private dtype: string;
@@ -131,6 +134,7 @@ export class LocalSiglipEmbeddingProvider implements EmbeddingProvider {
     if (!Number.isSafeInteger(this.dimensions) || this.dimensions < 1) {
       throw new RangeError('dimensions must be a positive integer');
     }
+    this.identity = `local-image:${this.modelId}:${this.device}:${this.dtype}:${this.dimensions}`;
   }
 
   private init(): Promise<SiglipRuntime> {

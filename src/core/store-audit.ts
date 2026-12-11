@@ -45,18 +45,36 @@ export class AuditStore {
     return this.stmt(`SELECT tag AS name, COUNT(*) AS count FROM ${this.t.tags} GROUP BY tag ORDER BY count DESC, tag ASC`).all();
   }
 
+  /** Recomputes the denormalized FTS tags_text for the given memories. */
+  private refreshTagsText(memoryIds: string[]): void {
+    const update = this.db.prepare(`
+      UPDATE ${this.t.memories} SET tags_text = COALESCE((
+        SELECT group_concat(tag, ' ') FROM (SELECT tag FROM ${this.t.tags} WHERE memory_id = ? ORDER BY tag)
+      ), '') WHERE id = ?
+    `);
+    for (const id of memoryIds) update.run(id, id);
+  }
+
   renameTag(from: string, to: string): number {
     const run = this.db.transaction(() => {
+      const affected = this.stmt(`SELECT memory_id FROM ${this.t.tags} WHERE tag = ?`).all<{ memory_id: string }>(from).map((r) => r.memory_id);
       const insert = this.db.prepare(`INSERT OR IGNORE INTO ${this.t.tags} (memory_id, tag) SELECT memory_id, ? FROM ${this.t.tags} WHERE tag = ?`);
       insert.run(to, from);
       const del = this.stmt(`DELETE FROM ${this.t.tags} WHERE tag = ?`).run(from);
+      this.refreshTagsText(affected);
       return this.changesOf(del);
     });
     return run();
   }
 
   deleteTag(tag: string): number {
-    return this.changesOf(this.stmt(`DELETE FROM ${this.t.tags} WHERE tag = ?`).run(tag));
+    const run = this.db.transaction(() => {
+      const affected = this.stmt(`SELECT memory_id FROM ${this.t.tags} WHERE tag = ?`).all<{ memory_id: string }>(tag).map((r) => r.memory_id);
+      const deleted = this.changesOf(this.stmt(`DELETE FROM ${this.t.tags} WHERE tag = ?`).run(tag));
+      this.refreshTagsText(affected);
+      return deleted;
+    });
+    return run();
   }
 
   // ------------------------------------------------------------------ timeline

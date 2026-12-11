@@ -9,6 +9,17 @@
  */
 
 export { RMemory } from './core/engine.js';
+export type { ContradictionPair } from './core/maintenance.js';
+export {
+  accessSignal,
+  cosineDistance,
+  hasPolarityDifference,
+  jaccard,
+  recomputedImportance,
+  salienceScore,
+  recencyScore,
+  tokenSet,
+} from './core/scoring.js';
 export { SecretDetectedError, RejectedValueError } from './errors.js';
 
 export {
@@ -17,6 +28,7 @@ export {
 } from './embeddings/local.js';
 export { OpenAIEmbeddingProvider } from './embeddings/openai.js';
 export type { OpenAIEmbeddingConfig } from './embeddings/openai.js';
+export { CachedEmbeddingProvider } from './embeddings/cached.js';
 
 export {
   extractTextFromPDF,
@@ -25,10 +37,22 @@ export {
   extractTextFromBuffer,
   chunkText,
   chunkTextParentChild,
+  chunkTextDetailed,
+  chunkTextParentChildDetailed,
+  splitMarkdownSections,
 } from './core/documents.js';
-export type { ParentChildChunks, DocumentTextType } from './core/documents.js';
+export type {
+  DetailedChunk,
+  DetailedParentChildChunks,
+  MarkdownSection,
+  ParentChildChunks,
+  DocumentTextType,
+} from './core/documents.js';
 
 export type {
+  AgingCleanupResult,
+  AgingOptions,
+  AgingPreview,
   AuthorType,
   ConsolidateOptions,
   ConsolidateResult,
@@ -36,6 +60,7 @@ export type {
   DocumentIngestOptions,
   DocumentRecord,
   DocumentSearchResult,
+  DreamOptions,
   DreamPhaseResult,
   DreamReport,
   EdgeRelation,
@@ -44,6 +69,8 @@ export type {
   ForgetOptions,
   FullExport,
   ImportResult,
+  LifecycleOptions,
+  LifecycleResult,
   ListOptions,
   ListOrder,
   LocalEmbeddingConfig,
@@ -58,6 +85,9 @@ export type {
   PruneOptions,
   PruneResult,
   QueryResult,
+  RecallCacheConfig,
+  RecallCacheStats,
+  RecallExplanation,
   RecallOptions,
   RecallResult,
   RecallSettings,

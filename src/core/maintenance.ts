@@ -5,10 +5,16 @@
  */
 
 import type {
+  AgingCleanupResult,
+  AgingOptions,
+  AgingPreview,
   ConsolidateOptions,
   ConsolidateResult,
+  DreamOptions,
   DreamReport,
   EmbeddingProvider,
+  LifecycleOptions,
+  LifecycleResult,
   Memory,
   OrphanInfo,
   OrphanOptions,
@@ -18,7 +24,14 @@ import type {
 } from './types.js';
 import { randomUUID } from 'node:crypto';
 import type { SQLiteStore } from './store.js';
-import { cosineDistance } from './scoring.js';
+import {
+  accessSignal,
+  cosineDistance,
+  hasPolarityDifference,
+  jaccard,
+  recomputedImportance,
+  tokenSet,
+} from './scoring.js';
 import { normalizeVector } from '../embeddings/shared.js';
 
 /** The engine services the extracted operations need. */
@@ -60,18 +73,40 @@ function assertLimit(limit: number): void {
     if (items.length <= 1) return result;
 
     const visited = new Set<string>();
+    const byId = new Map(items.map((item) => [item.memory.id, item]));
+
+    // Top-k clustering: one vector query per seed (O(N*k)) instead of a
+    // pairwise scan (O(N^2)). Any memory within the distance threshold is
+    // by definition among the seed's nearest neighbours, so widening k by
+    // the visited count keeps results equivalent in the common case; a
+    // scan fallback covers store failures.
+    const clusterForSeed = (seed: (typeof items)[number]): Array<{ memory: Memory; distance: number }> => {
+      const cluster: Array<{ memory: Memory; distance: number }> = [{ memory: seed.memory, distance: 0 }];
+      try {
+        const k = Math.min(items.length, maxNeighbors + visited.size + 1);
+        const hits = deps.store.queryVector(seed.vector, k, options.filter ? { filter: options.filter } : {});
+        for (const hit of hits) {
+          if (hit.memory.id === seed.memory.id || visited.has(hit.memory.id)) continue;
+          const candidate = byId.get(hit.memory.id);
+          if (!candidate) continue;
+          const distance = cosineDistance(seed.vector, candidate.vector);
+          if (distance <= threshold) cluster.push({ memory: candidate.memory, distance });
+        }
+      } catch {
+        for (const candidate of items) {
+          if (candidate.memory.id === seed.memory.id || visited.has(candidate.memory.id)) continue;
+          const distance = cosineDistance(seed.vector, candidate.vector);
+          if (distance <= threshold) cluster.push({ memory: candidate.memory, distance });
+        }
+      }
+      return cluster;
+    };
 
     for (let i = 0; i < items.length; i++) {
       const seed = items[i];
       if (visited.has(seed.memory.id)) continue;
 
-      const cluster: Array<{ memory: Memory; distance: number }> = [{ memory: seed.memory, distance: 0 }];
-      for (let j = i + 1; j < items.length; j++) {
-        const candidate = items[j];
-        if (visited.has(candidate.memory.id)) continue;
-        const distance = cosineDistance(seed.vector, candidate.vector);
-        if (distance <= threshold) cluster.push({ memory: candidate.memory, distance });
-      }
+      const cluster = clusterForSeed(seed);
 
       const limited = cluster.sort((x, y) => x.distance - y.distance).slice(0, maxNeighbors);
       if (limited.length <= 1) {
@@ -165,10 +200,10 @@ function assertLimit(limit: number): void {
    * One-command maintenance pipeline, in canonical phase order:
    * lint -> backlinks -> dedup -> contradict -> orphans -> compact -> verify.
    * A failing phase is recorded and never aborts the others. The
-   * contradict phase is reported as skipped: it needs a judgment call
-   * (summarizer/judge) that this engine deliberately does not fake.
+   * contradict phase is fully deterministic (tag/token overlap, cosine
+   * band, polarity difference) - see `findContradictions`.
    */
-  export async function runDream(store: SQLiteStore, options: { orphanLimit?: number } = {}): Promise<DreamReport> {
+  export async function runDream(store: SQLiteStore, options: DreamOptions = {}): Promise<DreamReport> {
     const startedAt = Date.now();
     const phases: DreamReport['phases'] = [];
     const runPhase = (name: string, fn: () => Record<string, unknown> | 'skipped'): void => {
@@ -214,7 +249,14 @@ function assertLimit(limit: number): void {
       return { possibleDuplicates: pairs.length, sample: pairs.slice(0, 20) };
     });
 
-    runPhase('contradict', () => 'skipped');
+    runPhase('contradict', () => {
+      const pairs = findContradictions(store, options);
+      for (const pair of pairs) {
+        store.addEdge(pair.aId, pair.bId, 'contradicts');
+        store.addEdge(pair.bId, pair.aId, 'contradicts');
+      }
+      return { pairs: pairs.length, sample: pairs.slice(0, 20) };
+    });
 
     runPhase('orphans', () => {
       const found = orphansOf(store, { limit: options.orphanLimit ?? 20 });
@@ -225,11 +267,144 @@ function assertLimit(limit: number): void {
 
     runPhase('verify', () => {
       const counts = store.verifyCounts();
-      return { activeMemories: counts.activeMemories, vectorRows: counts.vectorRows };
+      return { activeMemories: counts.activeMemories, vectorRows: counts.vectorRows, chunkVectorRows: counts.chunkVectorRows };
     });
 
     return { phases, startedAt, finishedAt: Date.now() };
   }
 
-  // ------------------------------------------------------------- export/import
+  export interface ContradictionPair {
+    aId: string;
+    bId: string;
+    similarity: number;
+    tagJaccard: number;
+    tokenJaccard: number;
+  }
+
+  /**
+   * Deterministic contradiction candidates (zero LLM): pairs sharing
+   * substantial tag and token overlap, sitting in the cosine band below
+   * near-identity, with opposite polarity (negation or antonym split).
+   * A one-word negation keeps embeddings near-identical, so only
+   * similarity >= 0.99 (effectively the same vector) is treated as a
+   * duplicate rather than a contradiction; the polarity gate does the
+   * real discrimination either way.
+   */
+  export function findContradictions(store: SQLiteStore, options: DreamOptions = {}): ContradictionPair[] {
+    const maxMemories = options.contradictMaxMemories ?? 200;
+    assertLimit(maxMemories);
+    const similarityThreshold = options.contradictSimilarityThreshold ?? 0.5;
+    const tagJaccardMin = options.contradictTagJaccardMin ?? 0.4;
+    if (!Number.isFinite(similarityThreshold) || similarityThreshold < 0 || similarityThreshold > 1) {
+      throw new RangeError('contradictSimilarityThreshold must be between 0 and 1');
+    }
+    if (!Number.isFinite(tagJaccardMin) || tagJaccardMin < 0 || tagJaccardMin > 1) {
+      throw new RangeError('contradictTagJaccardMin must be between 0 and 1');
+    }
+
+    const dimensions = store.dimensions;
+    const items = store
+      .getAllWithEmbeddings()
+      .filter((m) => m.embedding !== undefined && m.embedding.length === dimensions)
+      .slice(0, maxMemories)
+      .map((m) => ({
+        memory: m,
+        vector: normalizeVector(m.embedding as number[]),
+        tags: new Set(m.tags.map((t) => t.toLowerCase())),
+        tokens: tokenSet(m.content),
+      }));
+
+    const pairs: ContradictionPair[] = [];
+    for (let i = 0; i < items.length; i++) {
+      for (let j = i + 1; j < items.length; j++) {
+        const a = items[i];
+        const b = items[j];
+        const tagJ = jaccard(a.tags, b.tags);
+        if (tagJ < tagJaccardMin) continue;
+        const tokenJ = jaccard(a.tokens, b.tokens);
+        if (tokenJ < 0.2) continue;
+        const similarity = 1 - cosineDistance(a.vector, b.vector);
+        if (similarity < similarityThreshold || similarity >= 0.99) continue;
+        if (!hasPolarityDifference(a.tokens, b.tokens)) continue;
+        pairs.push({ aId: a.memory.id, bId: b.memory.id, similarity, tagJaccard: tagJ, tokenJaccard: tokenJ });
+      }
+    }
+    return pairs;
+  }
+
+  /** Recomputes every active memory's importance from current signals. */
+  export function recomputeImportanceOf(store: SQLiteStore, now: number = Date.now()): { updated: number; considered: number } {
+    const memories = store.listMemories({ limit: MAX_LIMIT });
+    const counts = store.edgeCounts(memories.map((m) => m.id));
+    let updated = 0;
+    for (const memory of memories) {
+      const degree = counts.get(memory.id);
+      const relationCount = degree ? degree.incoming + degree.outgoing : 0;
+      const next = recomputedImportance(memory, relationCount, now);
+      if (Math.abs(next - memory.importance) > 1e-9) {
+        store.updateMemory(memory.id, { importance: next });
+        store.appendTimeline(memory.id, 'importance_recomputed', { from: memory.importance, to: next });
+        updated++;
+      }
+    }
+    return { updated, considered: memories.length };
+  }
+
+  function resolveAgingOptions(options: AgingOptions): Required<AgingOptions> {
+    const resolved: Required<AgingOptions> = {
+      maxAgeDays: options.maxAgeDays ?? 90,
+      maxAccessCount: options.maxAccessCount ?? 3,
+      maxDeprecatePercent: options.maxDeprecatePercent ?? 1,
+      minDeprecatePerCycle: options.minDeprecatePerCycle ?? 1,
+      maxDeprecatePerCycle: options.maxDeprecatePerCycle ?? 50,
+    };
+    for (const [name, value] of Object.entries(resolved)) {
+      if (!Number.isFinite(value) || value < 0) throw new RangeError(`${name} must be a finite number >= 0`);
+    }
+    if (resolved.maxDeprecatePerCycle < 1) throw new RangeError('maxDeprecatePerCycle must be at least 1');
+    return resolved;
+  }
+
+  /** Aging candidates (old, rarely accessed, unpinned), capped per cycle, oldest first. */
+  export function agingPreviewOf(store: SQLiteStore, options: AgingOptions = {}, now: number = Date.now()): AgingPreview {
+    const resolved = resolveAgingOptions(options);
+    const cutoff = now - resolved.maxAgeDays * 86_400_000;
+    const active = store.listMemories({ limit: MAX_LIMIT });
+    const candidates = active
+      .filter(
+        (m) =>
+          !m.pinned &&
+          m.createdAt < cutoff &&
+          accessSignal(m.accessCount, m.recallCount) <= resolved.maxAccessCount,
+      )
+      .sort((a, b) => a.createdAt - b.createdAt);
+    const rawCap = Math.round((active.length * resolved.maxDeprecatePercent) / 100);
+    const cap = Math.min(
+      resolved.maxDeprecatePerCycle,
+      Math.max(candidates.length === 0 ? 0 : resolved.minDeprecatePerCycle, rawCap),
+      Math.max(candidates.length, 0),
+    );
+    return { candidates: candidates.slice(0, cap), totalCandidates: candidates.length, cap };
+  }
+
+  /** Soft-deprecates the capped aging candidate set. */
+  export function agingCleanupOf(store: SQLiteStore, options: AgingOptions = {}): AgingCleanupResult {
+    const preview = agingPreviewOf(store, options);
+    for (const memory of preview.candidates) {
+      store.setDeprecated(memory.id, Date.now());
+      store.appendTimeline(memory.id, 'deprecated', { reason: 'aging' });
+    }
+    return { deprecatedIds: preview.candidates.map((m) => m.id), preview };
+  }
+
+  /**
+   * One lifecycle cycle: phase 1 soft-deprecates agedcold memories under
+   * the per-cycle cap, phase 2 hard-prunes deprecated memories past TTL.
+   */
+  export function lifecycleCycleOf(store: SQLiteStore, options: LifecycleOptions = {}): LifecycleResult {
+    const { deprecatedTtlDays = 30, ...agingOptions } = options;
+    const aging = agingCleanupOf(store, agingOptions);
+    const pruned = pruneDeprecated(store, { deprecatedTtlDays, dryRun: false });
+    return { deprecatedIds: aging.deprecatedIds, prunedIds: pruned.ids };
+  }
 

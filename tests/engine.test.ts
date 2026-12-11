@@ -464,7 +464,7 @@ describe('maintenance: dream, orphans, prune', () => {
 
         const report = await mem.dream();
         expect(report.phases.map((p) => p.name)).toEqual(['lint', 'backlinks', 'dedup', 'contradict', 'orphans', 'compact', 'verify']);
-        expect(report.phases.find((p) => p.name === 'contradict')?.status).toBe('skipped');
+        expect(report.phases.find((p) => p.name === 'contradict')?.status).toBe('ok');
         expect(report.phases.find((p) => p.name === 'compact')?.details?.expiredCacheRowsRemoved).toBe(1);
         // One-way similar edge from auto-linking gained its backlink.
         expect(mem.edgesFor('x').some((e) => e.targetId === 'y') && mem.edgesFor('y').some((e) => e.targetId === 'x')).toBe(true);

@@ -1,5 +1,5 @@
 ﻿/**
- * Schema creation and migration for the SQLite store (schema v3).
+ * Schema creation and migration for the SQLite store (schema v4).
  *
  * Owns every DDL statement: table creation, per-collection schema
  * versioning, column backfills for legacy databases, the v2 -> v3 data
@@ -15,6 +15,7 @@ import { contentValueHash, toRowid } from './store-support.js';
 export interface StoreTables {
   memories: string;
   vec: string;
+  vecChunks: string;
   fts: string;
   cache: string;
   vecCache: string;
@@ -62,6 +63,7 @@ export function buildStoreTables(collectionName: string): StoreTables {
   return {
     memories: `memories_${collectionName}`,
     vec: `vec_memories_${collectionName}`,
+    vecChunks: `vec_chunks_${collectionName}`,
     fts: `fts_${collectionName}`,
     cache: `cache_memories_${collectionName}`,
     vecCache: `vec_cache_memories_${collectionName}`,
@@ -147,6 +149,7 @@ export function buildStoreTables(collectionName: string): StoreTables {
         id TEXT UNIQUE NOT NULL, document_id TEXT NOT NULL, chunk_index INTEGER NOT NULL,
         heading TEXT, content TEXT NOT NULL, embedding BLOB,
         is_parent INTEGER NOT NULL DEFAULT 0, parent_id TEXT,
+        char_start INTEGER, char_end INTEGER,
         created_at INTEGER NOT NULL
       );
     `);
@@ -155,17 +158,17 @@ export function buildStoreTables(collectionName: string): StoreTables {
   export function createFtsTables(db: SqliteDriver, t: StoreTables): void {
     db.exec(`
       CREATE VIRTUAL TABLE IF NOT EXISTS ${t.fts} USING fts5(
-        content, content='${t.memories}', content_rowid='rowid'
+        content, tags_text, memory_type, content='${t.memories}', content_rowid='rowid'
       );
       CREATE TRIGGER IF NOT EXISTS trg_${t.memories}_ai AFTER INSERT ON ${t.memories} BEGIN
-        INSERT INTO ${t.fts}(rowid, content) VALUES (new.rowid, new.content);
+        INSERT INTO ${t.fts}(rowid, content, tags_text, memory_type) VALUES (new.rowid, new.content, new.tags_text, new.memory_type);
       END;
       CREATE TRIGGER IF NOT EXISTS trg_${t.memories}_ad AFTER DELETE ON ${t.memories} BEGIN
-        INSERT INTO ${t.fts}(${t.fts}, rowid, content) VALUES('delete', old.rowid, old.content);
+        INSERT INTO ${t.fts}(${t.fts}, rowid, content, tags_text, memory_type) VALUES('delete', old.rowid, old.content, old.tags_text, old.memory_type);
       END;
-      CREATE TRIGGER IF NOT EXISTS trg_${t.memories}_au AFTER UPDATE OF content ON ${t.memories} BEGIN
-        INSERT INTO ${t.fts}(${t.fts}, rowid, content) VALUES('delete', old.rowid, old.content);
-        INSERT INTO ${t.fts}(rowid, content) VALUES (new.rowid, new.content);
+      CREATE TRIGGER IF NOT EXISTS trg_${t.memories}_au AFTER UPDATE OF content, tags_text, memory_type ON ${t.memories} BEGIN
+        INSERT INTO ${t.fts}(${t.fts}, rowid, content, tags_text, memory_type) VALUES('delete', old.rowid, old.content, old.tags_text, old.memory_type);
+        INSERT INTO ${t.fts}(rowid, content, tags_text, memory_type) VALUES (new.rowid, new.content, new.tags_text, new.memory_type);
       END;
       CREATE VIRTUAL TABLE IF NOT EXISTS ${t.chunksFts} USING fts5(
         content, content='${t.chunks}', content_rowid='rowid'
@@ -181,6 +184,49 @@ export function buildStoreTables(collectionName: string): StoreTables {
         INSERT INTO ${t.chunksFts}(rowid, content) VALUES (new.rowid, coalesce(new.heading, '') || ' ' || new.content);
       END;
     `);
+  }
+
+  /**
+   * v3 -> v4: denormalized `tags_text` column for FTS (tags + type become
+   * keyword-searchable), chunk char offsets, and the chunk vec0 index.
+   * Existing single-column FTS tables are dropped and recreated with the
+   * three-column shape, then rebuilt over the populated rows.
+   */
+  export function migrateToV4(db: SqliteDriver, t: StoreTables, vecLoaded: boolean, dimensions: number): void {
+    const run = db.transaction(() => {
+      ensureColumn(db, t.memories, 'tags_text', "TEXT NOT NULL DEFAULT ''");
+      ensureColumn(db, t.chunks, 'char_start', 'INTEGER');
+      ensureColumn(db, t.chunks, 'char_end', 'INTEGER');
+
+      db.exec(`
+        UPDATE ${t.memories} SET tags_text = COALESCE((
+          SELECT group_concat(tag, ' ') FROM (SELECT tag FROM ${t.tags} WHERE memory_id = ${t.memories}.id ORDER BY tag)
+        ), '')
+      `);
+
+      if (vecLoaded) {
+        db.exec(`
+          CREATE VIRTUAL TABLE IF NOT EXISTS ${t.vecChunks} USING vec0(
+            rowid INTEGER PRIMARY KEY,
+            embedding float[${dimensions}] distance_metric=cosine
+          )
+        `);
+        backfillVecIndex(db, t.chunks, t.vecChunks);
+      }
+
+      const ftsRow = db
+        .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?")
+        .get<{ sql: string | null }>(t.fts);
+      if (ftsRow?.sql && !ftsRow.sql.includes('tags_text')) {
+        db.exec(`DROP TRIGGER IF EXISTS trg_${t.memories}_ai`);
+        db.exec(`DROP TRIGGER IF EXISTS trg_${t.memories}_ad`);
+        db.exec(`DROP TRIGGER IF EXISTS trg_${t.memories}_au`);
+        db.exec(`DROP TABLE ${t.fts}`);
+        createFtsTables(db, t);
+      }
+      db.exec(`INSERT INTO ${t.fts}(${t.fts}) VALUES('rebuild')`);
+    });
+    run();
   }
 
   /**
@@ -250,8 +296,8 @@ export function buildStoreTables(collectionName: string): StoreTables {
       `INSERT OR IGNORE INTO ${t.documents} (id, title, content, metadata, content_type, created_at, updated_at) VALUES (?, ?, ?, ?, 'text', ?, ?)`,
     );
     const insertChunk = db.prepare(
-      `INSERT OR IGNORE INTO ${t.chunks} (id, document_id, chunk_index, heading, content, embedding, is_parent, parent_id, created_at)
-       VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
+      `INSERT OR IGNORE INTO ${t.chunks} (id, document_id, chunk_index, heading, content, embedding, is_parent, parent_id, char_start, char_end, created_at)
+       VALUES (?, ?, ?, NULL, ?, ?, ?, ?, NULL, NULL, ?)`,
     );
     const deleteMemory = db.prepare(`DELETE FROM ${t.memories} WHERE id = ?`);
     const deleteVec = vecLoaded

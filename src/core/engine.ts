@@ -10,16 +10,22 @@
 
 import { randomUUID } from 'node:crypto';
 import type {
+  AgingCleanupResult,
+  AgingOptions,
+  AgingPreview,
   ConsolidateOptions,
   ConsolidateResult,
   DocumentIngestOptions,
   DocumentSearchResult,
+  DreamOptions,
   DreamReport,
   EdgeRelation,
   EmbeddingProvider,
   ForgetOptions,
   FullExport,
   ImportResult,
+  LifecycleOptions,
+  LifecycleResult,
   ListOptions,
   Memory,
   MemoryEdge,
@@ -29,8 +35,8 @@ import type {
   PruneOptions,
   PruneResult,
   QueryResult,
+  RecallCacheStats,
   RecallOptions,
-  RecallStrategy,
   RMemoryConfig,
   Room,
   SearchOptions,
@@ -41,23 +47,42 @@ import type {
   UpdateInput,
 } from './types.js';
 import type { AuthorType, MemoryType } from './types.js';
-import { SQLiteStore, contentValueHash, type MemoryPatch, type MemoryScope } from './store.js';
+import { SQLiteStore, contentValueHash, type MemoryPatch } from './store.js';
 import {
   DUPLICATE_THRESHOLD,
-  FUSION_WEIGHT_HYBRID,
-  FUSION_WEIGHT_VECTOR,
   SIMILAR_THRESHOLD,
-  applyBoosts,
-  graphBoost,
-  inferStoredMemoryType,
-  isMemoryType,
   sanitizeBoostConfig,
   type BoostConfig,
 } from './scoring.js';
+import {
+  assertLimit,
+  resolveMemoryType,
+  validateAuthor,
+  validateAuthorType,
+  validateContent,
+  validateEpochMs,
+  validateImportance,
+  validateRoomSlug,
+  validateSourceType,
+  validateTags,
+} from './validate.js';
+import { executeRecall, executeSearch, type RecallDeps } from './recall.js';
+import { RecallCache } from './recall-cache.js';
+import { CachedEmbeddingProvider } from '../embeddings/cached.js';
 import { detectSecretKinds, maskSecrets } from './privacy.js';
 import { RejectedValueError, SecretDetectedError } from '../errors.js';
 import { ingestDocument, searchDocumentChunks } from './engine-documents.js';
-import { consolidateMemories, orphansOf, pruneDeprecated, runDream, type EngineDeps } from './maintenance.js';
+import {
+  agingCleanupOf,
+  agingPreviewOf,
+  consolidateMemories,
+  lifecycleCycleOf,
+  orphansOf,
+  pruneDeprecated,
+  recomputeImportanceOf,
+  runDream,
+  type EngineDeps,
+} from './maintenance.js';
 import {
   applyFullImport,
   buildFullExport,
@@ -66,12 +91,7 @@ import {
   type PortabilityDeps,
 } from './portability.js';
 
-const MAX_LIMIT = 10000;
-const MAX_CONTENT_CHARS = 100_000;
-const MAX_TAGS = 20;
-const MAX_TAG_CHARS = 50;
-const MAX_AUTHOR_CHARS = 128;
-const SOURCE_TYPES: readonly SourceType[] = ['user', 'url', 'file', 'import', 'derived', 'system', 'unknown'];
+
 const EDGE_RELATIONS: readonly EdgeRelation[] = [
   'similar_to',
   'possible_duplicate',
@@ -81,105 +101,6 @@ const EDGE_RELATIONS: readonly EdgeRelation[] = [
   'derived_from',
   'replies_to',
 ];
-const RECALL_STRATEGIES: readonly RecallStrategy[] = ['fusion', 'vector', 'fts5', 'hybrid', 'graph'];
-
-function assertLimit(limit: number): void {
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_LIMIT) {
-    throw new RangeError(`limit must be an integer between 1 and ${MAX_LIMIT}`);
-  }
-}
-
-function validateContent(content: unknown): string {
-  if (typeof content !== 'string' || content.trim().length === 0) {
-    throw new TypeError('Memory content must be a non-empty string');
-  }
-  if (content.length > MAX_CONTENT_CHARS) {
-    throw new RangeError(`content must be at most ${MAX_CONTENT_CHARS} characters`);
-  }
-  return content;
-}
-
-function validateTags(tags: unknown): string[] {
-  if (tags === undefined || tags === null) return [];
-  if (!Array.isArray(tags)) throw new TypeError('tags must be an array of strings');
-  if (tags.length > MAX_TAGS) throw new RangeError(`at most ${MAX_TAGS} tags are allowed`);
-  const cleaned: string[] = [];
-  for (const tag of tags) {
-    if (typeof tag !== 'string') throw new TypeError('tags must be strings');
-    const trimmed = tag.trim();
-    if (trimmed.length === 0) continue;
-    if (trimmed.length > MAX_TAG_CHARS) throw new RangeError(`tags must be at most ${MAX_TAG_CHARS} characters`);
-    if (!cleaned.includes(trimmed)) cleaned.push(trimmed);
-  }
-  return cleaned;
-}
-
-function validateImportance(value: unknown): number {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) {
-    throw new RangeError('importance must be a finite number between 0 and 1');
-  }
-  return value;
-}
-
-function validateAuthor(author: unknown): string {
-  if (typeof author !== 'string' || author.trim().length === 0) {
-    throw new TypeError('author must not be empty');
-  }
-  const trimmed = author.trim();
-  if (trimmed.length > MAX_AUTHOR_CHARS) throw new RangeError(`author is longer than ${MAX_AUTHOR_CHARS} characters`);
-  if (/[\u0000-\u001f\u007f]/.test(trimmed)) throw new TypeError('author must not contain control characters');
-  return trimmed;
-}
-
-function validateRoomSlug(slug: unknown): string {
-  if (typeof slug !== 'string') throw new TypeError('room slug must be a string');
-  const normalized = slug.trim().toLowerCase();
-  if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(normalized)) {
-    throw new TypeError('Invalid room slug: use up to 64 chars of a-z, 0-9, dot, underscore or hyphen, starting alphanumeric');
-  }
-  return normalized;
-}
-
-function resolveMemoryType(explicit: unknown, content: string): MemoryType {
-  if (explicit === undefined || explicit === null) return inferStoredMemoryType(content);
-  if (!isMemoryType(explicit)) {
-    throw new TypeError(
-      `Invalid memory type '${String(explicit)}'. Valid values: fact, procedure, preference, decision, context, note, insight, reference, event`,
-    );
-  }
-  return explicit;
-}
-
-function validateSourceType(value: unknown, fallback: SourceType): SourceType {
-  if (value === undefined || value === null) return fallback;
-  if (!(SOURCE_TYPES as readonly string[]).includes(value as string)) {
-    throw new TypeError(`Invalid source type '${String(value)}'. Valid values: ${SOURCE_TYPES.join(', ')}`);
-  }
-  return value as SourceType;
-}
-
-function validateAuthorType(value: unknown, fallback: AuthorType): AuthorType {
-  if (value === undefined || value === null) return fallback;
-  if (value !== 'human' && value !== 'agent') {
-    throw new TypeError(`Invalid author type '${String(value)}'. Valid values: human, agent`);
-  }
-  return value;
-}
-
-function validateEpochMs(value: unknown, name: string): number | undefined {
-  if (value === undefined) return undefined;
-  if (typeof value !== 'number' || !Number.isFinite(value)) throw new RangeError(`${name} must be a finite epoch-ms number`);
-  return value;
-}
-
-interface Candidate {
-  memory: Memory;
-  distance: number;
-  similarity?: number;
-  vecRank?: number;
-  lexRank?: number;
-  score: number;
-}
 
 export class RMemory {
   private store: SQLiteStore;
@@ -187,6 +108,8 @@ export class RMemory {
   private collectionName: string;
   private privacyMode: PrivacyMode;
   private boostConfig: BoostConfig;
+  private recallCache: RecallCache;
+  private embeddingCache: CachedEmbeddingProvider | null = null;
 
   constructor(config: RMemoryConfig) {
     if (!config || !config.embeddingProvider) throw new TypeError('RMemory requires an embeddingProvider');
@@ -194,6 +117,11 @@ export class RMemory {
     this.collectionName = config.collectionName || 'memories';
     this.privacyMode = RMemory.resolvePrivacyMode(config.privacy);
     this.boostConfig = sanitizeBoostConfig(config.recall);
+    this.recallCache = new RecallCache(config.recallCache ?? {});
+    if (config.embeddingCachePath) {
+      this.embeddingCache = new CachedEmbeddingProvider(this.provider, config.embeddingCachePath);
+      this.provider = this.embeddingCache;
+    }
     this.store = new SQLiteStore(config.dbPath, this.collectionName, this.provider.dimensions);
   }
 
@@ -213,7 +141,26 @@ export class RMemory {
     return {
       ...this.engineDeps(),
       createRoom: (slug, title, description) => this.createRoom(slug, title, description),
+      privacyMode: this.privacyMode,
     };
+  }
+
+  private recallDeps(): RecallDeps {
+    return { store: this.store, provider: this.provider, boostConfig: this.boostConfig, cache: this.recallCache };
+  }
+
+  private invalidateRecallCache(): void {
+    this.recallCache.clear();
+  }
+
+  /** Recall candidate-cache counters (hits/misses/size). */
+  recallCacheStats(): RecallCacheStats {
+    return this.recallCache.stats();
+  }
+
+  /** Drops all cached recall candidate sets. */
+  clearRecallCache(): void {
+    this.recallCache.clear();
   }
 
   // --------------------------------------------------------------- write path
@@ -293,6 +240,7 @@ export class RMemory {
         if (input.room) {
           const room = this.ensureRoom(input.room);
           this.store.linkMemoryToRoom(room.slug, existingId, author);
+          this.invalidateRecallCache();
         }
         return existingId;
       }
@@ -333,6 +281,7 @@ export class RMemory {
       createdAt: input.createdAt,
     });
 
+    this.invalidateRecallCache();
     this.store.appendTimeline(id, 'created', { memoryType });
     if (privacy.kinds.length > 0) this.store.appendTimeline(id, 'redacted', { kinds: privacy.kinds });
 
@@ -360,202 +309,20 @@ export class RMemory {
 
   // ---------------------------------------------------------------- read path
 
-  private resolveBoosts(options: RecallOptions): BoostConfig {
-    const resolve = (value: boolean | number | undefined): number | undefined => {
-      if (value === undefined) return undefined;
-      if (typeof value === 'boolean') return value ? this.boostConfig.salienceWeight : 0;
-      if (typeof value !== 'number' || !Number.isFinite(value)) throw new RangeError('boost weights must be finite numbers');
-      return Math.min(1, Math.max(0, value));
-    };
-    let salienceWeight = this.boostConfig.salienceWeight;
-    let recencyWeight = this.boostConfig.recencyWeight;
-    const salience = resolve(options.salience);
-    if (salience !== undefined) salienceWeight = salience;
-    const recency = options.recency !== undefined ? resolve(options.recency) : undefined;
-    if (recency !== undefined) recencyWeight = recency;
-    if (options.decayFactor !== undefined) {
-      if (!Number.isFinite(options.decayFactor) || options.decayFactor < 0) {
-        throw new RangeError('decayFactor must be a finite number >= 0');
-      }
-      if (options.decayFactor > 0) recencyWeight = Math.min(1, options.decayFactor);
-    }
-    return { salienceWeight, recencyWeight };
-  }
-
-  private scopeFrom(options: {
-    filter?: Record<string, unknown>;
-    room?: string;
-    tags?: string[];
-    type?: MemoryType;
-    memoryType?: MemoryType;
-    at?: number;
-    after?: number;
-    before?: number;
-    excludeIds?: string[];
-  }): MemoryScope {
-    const type = options.memoryType ?? options.type;
-    if (type !== undefined && !isMemoryType(type)) throw new TypeError(`Invalid memory type '${String(type)}'`);
-    return {
-      filter: options.filter,
-      room: options.room !== undefined ? validateRoomSlug(options.room) : undefined,
-      tags: options.tags !== undefined ? validateTags(options.tags) : undefined,
-      type,
-      at: validateEpochMs(options.at, 'at'),
-      after: validateEpochMs(options.after, 'after'),
-      before: validateEpochMs(options.before, 'before'),
-      excludeIds: options.excludeIds,
-    };
-  }
-
   /**
-   * Ranked recall by meaning and/or keyword.
-   *
-   * Strategies: `vector` (cosine only), `fts5` (keyword only), `hybrid`
-   * (vector + FTS5 via Reciprocal Rank Fusion, k=60), `fusion` (default:
-   * the vector ranking weighted x1.7 fused with the hybrid ranking x1),
-   * `graph` (hybrid plus a log-scaled edge-degree boost). Salience and
-   * recency boosts are applied additively after fusion unless disabled.
-   *
+   * Ranked recall by meaning and/or keyword. See `executeRecall` for strategies.
    * @throws TypeError on a blank query or invalid option shapes
    * @throws RangeError on an out-of-range limit or decayFactor
    */
   async recall(options: RecallOptions): Promise<QueryResult[]> {
-    const limit = options.limit ?? 5;
-    assertLimit(limit);
-    const strategy: RecallStrategy = options.strategy ?? 'fusion';
-    if (!(RECALL_STRATEGIES as readonly string[]).includes(strategy)) {
-      throw new TypeError(`Invalid recall strategy '${String(strategy)}'. Valid values: ${RECALL_STRATEGIES.join(', ')}`);
-    }
-    const boosts = this.resolveBoosts(options);
-    const scope = this.scopeFrom(options);
-    const candidateLimit = limit * 4 + 16;
-
-    const isTextQuery = typeof options.query === 'string';
-    if (isTextQuery && (options.query as string).trim().length === 0) {
-      throw new TypeError('Recall query must be a non-empty string');
-    }
-    if (!isTextQuery && !(options.query instanceof Uint8Array)) {
-      throw new TypeError('Recall query must be a string or binary image data');
-    }
-
-    const needsVector = strategy !== 'fts5';
-    const needsLexical = strategy !== 'vector' && isTextQuery;
-
-    let queryEmbedding: number[] | undefined;
-    if (needsVector) {
-      queryEmbedding = isTextQuery
-        ? await this.provider.embedText(options.query as string, 'query')
-        : await this.provider.embedImage(options.query as Buffer | Uint8Array);
-    }
-
-    const candidates = new Map<string, Candidate>();
-    if (needsVector && queryEmbedding) {
-      const hits = this.store.queryVector(queryEmbedding, candidateLimit, scope);
-      hits.forEach((hit, index) => {
-        candidates.set(hit.memory.id, {
-          memory: hit.memory,
-          distance: hit.distance,
-          similarity: hit.similarity,
-          vecRank: index + 1,
-          score: 0,
-        });
-      });
-    }
-    if (needsLexical) {
-      const hits = this.store.queryLexical(options.query as string, candidateLimit, scope, 'and');
-      hits.forEach((hit, index) => {
-        const existing = candidates.get(hit.memory.id);
-        if (existing) {
-          existing.lexRank = index + 1;
-        } else {
-          candidates.set(hit.memory.id, { memory: hit.memory, distance: hit.distance, lexRank: index + 1, score: 0 });
-        }
-      });
-    }
-
-    // Base scores per strategy.
-    if (strategy === 'vector') {
-      for (const cand of candidates.values()) cand.score = cand.similarity ?? 0;
-    } else if (strategy === 'fts5') {
-      for (const cand of candidates.values()) cand.score = cand.lexRank ? 61 / (60 + cand.lexRank) : 0;
-    } else {
-      const hybridScore = (cand: Candidate): number =>
-        (cand.vecRank ? 1 / (60 + cand.vecRank) : 0) + (cand.lexRank ? 1 / (60 + cand.lexRank) : 0);
-      if (strategy === 'hybrid' || strategy === 'graph') {
-        for (const cand of candidates.values()) cand.score = hybridScore(cand);
-        if (strategy === 'graph') {
-          const counts = this.store.edgeCounts([...candidates.keys()]);
-          for (const cand of candidates.values()) {
-            const degree = counts.get(cand.memory.id);
-            if (degree) cand.score += graphBoost(degree.incoming, degree.outgoing);
-          }
-        }
-      } else {
-        // fusion: weighted RRF of the vector ranking (x1.7) with the hybrid ranking (x1)
-        const hybridRanked = [...candidates.values()].sort((a, b) => hybridScore(b) - hybridScore(a));
-        const hybridRank = new Map<string, number>();
-        hybridRanked.forEach((cand, index) => hybridRank.set(cand.memory.id, index + 1));
-        for (const cand of candidates.values()) {
-          cand.score =
-            (cand.vecRank ? FUSION_WEIGHT_VECTOR / (60 + cand.vecRank) : 0) +
-            FUSION_WEIGHT_HYBRID / (60 + (hybridRank.get(cand.memory.id) ?? 1));
-        }
-      }
-    }
-
-    const now = Date.now();
-    const strictMin = options.strictMinScore ?? 0.5;
-    if (!Number.isFinite(strictMin) || strictMin < 0 || strictMin > 1) {
-      throw new RangeError('strictMinScore must be between 0 and 1');
-    }
-    if (options.minScore !== undefined && !Number.isFinite(options.minScore)) {
-      throw new RangeError('minScore must be a finite number');
-    }
-
-    const results: QueryResult[] = [];
-    for (const cand of candidates.values()) {
-      if (options.strict && (cand.similarity === undefined || cand.similarity < strictMin)) continue;
-      let score = applyBoosts(cand.score, cand.memory, boosts, now);
-      if (options.minScore !== undefined && score < options.minScore) continue;
-      score = Math.max(0, score);
-      results.push({ memory: cand.memory, distance: cand.distance, score, similarity: cand.similarity });
-    }
-    results.sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || a.distance - b.distance);
-
-    const top = results.slice(0, limit);
-    this.store.attachTagsTo(top);
-    this.store.recordAccess(top.map((r) => r.memory.id), 'recall');
-    return top;
+    return executeRecall(this.recallDeps(), options);
   }
 
   /**
-   * Keyword-only search (FTS5 phrase match, token-OR fallback when the
-   * phrase finds nothing), with the same boosts and access accounting as
-   * `recall({ strategy: 'fts5' })`.
+   * Keyword-only search (FTS5 phrase match, token-OR fallback), same boosts as `recall({ strategy: 'fts5' })`.
    */
   async search(query: string, options: SearchOptions = {}): Promise<QueryResult[]> {
-    if (typeof query !== 'string' || query.trim().length === 0) {
-      throw new TypeError('Search query must be a non-empty string');
-    }
-    const limit = options.limit ?? 5;
-    assertLimit(limit);
-    const scope = this.scopeFrom(options);
-    const candidateLimit = limit * 4 + 16;
-
-    let hits = this.store.queryLexical(query, candidateLimit, scope, 'phrase');
-    if (hits.length === 0) hits = this.store.queryLexical(query, candidateLimit, scope, 'or');
-
-    const now = Date.now();
-    const results: QueryResult[] = hits.map((hit, index) => ({
-      memory: hit.memory,
-      distance: hit.distance,
-      score: applyBoosts(61 / (60 + index + 1), hit.memory, this.boostConfig, now),
-    }));
-    results.sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || a.distance - b.distance);
-    const top = results.slice(0, limit);
-    this.store.attachTagsTo(top);
-    this.store.recordAccess(top.map((r) => r.memory.id), 'recall');
-    return top;
+    return executeSearch(this.recallDeps(), query, options);
   }
 
   /**
@@ -676,6 +443,7 @@ export class RMemory {
 
     this.store.updateMemory(id, patch);
     if (changedFields.length > 0) {
+      this.invalidateRecallCache();
       this.store.appendTimeline(id, 'updated', { fields: changedFields });
       if (input.pinned !== undefined && input.pinned !== existing.pinned) {
         this.store.appendTimeline(id, input.pinned ? 'pinned' : 'unpinned', {});
@@ -717,12 +485,14 @@ export class RMemory {
     }
 
     if (options.hard === true) {
+      this.invalidateRecallCache();
       this.store.appendTimeline(id, 'forgot', { reason: options.reason ?? null, hard: true });
       this.store.deleteMemory(id);
       return true;
     }
 
     if (existing.deprecatedAt === null) {
+      this.invalidateRecallCache();
       this.store.setDeprecated(id, Date.now());
       this.store.appendTimeline(id, 'forgot', { reason: options.reason ?? null, hard: false });
     }
@@ -733,6 +503,7 @@ export class RMemory {
   restore(id: string): boolean {
     const existing = this.store.getMemory(id);
     if (!existing || existing.deprecatedAt === null) return false;
+    this.invalidateRecallCache();
     this.store.setDeprecated(id, null);
     this.store.appendTimeline(id, 'restored', {});
     return true;
@@ -742,6 +513,7 @@ export class RMemory {
   deprecate(id: string, reason?: string): boolean {
     const existing = this.store.getMemory(id);
     if (!existing || existing.deprecatedAt !== null) return false;
+    this.invalidateRecallCache();
     this.store.setDeprecated(id, Date.now());
     this.store.appendTimeline(id, 'deprecated', { reason: reason ?? null });
     return true;
@@ -752,6 +524,7 @@ export class RMemory {
     const oldMemory = this.store.getMemory(oldId);
     const newMemory = this.store.getMemory(newId);
     if (!oldMemory || !newMemory) return false;
+    this.invalidateRecallCache();
     this.store.addEdge(oldId, newId, 'supersedes');
     if (oldMemory.deprecatedAt === null) this.store.setDeprecated(oldId, Date.now());
     this.store.appendTimeline(oldId, 'superseded', { replacedBy: newId });
@@ -764,6 +537,7 @@ export class RMemory {
       throw new TypeError(`Invalid edge relation '${String(relation)}'. Valid values: ${EDGE_RELATIONS.join(', ')}`);
     }
     if (!this.store.getMemory(sourceId) || !this.store.getMemory(targetId)) return false;
+    this.invalidateRecallCache();
     this.store.addEdge(sourceId, targetId, relation);
     this.store.appendTimeline(sourceId, 'edge_added', { targetId, relation });
     return true;
@@ -810,11 +584,15 @@ export class RMemory {
     const source = from.trim();
     const target = to.trim();
     if (!source || !target) throw new TypeError('tag names must not be empty');
-    return this.store.renameTag(source, target);
+    const renamed = this.store.renameTag(source, target);
+    if (renamed > 0) this.invalidateRecallCache();
+    return renamed;
   }
 
   deleteTag(tag: string): number {
-    return this.store.deleteTag(tag);
+    const deleted = this.store.deleteTag(tag);
+    if (deleted > 0) this.invalidateRecallCache();
+    return deleted;
   }
 
   // ---------------------------------------------------------------------- rooms
@@ -849,11 +627,14 @@ export class RMemory {
     if (!this.store.getRoom(normalized)) return false;
     if (!this.store.getMemory(memoryId)) return false;
     this.store.linkMemoryToRoom(normalized, memoryId, author !== undefined ? validateAuthor(author) : null);
+    this.invalidateRecallCache();
     return true;
   }
 
   removeFromRoom(slug: string, memoryId: string): boolean {
-    return this.store.unlinkMemoryFromRoom(validateRoomSlug(slug), memoryId);
+    const removed = this.store.unlinkMemoryFromRoom(validateRoomSlug(slug), memoryId);
+    if (removed) this.invalidateRecallCache();
+    return removed;
   }
 
   /** Memories filed in a room (room-scoped list). */
@@ -865,7 +646,7 @@ export class RMemory {
   // ------------------------------------------------------------------ documents
 
   async addDocument(options: DocumentIngestOptions): Promise<string[]> {
-    return ingestDocument(this.store, this.provider, options);
+    return ingestDocument(this.store, this.provider, options, this.privacyMode);
   }
 
   async searchDocuments(query: string, options: { limit?: number } = {}): Promise<DocumentSearchResult[]> {
@@ -893,7 +674,9 @@ export class RMemory {
     summarizer: (texts: string[]) => Promise<string>,
     options: ConsolidateOptions = {},
   ): Promise<ConsolidateResult> {
-    return consolidateMemories(this.engineDeps(), summarizer, options);
+    const result = await consolidateMemories(this.engineDeps(), summarizer, options);
+    if (result.memoriesRemoved > 0 || result.memoriesAdded > 0) this.invalidateRecallCache();
+    return result;
   }
 
   // --------------------------------------------------------------- maintenance
@@ -903,11 +686,41 @@ export class RMemory {
   }
 
   prune(options: PruneOptions = {}): PruneResult {
-    return pruneDeprecated(this.store, options);
+    const result = pruneDeprecated(this.store, options);
+    if (result.deleted > 0) this.invalidateRecallCache();
+    return result;
   }
 
-  async dream(options: { orphanLimit?: number } = {}): Promise<DreamReport> {
-    return runDream(this.store, options);
+  async dream(options: DreamOptions = {}): Promise<DreamReport> {
+    const report = await runDream(this.store, options);
+    this.invalidateRecallCache();
+    return report;
+  }
+
+  /** Recomputes every active memory's importance from access/recency/graph signals. Pinned memories go to 1.0. */
+  recomputeImportance(): { updated: number; considered: number } {
+    const result = recomputeImportanceOf(this.store);
+    if (result.updated > 0) this.invalidateRecallCache();
+    return result;
+  }
+
+  /** Previews the capped set of aged, rarely-accessed memories a cleanup cycle would deprecate. */
+  agingPreview(options: AgingOptions = {}): AgingPreview {
+    return agingPreviewOf(this.store, options);
+  }
+
+  /** Soft-deprecates aged, rarely-accessed memories under the per-cycle cap. */
+  agingCleanup(options: AgingOptions = {}): AgingCleanupResult {
+    const result = agingCleanupOf(this.store, options);
+    if (result.deprecatedIds.length > 0) this.invalidateRecallCache();
+    return result;
+  }
+
+  /** One lifecycle cycle: aging deprecation (capped), then TTL pruning of deprecated memories. */
+  lifecycleCycle(options: LifecycleOptions = {}): LifecycleResult {
+    const result = lifecycleCycleOf(this.store, options);
+    if (result.deprecatedIds.length > 0 || result.prunedIds.length > 0) this.invalidateRecallCache();
+    return result;
   }
 
   // ------------------------------------------------------------- export/import
@@ -917,7 +730,9 @@ export class RMemory {
   }
 
   async importJSONL(text: string): Promise<ImportResult> {
-    return importMemoriesJSONL(this.portabilityDeps(), text);
+    const result = await importMemoriesJSONL(this.portabilityDeps(), text);
+    if (result.imported > 0) this.invalidateRecallCache();
+    return result;
   }
 
   exportAll(): FullExport {
@@ -925,7 +740,9 @@ export class RMemory {
   }
 
   async importAll(bundle: FullExport): Promise<ImportResult & { rooms: number; edges: number; documents: number }> {
-    return applyFullImport(this.portabilityDeps(), bundle);
+    const result = await applyFullImport(this.portabilityDeps(), bundle);
+    if (result.imported > 0) this.invalidateRecallCache();
+    return result;
   }
 
 
@@ -946,12 +763,14 @@ export class RMemory {
 
   /** Clears memories, vectors, tags, edges, and room links (rooms, documents, timeline, and tombstones are kept). */
   clear(): void {
+    this.invalidateRecallCache();
     this.store.clear();
   }
 
   /** Idempotent: safe to call more than once. */
   close(): void {
     this.store.close();
+    this.embeddingCache?.close();
   }
 
   isVectorExtensionLoaded(): boolean {

@@ -97,6 +97,115 @@ export function chunkText(text: string, chunkSize = 500, chunkOverlap = 100): st
   return chunks;
 }
 
+export interface DetailedChunk {
+  text: string;
+  /** Character offset of `text` in the (CRLF-normalized) source. */
+  start: number;
+  /** Exclusive end offset in the source. */
+  end: number;
+  /** Markdown heading governing this chunk, or null outside any heading. */
+  heading: string | null;
+}
+
+export interface MarkdownSection {
+  heading: string | null;
+  /** Offset of the section (its heading line, or 0 for the preamble). */
+  start: number;
+  /** Offset where the section body begins (after the heading line). */
+  contentStart: number;
+  /** Exclusive end offset of the section. */
+  end: number;
+}
+
+/**
+ * Splits text into markdown sections at ATX headings (`#` … `######`).
+ * Returns one preamble section (heading null) when text precedes the first
+ * heading, or a single null-heading section when there are no headings.
+ */
+export function splitMarkdownSections(text: string): MarkdownSection[] {
+  const normalized = text.replace(/\r\n?/g, '\n');
+  const headingPattern = /^#{1,6}\s+.*$/gm;
+  const headings: Array<{ heading: string; start: number; contentStart: number }> = [];
+  let match: RegExpExecArray | null;
+  while ((match = headingPattern.exec(normalized)) !== null) {
+    const line = match[0];
+    const newlineAt = normalized.indexOf('\n', match.index + line.length);
+    headings.push({
+      heading: line.replace(/^#{1,6}\s+/, '').trim(),
+      start: match.index,
+      contentStart: newlineAt >= 0 ? newlineAt + 1 : normalized.length,
+    });
+  }
+  if (headings.length === 0) {
+    return [{ heading: null, start: 0, contentStart: 0, end: normalized.length }];
+  }
+  const sections: MarkdownSection[] = [];
+  if (headings[0].start > 0) {
+    sections.push({ heading: null, start: 0, contentStart: 0, end: headings[0].start });
+  }
+  headings.forEach((entry, i) => {
+    sections.push({
+      heading: entry.heading,
+      start: entry.start,
+      contentStart: entry.contentStart,
+      end: i + 1 < headings.length ? headings[i + 1].start : normalized.length,
+    });
+  });
+  return sections;
+}
+
+function chunkSectionDetailed(
+  normalized: string,
+  section: MarkdownSection,
+  chunkSize: number,
+  chunkOverlap: number,
+): DetailedChunk[] {
+  const body = normalized.slice(section.contentStart, section.end);
+  const baseOffset = section.contentStart;
+  const minStep = Math.max(1, Math.floor(chunkSize / 2));
+  const chunks: DetailedChunk[] = [];
+  let start = 0;
+  while (start < body.length) {
+    let end = Math.min(start + chunkSize, body.length);
+    if (end < body.length) {
+      const lastSpace = body.lastIndexOf(' ', end - 1);
+      const lastNewline = body.lastIndexOf('\n', end - 1);
+      const boundary = Math.max(lastSpace, lastNewline);
+      if (boundary > start + chunkSize * 0.8) end = boundary;
+    }
+    const slice = body.slice(start, end);
+    const leading = slice.length - slice.trimStart().length;
+    const trailing = slice.length - slice.trimEnd().length;
+    const trimmed = slice.trim();
+    if (trimmed) {
+      chunks.push({
+        text: trimmed,
+        start: baseOffset + start + leading,
+        end: baseOffset + end - trailing,
+        heading: section.heading,
+      });
+    }
+    if (end >= body.length) break;
+    start = Math.max(end - chunkOverlap, start + minStep);
+  }
+  return chunks;
+}
+
+/**
+ * Heading-aware chunking with exact source offsets. Each chunk carries the
+ * markdown heading governing its section plus `start`/`end` character
+ * offsets into the CRLF-normalized source text.
+ */
+export function chunkTextDetailed(text: string, chunkSize = 500, chunkOverlap = 100): DetailedChunk[] {
+  assertChunkParams(chunkSize, chunkOverlap);
+  const normalized = text.replace(/\r\n?/g, '\n');
+  const out: DetailedChunk[] = [];
+  for (const section of splitMarkdownSections(normalized)) {
+    out.push(...chunkSectionDetailed(normalized, section, chunkSize, chunkOverlap));
+  }
+  return out;
+}
+
 export interface ParentChildChunks {
   parentText: string;
   childChunks: string[];
@@ -116,4 +225,34 @@ export function chunkTextParentChild(
     parentText,
     childChunks: chunkText(parentText, childSize, childOverlap),
   }));
+}
+
+export interface DetailedParentChildChunks {
+  parent: DetailedChunk;
+  children: DetailedChunk[];
+}
+
+/**
+ * Heading-aware parent-child chunking. Child offsets are shifted into the
+ * original source; a child without its own sub-heading inherits the
+ * parent's heading.
+ */
+export function chunkTextParentChildDetailed(
+  text: string,
+  parentSize = 1000,
+  parentOverlap = 200,
+  childSize = 200,
+  childOverlap = 50,
+): DetailedParentChildChunks[] {
+  assertChunkParams(parentSize, parentOverlap);
+  assertChunkParams(childSize, childOverlap);
+  return chunkTextDetailed(text, parentSize, parentOverlap).map((parent) => {
+    const children = chunkTextDetailed(parent.text, childSize, childOverlap).map((child) => ({
+      text: child.text,
+      start: child.start + parent.start,
+      end: child.end + parent.start,
+      heading: child.heading ?? parent.heading,
+    }));
+    return { parent, children };
+  });
 }

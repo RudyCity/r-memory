@@ -126,6 +126,86 @@ export function graphBoost(incoming: number, outgoing: number, densityWeight = 0
   return Math.log1p(Math.max(0, outgoing)) * densityWeight + Math.log1p(Math.max(0, incoming)) * authorityWeight;
 }
 
+/** Word tokens of a text (lowercase, unicode letters/numbers). */
+export function tokenSet(text: string): Set<string> {
+  return new Set(text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []);
+}
+
+/** Jaccard similarity of two token/tag sets; 0 when either side is empty. */
+export function jaccard(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
+  if (a.size === 0 || b.size === 0) return 0;
+  let intersection = 0;
+  for (const token of a) if (b.has(token)) intersection++;
+  const union = a.size + b.size - intersection;
+  return union === 0 ? 0 : intersection / union;
+}
+
+const NEGATION_TOKENS = new Set(["not", "no", "never", "cannot", "false"]);
+const ANTONYM_PAIRS: ReadonlyArray<readonly [string, string]> = [
+  ['open', 'closed'],
+  ['increase', 'decrease'],
+  ['increased', 'decreased'],
+  ['before', 'after'],
+  ['enabled', 'disabled'],
+  ['enable', 'disable'],
+  ['true', 'false'],
+  ['always', 'never'],
+  ['start', 'stop'],
+  ['started', 'stopped'],
+  ['add', 'remove'],
+  ['added', 'removed'],
+  ['hot', 'cold'],
+  ['fast', 'slow'],
+  ['high', 'low'],
+  ['new', 'old'],
+  ['up', 'down'],
+  ['accepted', 'rejected'],
+  ['approved', 'rejected'],
+];
+
+/**
+ * Polarity difference between two texts: exactly one side carries a
+ * negation token, or the sides take opposite sides of a known antonym
+ * pair. Used by the deterministic contradiction detector.
+ */
+export function hasPolarityDifference(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  const aNeg = [...NEGATION_TOKENS].some((t) => a.has(t));
+  const bNeg = [...NEGATION_TOKENS].some((t) => b.has(t));
+  if (aNeg !== bNeg) return true;
+  for (const [left, right] of ANTONYM_PAIRS) {
+    if ((a.has(left) && !a.has(right) && b.has(right) && !b.has(left)) ||
+        (a.has(right) && !a.has(left) && b.has(left) && !b.has(right))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Recomputed importance in [0, 1]: pinned memories are pinned at 1.0;
+ * otherwise access frequency (30%), recency since last access with a
+ * 30-day half-life (30%), and relationship degree (20%) blend. The
+ * remaining weight is the stored baseline the blend decays from, folded
+ * in here as a floor contribution of the current value is NOT used -
+ * this is a pure function of current signals, so repeated recomputation
+ * is idempotent.
+ */
+export function recomputedImportance(
+  memory: Pick<Memory, 'pinned' | 'accessCount' | 'recallCount' | 'createdAt' | 'lastAccessedAt'>,
+  relationCount: number,
+  now: number = Date.now(),
+): number {
+  if (memory.pinned) return 1;
+  const signal = accessSignal(memory.accessCount, memory.recallCount);
+  const accessPart = Math.min(signal / 10, 1);
+  const lastSeen = memory.lastAccessedAt ?? memory.createdAt;
+  const idleDays = Math.max(0, (now - lastSeen) / 86_400_000);
+  const recencyPart = Math.exp(-Math.LN2 * idleDays / 30);
+  const relationPart = Math.min(Math.max(0, relationCount) / 5, 1);
+  const blended = 0.375 * accessPart + 0.375 * recencyPart + 0.25 * relationPart;
+  return Math.min(1, Math.max(0, blended));
+}
+
 function containsAny(haystack: string, needles: readonly string[]): boolean {
   return needles.some((needle) => haystack.includes(needle));
 }

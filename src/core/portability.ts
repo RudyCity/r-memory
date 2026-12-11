@@ -9,6 +9,7 @@ import type {
   ExportEntry,
   FullExport,
   ImportResult,
+  PrivacyMode,
   Room,
 } from './types.js';
 import type { ChunkInsert, SQLiteStore } from './store.js';
@@ -16,12 +17,22 @@ import type { EngineDeps } from './maintenance.js';
 import { contentValueHash } from './store-support.js';
 import { isMemoryType } from './scoring.js';
 import { RejectedValueError, SecretDetectedError } from '../errors.js';
+import { detectSecretKinds, maskSecrets } from './privacy.js';
 
 /** Engine deps plus room creation, needed by full-bundle import. */
 export interface PortabilityDeps extends EngineDeps {
   createRoom: (slug: string, title?: string, description?: string | null) => Room;
   provider: EmbeddingProvider;
   store: SQLiteStore;
+  privacyMode: PrivacyMode;
+}
+
+function applyPrivacyToImportedText(text: string, mode: PrivacyMode): { text: string; masked: boolean } {
+  if (mode === 'off') return { text, masked: false };
+  const kinds = detectSecretKinds(text);
+  if (kinds.length === 0) return { text, masked: false };
+  if (mode === 'strict') throw new SecretDetectedError(kinds);
+  return { text: maskSecrets(text).text, masked: true };
 }
 
 
@@ -113,6 +124,8 @@ export interface PortabilityDeps extends EngineDeps {
         chunkIndex: chunk.chunkIndex,
         heading: chunk.heading,
         content: chunk.content,
+        charStart: chunk.charStart,
+        charEnd: chunk.charEnd,
         isParent: chunk.isParent,
         parentId: chunk.parentId,
       })),
@@ -140,23 +153,30 @@ export interface PortabilityDeps extends EngineDeps {
 
     let documents = 0;
     for (const doc of bundle.documents ?? []) {
-      const searchable = doc.chunks.filter((c) => !c.isParent);
+      const processedChunks = doc.chunks.map((chunk) => {
+        const processed = applyPrivacyToImportedText(chunk.content, deps.privacyMode);
+        return { chunk, content: processed.text, masked: processed.masked };
+      });
+      const searchable = processedChunks.filter((c) => !c.chunk.isParent);
       const embeddings = searchable.length > 0 ? await deps.provider.embedTexts(searchable.map((c) => c.content), 'passage') : [];
       let embeddingIndex = 0;
-      const chunks: ChunkInsert[] = doc.chunks.map((chunk) => ({
+      const chunks: ChunkInsert[] = processedChunks.map(({ chunk, content, masked }) => ({
         id: chunk.id,
         chunkIndex: chunk.chunkIndex,
         heading: chunk.heading,
-        content: chunk.content,
+        content,
+        charStart: masked ? null : chunk.charStart ?? null,
+        charEnd: masked ? null : chunk.charEnd ?? null,
         embedding: chunk.isParent ? null : embeddings[embeddingIndex++],
         isParent: chunk.isParent,
         parentId: chunk.parentId,
       }));
+      const processedContent = applyPrivacyToImportedText(doc.record.content, deps.privacyMode);
       deps.store.insertDocumentWithChunks(
         {
           id: doc.record.id,
           title: doc.record.title,
-          content: doc.record.content,
+          content: processedContent.text,
           metadata: doc.record.metadata,
           contentType: doc.record.contentType,
           createdAt: doc.record.createdAt,
