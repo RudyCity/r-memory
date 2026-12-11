@@ -378,11 +378,27 @@ bun run example:ultimate
 
 Examples import from `dist/`, so run `bun run build` first.
 
+## Approximate search (ANN)
+
+Exact search (sqlite-vec brute-force, JS fallback) is the default. For
+large corpora, enable the HNSW index (`ann: true` in engine config, or
+`RMEM_ANN=1` for the CLI/MCP/HTTP surfaces): candidate generation uses a
+usearch HNSW index (int8-quantized, persisted next to the database and
+rebuilt from the embedding BLOBs when missing/corrupt), then candidates
+are rescored with exact cosine — returned distances are exact, only
+candidate generation is approximate. Measured at 100k memories (384d,
+fake embedder): vector recall ~341ms → ~32ms, single-remember auto-link
+~389ms → ~43ms, at the cost of slower bulk inserts (~625/s vs ~2,100/s
+store-level) and a one-time index build on first enable. When the native
+usearch module is unavailable, everything transparently falls back to
+exact search.
+
 ## Limitations
 
 - sqlite-vec `vec0` is a brute-force index (exact search), not an ANN index;
   it is fast at the scales this library targets, and the JS fallback is exact
-  at any size.
+  at any size. (Opt-in ANN above trades exact candidate generation for
+  speed at large scale.)
 - Chunk sizes are in **characters**, capped at ~4 chars per model token
   when the provider declares `maxSeqLen`.
 - On purely paraphrased queries (no shared keywords), the lexical leg is

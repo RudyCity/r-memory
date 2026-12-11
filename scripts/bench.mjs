@@ -119,12 +119,14 @@ async function explainPlans(dbPath) {
 }
 
 const counts = (process.argv[2] ?? '100,1000,10000').split(',').map((s) => Number(s.trim())).filter((n) => Number.isSafeInteger(n) && n > 0);
+const ANN = process.env.RMEM_BENCH_ANN === '1';
+if (ANN) console.log('ANN (usearch HNSW) enabled via RMEM_BENCH_ANN=1');
 console.log('count | insert/s | recall avg ms | recall p95 ms | vector avg ms | search avg ms');
 for (const count of counts) {
   const dir = mkdtempSync(join(tmpdir(), 'rmemory-bench-'));
   const dbPath = join(dir, 'bench.db');
   try {
-    const store = new SQLiteStore(dbPath, 'memories', DIMS);
+    const store = new SQLiteStore(dbPath, 'memories', DIMS, { ann: ANN });
     const started = performance.now();
     const batch = 1000;
     for (let base = 0; base < count; base += batch) {
@@ -141,7 +143,7 @@ for (const count of counts) {
     await markDeprecated(dbPath);
 
     const dbBytes = statSync(dbPath).size;
-    const mem = new RMemory({ dbPath, embeddingProvider: provider, recallCache: { enabled: false } });
+    const mem = new RMemory({ dbPath, embeddingProvider: provider, recallCache: { enabled: false }, ann: ANN });
     const queries = Array.from({ length: 30 }, (_, i) => contentFor((i * 331) % count));
     const timeIt = (fn) => {
       const t0 = performance.now();

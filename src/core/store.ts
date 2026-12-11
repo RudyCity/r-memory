@@ -87,6 +87,7 @@ import { GraphStore } from './store-graph.js';
 import { QueryStore } from './store-query.js';
 import { AuditStore } from './store-audit.js';
 import { MemoryWriteStore } from './store-write.js';
+import { AnnIndex } from './ann.js';
 
 export type { ChunkInsert };
 export type { ObservationInsert };
@@ -193,8 +194,12 @@ export class SQLiteStore {
   private health: HealthStore;
   private capture: CaptureStore;
   private write: MemoryWriteStore;
+  private annIndex: AnnIndex | null = null;
+  private annRef: { current: AnnIndex | null } = { current: null };
+  private annRequested = false;
+  private dbPathStr: string;
 
-  constructor(dbPath: string, collectionName = 'memories', dimensions: number, options: { disableNativeVector?: boolean; readOnly?: boolean } = {}) {
+  constructor(dbPath: string, collectionName = 'memories', dimensions: number, options: { disableNativeVector?: boolean; readOnly?: boolean; ann?: boolean } = {}) {
     validateIdentifier(collectionName, 'collection name');
     if (!Number.isSafeInteger(dimensions) || dimensions < 1 || dimensions > 8192) {
       throw new RangeError('Embedding dimensions must be an integer between 1 and 8192');
@@ -202,6 +207,8 @@ export class SQLiteStore {
     this.collection = collectionName;
     this.dimensions = dimensions;
     this.readOnly = options.readOnly === true;
+    this.annRequested = options.ann === true;
+    this.dbPathStr = dbPath;
     this.t = buildStoreTables(collectionName);
     try {
       this.db = openDatabase(dbPath, { readOnly: this.readOnly });
@@ -218,7 +225,7 @@ export class SQLiteStore {
     this.audit = new AuditStore(this.db, this.t);
     this.health = new HealthStore(this.db, this.t, this.collection, SCHEMA_VERSION, () => this.isVectorExtensionLoaded);
     this.capture = new CaptureStore(this.db, this.t);
-    this.write = new MemoryWriteStore(this.db, this.t, this.dimensions, () => this.isVectorExtensionLoaded, (sql) => this.stmt(sql));
+    this.write = new MemoryWriteStore(this.db, this.t, this.dimensions, () => this.isVectorExtensionLoaded, (sql) => this.stmt(sql), this.annRef);
     try {
       this.initialize(options.disableNativeVector === true);
     } catch (error) {
@@ -265,6 +272,7 @@ export class SQLiteStore {
           `Database schema v${existingVersion} is newer than the supported v${SCHEMA_VERSION}; upgrade r-memory to open it`,
         );
       }
+      this.initAnn();
       return;
     }
     this.db.exec('PRAGMA journal_mode = WAL');
@@ -441,6 +449,37 @@ export class SQLiteStore {
     // and runs ANALYZE once. Note that index is intentionally not
     // recreated here - idx_..._dep_created covers it by prefix.
     createScaleIndexes(this.db, this.t);
+    this.initAnn();
+  }
+
+  /** Loads or rebuilds the optional HNSW index from embedding BLOBs (no-op unless ANN was requested). */
+  private initAnn(): void {
+    if (!this.annRequested) return;
+    const filePath = this.dbPathStr === ':memory:' ? null : `${this.dbPathStr}.${this.collection}.usearch`;
+    const expected =
+      this.stmt(`SELECT COUNT(*) AS c FROM ${this.t.memories} WHERE embedding IS NOT NULL`).get<{ c: number }>()?.c ?? 0;
+    this.annIndex = AnnIndex.open({
+      dimensions: this.dimensions,
+      filePath,
+      expectedCount: expected,
+      readOnly: this.readOnly,
+      loadAll: () => {
+        const rows = this.stmt(`SELECT rowid, embedding FROM ${this.t.memories} WHERE embedding IS NOT NULL`).all<{
+          rowid: number | bigint;
+          embedding: Uint8Array;
+        }>();
+        const out: Array<{ rowid: bigint; vector: Float32Array }> = [];
+        for (const row of rows) {
+          try {
+            out.push({ rowid: BigInt(row.rowid), vector: decodeVector(row.embedding) });
+          } catch {
+            /* skip corrupt blobs */
+          }
+        }
+        return out;
+      },
+    });
+    this.annRef.current = this.annIndex;
   }
 
   /** Dimension guard: reopening with a different width than the stored vec table fails clearly. */
@@ -677,7 +716,60 @@ export class SQLiteStore {
     return row?.c ?? 0;
   }
 
+  /**
+   * Vector search dispatch: ANN (HNSW) when enabled and healthy,
+   * otherwise the exact vec0/JS paths. ANN results are rescored with
+   * exact cosine distances, so returned distances/similarities are exact
+   * for the rows returned; only candidate generation is approximate.
+   */
   queryVector(queryEmbedding: number[], limit: number, scope: MemoryScope = {}): QueryResult[] {
+    if (this.annIndex && this.annIndex.size > 0) {
+      try {
+        return this.queryVectorAnn(queryEmbedding, limit, scope);
+      } catch {
+        /* fall through to the exact path */
+      }
+    }
+    return this.queryVectorExact(queryEmbedding, limit, scope);
+  }
+
+  private queryVectorAnn(queryEmbedding: number[], limit: number, scope: MemoryScope): QueryResult[] {
+    this.requireEmbedding(queryEmbedding);
+    this.requireLimit(limit);
+    const ann = this.annIndex as AnnIndex;
+    const t = this.t;
+    const { clauses, params } = this.scopeWhere(scope, 'm.');
+    const where = clauses.length > 0 ? clauses.join(' AND ') : '1=1';
+    const total = ann.size;
+    let k = Math.min(total, Math.max(limit * 8, 256));
+    const queryArr = new Float32Array(queryEmbedding);
+    for (;;) {
+      const hits = ann.search(queryArr, k);
+      if (hits.length === 0) return [];
+      const ids = hits.map((h) => h.rowid);
+      const rows = this.stmt(
+        `SELECT ${MEMORY_COLUMNS.split(', ').map((c) => `m.${c}`).join(', ')}, m.embedding FROM ${t.memories} m WHERE m.rowid IN (${ids.map(() => '?').join(', ')}) AND ${where}`,
+      ).all<MemoryRow>(...ids, ...params);
+      const scored: Array<{ row: MemoryRow; distance: number }> = [];
+      for (const row of rows) {
+        if (!row.embedding) continue;
+        try {
+          scored.push({ row, distance: cosineDistance(decodeVector(row.embedding), queryArr) });
+        } catch {
+          /* skip corrupt blobs */
+        }
+      }
+      scored.sort((a, b) => a.distance - b.distance);
+      if (scored.length >= limit || k >= total) {
+        const top = scored.slice(0, limit);
+        const memories = this.attachTags(top.map((s) => s.row));
+        return top.map((s, i) => ({ memory: memories[i], distance: s.distance, similarity: 1 - s.distance }));
+      }
+      k = Math.min(total, Math.max(k * 3, limit * 3));
+    }
+  }
+
+  private queryVectorExact(queryEmbedding: number[], limit: number, scope: MemoryScope = {}): QueryResult[] {
     this.requireEmbedding(queryEmbedding);
     this.requireLimit(limit);
     const t = this.t;
@@ -795,9 +887,10 @@ export class SQLiteStore {
   deleteMemory(id: string): boolean {
     const runTx = this.db.transaction(() => {
       let deleted = 0;
-      if (this.isVectorExtensionLoaded) {
+      if (this.isVectorExtensionLoaded || this.annIndex) {
         const row = this.stmt(`SELECT rowid FROM ${this.t.memories} WHERE id = ?`).get<{ rowid: number | bigint }>(id);
-        if (row) this.stmt(`DELETE FROM ${this.t.vec} WHERE rowid = ?`).run(toRowid(row.rowid));
+        if (row && this.isVectorExtensionLoaded) this.stmt(`DELETE FROM ${this.t.vec} WHERE rowid = ?`).run(toRowid(row.rowid));
+        if (row) this.annIndex?.remove(BigInt(row.rowid));
       }
       deleted = this.changesOf(this.stmt(`DELETE FROM ${this.t.memories} WHERE id = ?`).run(id));
       this.stmt(`DELETE FROM ${this.t.tags} WHERE memory_id = ?`).run(id);
@@ -1031,7 +1124,7 @@ export class SQLiteStore {
   }
 
   stats(): StoreStats {
-    return this.query.stats();
+    return { ...this.query.stats(), annEnabled: this.getIsAnnEnabled() };
   }
 
   verifyCounts(): { activeMemories: number; vectorRows: number | null; chunkVectorRows: number | null } {
@@ -1102,17 +1195,28 @@ export class SQLiteStore {
       this.db.exec(`DELETE FROM sqlite_sequence WHERE name IN ('${t.memories}', '${t.cache}')`);
     });
     runTx();
+    this.annIndex?.clear();
   }
 
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    try {
+      this.annIndex?.flush(false);
+    } catch {
+      /* persistence is best-effort; the index rebuilds from BLOBs next open */
+    }
     this.stmts.clear();
     this.db.close();
   }
 
   getIsVectorExtensionLoaded(): boolean {
     return this.isVectorExtensionLoaded;
+  }
+
+  /** True when the HNSW ANN index is active for this store. */
+  getIsAnnEnabled(): boolean {
+    return this.annIndex !== null && this.annIndex.size > 0;
   }
 
   /**

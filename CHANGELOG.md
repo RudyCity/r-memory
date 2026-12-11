@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file. The format 
 
 ---
 
+## [3.6.0] - 2026-12-11
+
+ANN backend for large corpora. Small additive change; exact search remains the default.
+
+### Added
+* **Opt-in HNSW approximate vector search** (`ann: true`, or `RMEM_ANN=1` on the CLI/MCP/HTTP surfaces): usearch index (int8 quantized, persisted beside the DB at `<db>.<collection>.usearch`, rebuilt from embedding BLOBs when missing/corrupt) feeds candidate generation for recall and auto-link; returned rows are rescored with exact cosine distances. Falls back transparently to exact search when the native module is unavailable.
+* `stats().annEnabled` reports whether the ANN index is active.
+
+### Measured (100k memories, 384d fake embedder)
+* Vector recall: ~341ms → ~32ms average; single `remember` (incl. auto-link): ~389ms → ~43ms p95.
+* Bulk insert trades throughput for query speed: ~625/s with ANN dual-write vs ~2,100/s exact-only at store level.
+
 ## [3.5.0] - 2026-12-11
 
 Scaling + evidence pass: schema-v7 composite indexes, batch-aware auto-linking, expanded quality evaluation. No CLI/MCP/HTTP changes from 3.4.0.
