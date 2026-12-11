@@ -1,5 +1,6 @@
 node_modules
 benchmarks/longmemeval/data/
+benchmarks/locomo/data/
 dist/
 .env
 *.db

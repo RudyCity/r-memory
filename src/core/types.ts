@@ -740,6 +740,12 @@ export interface LocalEmbeddingConfig {
   dtype?: 'fp32' | 'fp16' | 'q8' | 'q4';
   /** Embedding size of the chosen model (defaults: 768 text / 768 image). */
   dimensions?: number;
+  /**
+   * ONNX intra-op thread count for the inference session. Unset uses
+   * the runtime default (all cores). Useful when running several
+   * embedder processes on one machine.
+   */
+  threads?: number;
 }
 
 export interface ConsolidateOptions {

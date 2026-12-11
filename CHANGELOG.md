@@ -17,6 +17,29 @@ WS3–WS7 completion pass on top of the scaling work (see `docs/scaling.md` for 
 ### Fixed
 * Fresh-database opens no longer fail in pre-v9 migration steps (`no such column: entities`): v9 columns are guaranteed before `migrateToV3` runs.
 
+## [Unreleased]
+
+Distribution + resilience pass: Docker image, signed releases, installers, viewer/onboard/connect/upgrade, embed fallback, server scheduler, and remaining engine specifics (ANN quantization options, code chunking, structured content, consolidation controls, timeline hash chain).
+
+### Added
+* **Embed fallback**: `FallbackEmbeddingProvider` degrades to a deterministic hash embedder (or a supplied provider) when the primary model fails; engine config `embeddingFallback`, surfaces honor `RMEM_EMBED_FALLBACK=hash`.
+* **Server scheduler**: `RMEM_SCHEDULER=1` (or `scheduler` server option) runs capture extraction, lifecycle cycles, and dream cycles on unref'd timers that never crash the server.
+* **Viewer**: `r-memory view` serves a token-guarded read-only browser page (stats, search, memory detail) on loopback.
+* **Agent wiring**: `r-memory connect|disconnect <claude-code|cursor|codex>` registers/removes the MCP server entry in the agent's user config (with backup); `onboard` wires every detected agent.
+* **Upgrade**: `r-memory upgrade` checks the latest GitHub release; `--apply` installs via bun/npm global.
+* **Distribution**: multi-stage `Dockerfile` (Bun runtime, `/data` volume, non-root), `install.sh`/`install.ps1` (release tarball + SHA-256 verification), cosign-keyless-signed release tarball + `SHA256SUMS.txt` attached to GitHub Releases, `docker-build` CI job.
+* **ANN quantization**: `annQuantization: 'i8' | 'f16' | 'b1'` (binary 1-bit option for smallest indexes), persisted in sidecar metadata.
+* **Code chunking**: declaration-aware chunking for source files (`.ts`, `.py`, `.rs`, `.go`, ...) with declaration headings and exact offsets.
+* **Structured content**: object/array memory content stored as JSON with `metadata._contentType = 'json'`.
+* **Consolidate controls**: `minTrust` provenance policy, `decidePair` per-pair veto, `segmentChars` segment-aware summarizer input.
+* **Timeline hash chain**: per-memory SHA-256 chain over timeline events, verified by `provenance().timelineHashChainValid`.
+* **File hardening**: owner-only (0600) permissions on database and sidecar files by default (`secureFilePermissions` config).
+* **LoCoMo retrieval harness** (`bun run eval:locomo`): judge-free evidence-turn recall@k per category.
+* Governance docs: `SECURITY.md`, `CONTRIBUTING.md`, issue/PR templates.
+
+### Changed
+* CLI `remember` accepts `--timestamp` (ISO date or epoch ms) as an ingest anchor.
+
 ## [3.8.0] - 2026-12-12
 
 Parity pass: provenance/trust + entities, wikilinks, defer-embed and batch import, wider MCP/HTTP surfaces, and a LongMemEval-S harness. Schema v9 migrates in place.
