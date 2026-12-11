@@ -155,7 +155,8 @@ function applyPrivacyToImportedText(text: string, mode: PrivacyMode): { text: st
     for (const doc of bundle.documents ?? []) {
       const processedChunks = doc.chunks.map((chunk) => {
         const processed = applyPrivacyToImportedText(chunk.content, deps.privacyMode);
-        return { chunk, content: processed.text, masked: processed.masked };
+        const normalized = processed.text.replace(/\r\n?/g, '\n');
+        return { chunk, content: normalized, masked: processed.masked || normalized !== processed.text };
       });
       const searchable = processedChunks.filter((c) => !c.chunk.isParent);
       const embeddings = searchable.length > 0 ? await deps.provider.embedTexts(searchable.map((c) => c.content), 'passage') : [];
@@ -171,7 +172,8 @@ function applyPrivacyToImportedText(text: string, mode: PrivacyMode): { text: st
         isParent: chunk.isParent,
         parentId: chunk.parentId,
       }));
-      const processedContent = applyPrivacyToImportedText(doc.record.content, deps.privacyMode);
+      const processedRaw = applyPrivacyToImportedText(doc.record.content, deps.privacyMode);
+      const processedContent = { text: processedRaw.text.replace(/\r\n?/g, '\n'), masked: processedRaw.masked };
       deps.store.insertDocumentWithChunks(
         {
           id: doc.record.id,

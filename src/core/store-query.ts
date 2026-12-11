@@ -42,6 +42,11 @@ export class QueryStore {
       params.push(scope.at);
       clauses.push(`(${alias}deprecated_at IS NULL OR ${alias}deprecated_at > ?)`);
       params.push(scope.at);
+      // Caller-stated validity interval intersected with the queried instant.
+      clauses.push(`(${alias}valid_from IS NULL OR ${alias}valid_from <= ?)`);
+      params.push(scope.at);
+      clauses.push(`(${alias}valid_until IS NULL OR ${alias}valid_until >= ?)`);
+      params.push(scope.at);
     } else if (!scope.includeDeprecated) {
       clauses.push(`${alias}deprecated_at IS NULL`);
     }

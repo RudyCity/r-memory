@@ -63,7 +63,10 @@ export async function ingestDocument(
   if (!extracted.trim()) return [];
 
   const processed = applyPrivacyToText(extracted, privacyMode);
-  const text = processed.text;
+  // Normalize line endings once, before anything is stored: chunk offsets
+  // are computed on the normalized text, so the stored content must be the
+  // same normalized text or charStart/charEnd would drift on CRLF inputs.
+  const text = processed.text.replace(/\r\n?/g, '\n');
   if (processed.kinds.length > 0) {
     customMetadata.redacted = { kinds: processed.kinds, count: processed.count };
   }

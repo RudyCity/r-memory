@@ -140,8 +140,14 @@ export function jaccard(a: ReadonlySet<string>, b: ReadonlySet<string>): number 
   return union === 0 ? 0 : intersection / union;
 }
 
-const NEGATION_TOKENS = new Set(["not", "no", "never", "cannot", "false"]);
+const NEGATION_TOKENS = new Set([
+  // English
+  'not', 'no', 'never', 'cannot', 'false', "don't", "doesn't", "isn't", "aren't", "can't", 'wont', "won't",
+  // Indonesian
+  'tidak', 'bukan', 'jangan', 'belum', 'bukanlah', 'tidaklah', 'enggan', 'mustahil',
+]);
 const ANTONYM_PAIRS: ReadonlyArray<readonly [string, string]> = [
+  // English
   ['open', 'closed'],
   ['increase', 'decrease'],
   ['increased', 'decreased'],
@@ -161,6 +167,28 @@ const ANTONYM_PAIRS: ReadonlyArray<readonly [string, string]> = [
   ['up', 'down'],
   ['accepted', 'rejected'],
   ['approved', 'rejected'],
+  // Indonesian
+  ['buka', 'tutup'],
+  ['terbuka', 'tertutup'],
+  ['naik', 'turun'],
+  ['meningkat', 'menurun'],
+  ['sebelum', 'sesudah'],
+  ['sesudah', 'sebelum'],
+  ['aktif', 'nonaktif'],
+  ['diaktifkan', 'dinonaktifkan'],
+  ['benar', 'salah'],
+  ['selalu', 'tidak'],
+  ['mulai', 'berhenti'],
+  ['tambah', 'hapus'],
+  ['ditambahkan', 'dihapus'],
+  ['panas', 'dingin'],
+  ['cepat', 'lambat'],
+  ['tinggi', 'rendah'],
+  ['baru', 'lama'],
+  ['disetujui', 'ditolak'],
+  ['aman', 'berbahaya'],
+  ['berhasil', 'gagal'],
+  ['lulus', 'gagal'],
 ];
 
 /**

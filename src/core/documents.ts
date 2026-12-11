@@ -118,27 +118,58 @@ export interface MarkdownSection {
 }
 
 /**
- * Splits text into markdown sections at ATX headings (`#` … `######`).
- * Returns one preamble section (heading null) when text precedes the first
- * heading, or a single null-heading section when there are no headings.
+ * Splits text into markdown sections at headings: ATX (`#` … `######`) and
+ * setext (a text line underlined by `===` or `---`). Returns one preamble
+ * section (heading null) when text precedes the first heading, or a single
+ * null-heading section when there are no headings. A `---` line only counts
+ * as setext when the previous line is plain text (not blank/list/heading),
+ * so thematic breaks and YAML fences are not mistaken for headings.
  */
 export function splitMarkdownSections(text: string): MarkdownSection[] {
   const normalized = text.replace(/\r\n?/g, '\n');
-  const headingPattern = /^#{1,6}\s+.*$/gm;
-  const headings: Array<{ heading: string; start: number; contentStart: number }> = [];
-  let match: RegExpExecArray | null;
-  while ((match = headingPattern.exec(normalized)) !== null) {
-    const line = match[0];
-    const newlineAt = normalized.indexOf('\n', match.index + line.length);
-    headings.push({
-      heading: line.replace(/^#{1,6}\s+/, '').trim(),
-      start: match.index,
-      contentStart: newlineAt >= 0 ? newlineAt + 1 : normalized.length,
-    });
+  interface LineInfo { start: number; end: number; nextStart: number; text: string }
+  const lines: LineInfo[] = [];
+  let cursor = 0;
+  while (cursor <= normalized.length) {
+    const newlineAt = normalized.indexOf('\n', cursor);
+    const end = newlineAt >= 0 ? newlineAt : normalized.length;
+    lines.push({ start: cursor, end, nextStart: newlineAt >= 0 ? newlineAt + 1 : normalized.length, text: normalized.slice(cursor, end) });
+    if (newlineAt < 0) break;
+    cursor = newlineAt + 1;
+    if (cursor >= normalized.length) break;
   }
+
+  const headings: Array<{ heading: string; start: number; contentStart: number }> = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const atx = line.text.match(/^#{1,6}\s+(.*\S)\s*$/);
+    if (atx) {
+      headings.push({ heading: atx[1].trim(), start: line.start, contentStart: line.nextStart });
+      continue;
+    }
+    // Setext underline: previous line is plain text, this line is === or ---.
+    if (/^=+\s*$/.test(line.text) || /^-+\s*$/.test(line.text)) {
+      const prev = lines[i - 1];
+      if (
+        prev &&
+        prev.text.trim().length > 0 &&
+        !/^#{1,6}\s/.test(prev.text) &&
+        !/^\s*([-*+]\s|\d+[.)]\s)/.test(prev.text) &&
+        !/^=+\s*$/.test(prev.text) &&
+        !(/^-+\s*$/.test(prev.text) && i < 2) // leading --- is a fence, not a heading (no prev handled above)
+      ) {
+        // Avoid double-counting: skip if this prev line already became a heading.
+        if (!headings.some((h) => h.start === prev.start)) {
+          headings.push({ heading: prev.text.trim(), start: prev.start, contentStart: line.nextStart });
+        }
+      }
+    }
+  }
+
   if (headings.length === 0) {
     return [{ heading: null, start: 0, contentStart: 0, end: normalized.length }];
   }
+  headings.sort((a, b) => a.start - b.start);
   const sections: MarkdownSection[] = [];
   if (headings[0].start > 0) {
     sections.push({ heading: null, start: 0, contentStart: 0, end: headings[0].start });

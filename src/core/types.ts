@@ -233,6 +233,14 @@ export interface RecallOptions {
   excludeIds?: string[];
   /** Attach a per-stage `explain` breakdown to every hit. */
   explain?: boolean;
+  /**
+   * Graph expansion: after ranking, BFS from the top hits over typed
+   * edges up to this many hops (0–3, default 0 = off). Expanded hits get
+   * the parent score scaled by 0.75 per hop and compete for the final `limit`.
+   */
+  relatedDepth?: number;
+  /** Restrict graph expansion to this edge relation (default: all relations). */
+  relatedRelation?: EdgeRelation;
 }
 
 /** Options for the keyword-only `search()`. */

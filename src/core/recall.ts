@@ -309,7 +309,63 @@ export async function executeRecall(deps: RecallDeps, options: RecallOptions): P
   }
   results.sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || a.distance - b.distance);
 
-  const top = results.slice(0, limit);
+  let top = results.slice(0, limit);
+
+  // Optional graph expansion: BFS from the top hits over typed edges.
+  // Expanded hits inherit the parent score scaled by 0.75 per hop and
+  // then compete with ranked hits for the final limit.
+  const relatedDepth = options.relatedDepth ?? 0;
+  if (!Number.isSafeInteger(relatedDepth) || relatedDepth < 0 || relatedDepth > 3) {
+    throw new RangeError('relatedDepth must be an integer between 0 and 3');
+  }
+  if (relatedDepth > 0 && top.length > 0) {
+    const visited = new Set<string>(top.map((r) => r.memory.id));
+    const expanded: QueryResult[] = [];
+    let frontier = top.map((r) => ({ id: r.memory.id, score: r.score ?? 0 }));
+    for (let hop = 1; hop <= relatedDepth && frontier.length > 0; hop++) {
+      const nextFrontier: Array<{ id: string; score: number }> = [];
+      for (const node of frontier) {
+        for (const edge of deps.store.listEdgesFor(node.id)) {
+          if (options.relatedRelation !== undefined && edge.relation !== options.relatedRelation) continue;
+          const otherId = edge.sourceId === node.id ? edge.targetId : edge.sourceId;
+          if (visited.has(otherId)) continue;
+          visited.add(otherId);
+          const memory = deps.store.getMemory(otherId);
+          if (!memory) continue;
+          if (scope.at !== undefined) {
+            if (memory.createdAt > scope.at) continue;
+            if (memory.deprecatedAt !== null && memory.deprecatedAt <= scope.at) continue;
+            if (memory.validFrom !== null && memory.validFrom > scope.at) continue;
+            if (memory.validUntil !== null && memory.validUntil < scope.at) continue;
+          } else if (memory.deprecatedAt !== null) {
+            continue;
+          }
+          const score = node.score * 0.75;
+          const hit: QueryResult = { memory, distance: 1, score };
+          if (wantExplain) {
+            hit.explain = {
+              strategy,
+              baseScore: score,
+              vectorContribution: 0,
+              lexicalContribution: 0,
+              hybridContribution: 0,
+              graphContribution: score,
+              salienceBoost: 0,
+              recencyBoost: 0,
+              finalScore: score,
+            };
+          }
+          expanded.push(hit);
+          nextFrontier.push({ id: otherId, score });
+        }
+      }
+      frontier = nextFrontier;
+    }
+    if (expanded.length > 0) {
+      top = [...top, ...expanded].sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || a.distance - b.distance).slice(0, limit);
+    }
+  }
+
   deps.store.attachTagsTo(top);
   deps.store.recordAccess(top.map((r) => r.memory.id), 'recall');
   return top;
