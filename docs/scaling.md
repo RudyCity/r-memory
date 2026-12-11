@@ -227,7 +227,13 @@ prefiltering, LSH/MinHash) for the pairwise phases is future work —
   ~30k rows, 32MB at ~50k; `mmap_size` does not fix the write-side
   cliff). Default is now `cache_size = -64000` (64MB ceiling/connection,
   grown on demand so small DBs are unaffected): re-measured curve
-  2164/s → 1529/s at 100k with no cliff.
+  2164/s → 1529/s at 100k with no cliff. At 1M-row depth the working
+  set (4.3GB DB) eventually exceeds even 64MB and inserts decay again
+  (1M run averaged 60/s; the second half ran at a few dozen/s) — the
+  cliff is postponed, not eliminated. Levers remaining: larger cache
+  defaults for bulk-load entry points, fewer maintained indexes per
+  row, or batch-size-aware checkpointing during mass import. Any
+  default change needs fresh before/after rows at 1M.
 - Pragmas today: WAL, `synchronous=NORMAL`, `busy_timeout=5000`,
   `cache_size=-64000`. `page_size`/`mmap_size` changes remain unmeasured
   and unchanged.
