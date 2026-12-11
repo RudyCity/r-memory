@@ -1,5 +1,5 @@
 node_modules
-benchmarks/longmemeval/data//
+benchmarks/longmemeval/data/
 dist/
 .env
 *.db
