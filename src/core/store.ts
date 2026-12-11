@@ -96,6 +96,9 @@ export type { ObservationInsert };
 
 export const SCHEMA_VERSION = 8;
 
+/** Per-connection page-cache ceiling in KiB (see initialize pragmas). */
+export const DEFAULT_CACHE_SIZE_KIB = -64000;
+
 /** Query scope shared by vector, lexical, list, and count reads. */
 export interface MemoryScope {
   filter?: Record<string, unknown>;
@@ -268,6 +271,7 @@ export class SQLiteStore {
           `Database schema v${existingVersion} is newer than the supported v${SCHEMA_VERSION}; upgrade r-memory to open it`,
         );
       }
+      this.db.exec(`PRAGMA cache_size = ${DEFAULT_CACHE_SIZE_KIB}`);
       return;
     }
     this.db.exec('PRAGMA journal_mode = WAL');
@@ -275,6 +279,12 @@ export class SQLiteStore {
     // a crash can lose the last transaction but never corrupts the database.
     this.db.exec('PRAGMA synchronous = NORMAL');
     this.db.exec('PRAGMA busy_timeout = 5000');
+    // Page cache ceiling (64MB, grown on demand): the SQLite default
+    // (~2MB) thrashes once the index working set (id/type/hash/session +
+    // v7 composites + vec shadows + FTS) outgrows it — measured insert
+    // throughput collapsing 929/s -> 97/s by 100k rows at the default,
+    // vs 2668/s -> 1285/s at 64MB (docs/scaling.md, WS6).
+    this.db.exec(`PRAGMA cache_size = ${DEFAULT_CACHE_SIZE_KIB}`);
 
     if (!disableNativeVector) {
       try {
