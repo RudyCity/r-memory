@@ -54,6 +54,10 @@ export function openSurfaceMemory(options: SurfaceOpenOptions = {}): RMemory {
     collectionName: options.collectionName ?? process.env.RMEM_COLLECTION ?? 'memories',
     embeddingProvider: makeSurfaceProvider(options.provider),
     embeddingFallback: process.env.RMEM_EMBED_FALLBACK === '1' || process.env.RMEM_EMBED_FALLBACK === 'hash' ? true : undefined,
+    annQuantization:
+      process.env.RMEM_ANN_QUANTIZATION === 'f16' || process.env.RMEM_ANN_QUANTIZATION === 'b1' || process.env.RMEM_ANN_QUANTIZATION === 'i8'
+        ? process.env.RMEM_ANN_QUANTIZATION
+        : undefined,
     ann: options.ann ?? (process.env.RMEM_ANN === '1' ? true : process.env.RMEM_ANN === 'auto' ? 'auto' : undefined),
   });
 }

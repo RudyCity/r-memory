@@ -24,7 +24,7 @@ Global flags: --db <path>  --collection <name>  --provider <local|siglip|openai|
 Env: RMEM_DB, RMEM_COLLECTION, RMEM_PROVIDER, RMEM_FAKE_DIMS
 
 Memory:
-  remember <content...> [--tags a,b] [--type T] [--room R] [--author A] [--pinned] [--importance N] [--entities a,b] [--category C] [--defer-embed]
+  remember <content...> [--tags a,b] [--type T] [--room R] [--author A] [--pinned] [--importance N] [--entities a,b] [--category C] [--defer-embed] [--timestamp ISO|epochms]
   recall <query...> [--limit N] [--strategy fusion|vector|fts5|hybrid|graph] [--room R] [--tags a,b] [--explain] [--min-trust N] [--entity a,b] [--category C] [--enrich]
   search <query...> [--limit N]
   list [--limit N] [--tag T] [--include-deprecated]
@@ -126,6 +126,16 @@ function flagNum(parsed: ParsedArgs, name: string): number | undefined {
   return v === undefined ? undefined : Number(v);
 }
 
+/** Ingest timestamp anchor: epoch-ms integer or any Date.parse-able date string. */
+function flagTimestamp(parsed: ParsedArgs): number | undefined {
+  const raw = flagStr(parsed, 'timestamp') ?? flagStr(parsed, 'created-at');
+  if (raw === undefined) return undefined;
+  if (/^\d+$/.test(raw)) return Number(raw);
+  const ms = Date.parse(raw);
+  if (Number.isNaN(ms)) throw new Error(`--timestamp must be epoch ms or a date string, got: ${raw}`);
+  return ms;
+}
+
 function inferDocType(path: string): 'pdf' | 'docx' | 'xlsx' | 'txt' {
   const ext = extname(path).toLowerCase();
   if (ext === '.pdf') return 'pdf';
@@ -165,6 +175,7 @@ async function main(argv: string[]): Promise<number> {
           entities: flagEntities(parsed),
           category: flagStr(parsed, 'category'),
           deferEmbed: flagBool(parsed, 'defer-embed') || undefined,
+          createdAt: flagTimestamp(parsed),
         });
         out({ id }, `remembered: ${id}`);
         return 0;

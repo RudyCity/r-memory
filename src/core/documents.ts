@@ -237,6 +237,76 @@ export function chunkTextDetailed(text: string, chunkSize = 500, chunkOverlap = 
   return out;
 }
 
+/** Source-code file extensions routed to declaration-aware chunking. */
+export const CODE_FILE_EXTENSIONS = new Set([
+  '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py', '.rs', '.go',
+  '.java', '.kt', '.scala', '.c', '.h', '.cpp', '.hpp', '.cc', '.cs',
+  '.rb', '.php', '.swift', '.m', '.mm', '.lua', '.sh', '.bash', '.zsh',
+  '.ps1', '.sql', '.vue', '.svelte',
+]);
+
+const DECLARATION_RE =
+  /^\s{0,4}(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:async\s+)?(?:function\s*\*?\s*[\w$]+|class\s+[\w$]+|interface\s+[\w$]+|type\s+[\w$]+\s*=|const\s+[\w$]+\s*=|let\s+[\w$]+\s*=|var\s+[\w$]+\s*=|enum\s+[\w$]+|def\s+\w+|fn\s+\w+|func\s+\w+|impl\b|pub\s+(?:fn|struct|enum|trait|impl|mod)\b|struct\s+\w+|trait\s+\w+|mod\s+\w+|package\s+\w+|module\s+\w+)/;
+
+/**
+ * Declaration-aware code chunking (the text-mode analogue of heading
+ * splitting): segments start at top-level function/class/def/fn/func
+ * style declarations, tiny segments merge into the previous chunk up
+ * to `chunkSize`, and oversized segments fall back to offset-window
+ * chunking. Each chunk's `heading` is its governing declaration
+ * signature (trimmed), offsets are exact into the normalized source.
+ */
+export function chunkCodeDetailed(text: string, chunkSize = 500, chunkOverlap = 100): DetailedChunk[] {
+  assertChunkParams(chunkSize, chunkOverlap);
+  const normalized = text.replace(/\r\n?/g, '\n');
+  interface Seg { heading: string | null; start: number; end: number }
+  const segments: Seg[] = [];
+  let cursor = 0;
+  let current: Seg = { heading: null, start: 0, end: normalized.length };
+  const flush = (end: number): void => {
+    current.end = end;
+    if (normalized.slice(current.start, end).trim()) segments.push(current);
+  };
+  while (cursor < normalized.length) {
+    const newlineAt = normalized.indexOf('\n', cursor);
+    const lineEnd = newlineAt >= 0 ? newlineAt : normalized.length;
+    const line = normalized.slice(cursor, lineEnd);
+    if (DECLARATION_RE.test(line)) {
+      flush(cursor);
+      current = { heading: line.trim().slice(0, 80), start: cursor, end: normalized.length };
+    }
+    if (newlineAt < 0) break;
+    cursor = newlineAt + 1;
+  }
+  flush(normalized.length);
+  if (segments.length === 0) return [];
+
+  const out: DetailedChunk[] = [];
+  for (const seg of segments) {
+    const segText = normalized.slice(seg.start, seg.end);
+    const trimmedLen = segText.trim().length;
+    const prev = out[out.length - 1];
+    if (prev && trimmedLen > 0 && trimmedLen + (prev.end - prev.start) <= chunkSize) {
+      // Merge tiny segments into the previous chunk (keeps offsets exact).
+      const merged = normalized.slice(prev.start, seg.end);
+      const leading = merged.length - merged.trimStart().length;
+      const trailing = merged.length - merged.trimEnd().length;
+      prev.text = merged.trim();
+      prev.start = prev.start + leading;
+      prev.end = seg.end - trailing;
+      continue;
+    }
+    if (trimmedLen <= chunkSize) {
+      const leading = segText.length - segText.trimStart().length;
+      const trailing = segText.length - segText.trimEnd().length;
+      out.push({ text: segText.trim(), start: seg.start + leading, end: seg.end - trailing, heading: seg.heading });
+    } else {
+      out.push(...chunkSectionDetailed(normalized, { heading: seg.heading, start: seg.start, contentStart: seg.start, end: seg.end }, chunkSize, chunkOverlap));
+    }
+  }
+  return out;
+}
+
 export interface ParentChildChunks {
   parentText: string;
   childChunks: string[];

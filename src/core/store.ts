@@ -14,6 +14,7 @@
  * cosine, tags/type join the FTS index, and chunks gain a vec0 index.
  */
 
+import { chmodSync, existsSync } from 'node:fs';
 import * as sqliteVec from 'sqlite-vec';
 import type {
   CaptureStatus,
@@ -216,9 +217,11 @@ export class SQLiteStore {
   private annRequested = false;
   private annAuto = false;
   private annAutoThreshold = 20000;
+  private annQuantization: import('./types.js').AnnQuantization = 'i8';
+  private secureFilePermissions = true;
   private dbPathStr: string;
 
-  constructor(dbPath: string, collectionName = 'memories', dimensions: number, options: { disableNativeVector?: boolean; readOnly?: boolean; ann?: boolean | 'auto'; annAutoThreshold?: number } = {}) {
+  constructor(dbPath: string, collectionName = 'memories', dimensions: number, options: { disableNativeVector?: boolean; readOnly?: boolean; ann?: boolean | 'auto'; annAutoThreshold?: number; annQuantization?: import('./types.js').AnnQuantization; secureFilePermissions?: boolean } = {}) {
     validateIdentifier(collectionName, 'collection name');
     if (!Number.isSafeInteger(dimensions) || dimensions < 1 || dimensions > 8192) {
       throw new RangeError('Embedding dimensions must be an integer between 1 and 8192');
@@ -229,6 +232,8 @@ export class SQLiteStore {
     this.annRequested = options.ann === true;
     this.annAuto = options.ann === 'auto';
     this.annAutoThreshold = options.annAutoThreshold ?? 20000;
+    this.annQuantization = options.annQuantization ?? 'i8';
+    this.secureFilePermissions = options.secureFilePermissions !== false;
     this.dbPathStr = dbPath;
     this.t = buildStoreTables(collectionName);
     try {
@@ -398,6 +403,7 @@ export class SQLiteStore {
     ensureColumn(this.db, t.chunks, 'char_start', 'INTEGER');
     ensureColumn(this.db, t.chunks, 'char_end', 'INTEGER');
     ensureColumn(this.db, t.observations, 'redacted_kinds', "TEXT NOT NULL DEFAULT '[]'");
+    ensureColumn(this.db, t.timeline, 'chain_hash', 'TEXT');
     ensureColumn(this.db, t.documents, 'parent_id', 'TEXT');
     ensureColumn(this.db, t.documents, 'sort_order', 'INTEGER NOT NULL DEFAULT 0');
     ensureColumn(this.db, t.skills, 'usage_count', 'INTEGER NOT NULL DEFAULT 0');
@@ -503,6 +509,33 @@ export class SQLiteStore {
     // recreated here - idx_..._dep_created covers it by prefix.
     createScaleIndexes(this.db, this.t);
     this.initAnn();
+    this.hardenFilePermissions();
+  }
+
+  /**
+   * Best-effort owner-only permissions (0600) on the database file and
+   * its WAL/ANN sidecars. Silent no-op on platforms or filesystems
+   * where chmod is unsupported (e.g. Windows ACLs); never fails open.
+   */
+  private hardenFilePermissions(): void {
+    if (this.readOnly || !this.secureFilePermissions) return;
+    const path = this.dbPathStr;
+    if (!path || path === ':memory:') return;
+    const candidates = [
+      path,
+      `${path}-wal`,
+      `${path}-shm`,
+      `${path}-journal`,
+      `${path}.${this.collection}.usearch`,
+      `${path}.${this.collection}.usearch.meta.json`,
+    ];
+    for (const candidate of candidates) {
+      try {
+        if (existsSync(candidate)) chmodSync(candidate, 0o600);
+      } catch {
+        /* best-effort hardening only */
+      }
+    }
   }
 
   /** Loads or rebuilds the optional HNSW index from embedding BLOBs (no-op unless ANN was requested). */
@@ -518,6 +551,7 @@ export class SQLiteStore {
       expectedCount: expected,
       readOnly: this.readOnly,
       dataVersion: () => this.dataVersion(),
+      quantization: this.annQuantization,
       loadAll: () => this.annLoadAllRows(),
     });
     this.annRef.current = this.annIndex;
@@ -1067,8 +1101,8 @@ export class SQLiteStore {
     return this.audit.listAllTimeline(limit);
   }
 
-  insertTimelineRow(memoryId: string, type: string, metadata: Record<string, unknown>, createdAt: number): void {
-    this.audit.insertTimelineRow(memoryId, type, metadata, createdAt);
+  insertTimelineRow(memoryId: string, type: string, metadata: Record<string, unknown>, createdAt: number, chainHash: string | null = null): void {
+    this.audit.insertTimelineRow(memoryId, type, metadata, createdAt, chainHash);
   }
 
   insertTombstoneRow(tombstone: Tombstone): void {

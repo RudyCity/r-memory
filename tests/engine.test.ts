@@ -455,6 +455,56 @@ describe('consolidate', () => {
       { provider: hashProvider(64) },
     );
   }, 30_000);
+
+  it('dryRun reports planned merges without deleting or writing anything', async () => {
+    await withEngine(
+      async ({ mem }) => {
+        for (let i = 0; i < 5; i++) {
+          await mem.remember({ id: `dry-${i}-a`, content: `dry pair ${i} alpha`, embedding: unitVector(i, 16) });
+          await mem.remember({ id: `dry-${i}-b`, content: `dry pair ${i} beta`, embedding: unitVector(i, 16) });
+        }
+        const before = mem.count();
+        let summarizerCalls = 0;
+        const result = await mem.consolidate(
+          async (texts) => {
+            summarizerCalls += 1;
+            return `summary of ${texts.length}`;
+          },
+          { dryRun: true },
+        );
+        expect(result.dryRun).toBe(true);
+        expect(result.clustersMerged).toBeGreaterThanOrEqual(1);
+        expect(result.memoriesRemoved).toBeGreaterThanOrEqual(10);
+        expect(result.memoriesAdded).toBe(0);
+        expect(result.plannedClusters?.length).toBe(result.clustersMerged);
+        // Nothing was written or deleted.
+        expect(summarizerCalls).toBe(0);
+        expect(mem.count()).toBe(before);
+        expect(mem.get('dry-0-a')).not.toBeNull();
+        expect(mem.timeline('dry-0-a').some((e) => e.type === 'consolidated')).toBe(false);
+      },
+      { provider: fixedQueryProvider(unitVector(0, 16)) },
+    );
+  });
+
+  it('a real run still consolidates after a dry run', async () => {
+    await withEngine(
+      async ({ mem }) => {
+        for (let i = 0; i < 3; i++) {
+          await mem.remember({ id: `seq-${i}-a`, content: `seq pair ${i} alpha`, embedding: unitVector(i, 16) });
+          await mem.remember({ id: `seq-${i}-b`, content: `seq pair ${i} beta`, embedding: unitVector(i, 16) });
+        }
+        const preview = await mem.consolidate(async () => 'preview', { dryRun: true });
+        expect(preview.dryRun).toBe(true);
+        expect(mem.count()).toBe(6);
+        const real = await mem.consolidate(async (texts) => `merged ${texts.length}`);
+        expect(real.dryRun).toBeUndefined();
+        expect(real.memoriesRemoved).toBeGreaterThanOrEqual(6);
+        expect(mem.count()).toBeLessThan(6);
+      },
+      { provider: fixedQueryProvider(unitVector(0, 16)) },
+    );
+  });
 });
 
 describe('maintenance: dream, orphans, prune', () => {

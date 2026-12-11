@@ -73,6 +73,23 @@ export function sourceHashFor(parts: {
   return createHash('sha256').update(canonical).digest('hex');
 }
 
+/**
+ * One link of the per-memory timeline hash chain:
+ * sha256(prevHash | memoryId | type | metadataJson | createdAt).
+ * Legacy rows (pre-chain) have a null stored hash and count as ''.
+ */
+export function timelineChainHash(
+  prevHash: string | null,
+  memoryId: string,
+  type: string,
+  metadataJson: string,
+  createdAt: number,
+): string {
+  return createHash('sha256')
+    .update(`${prevHash ?? ''}|${memoryId}|${type}|${metadataJson}|${createdAt}`)
+    .digest('hex');
+}
+
 /** `[[target]]` wikilink references inside memory content (deduplicated, in order). */
 export function parseWikilinks(content: string): string[] {
   const seen = new Set<string>();
