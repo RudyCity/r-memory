@@ -1,11 +1,12 @@
 # Scaling r-memory toward 1M+ memories: design notes & evidence
 
-Status: **Workstreams 1–5 implemented** (this document records the baseline,
+Status: **Workstreams 1–6 implemented** (this document records the baseline,
 the decisions, and measured before/after numbers). Workstream 4 landed
-concurrently in v3.5. Workstream 6 is partially addressed (quantized
-shadow storage; tuning still open). Nothing in this pass changes the
-public API contract: all new surface is additive, and schema v6 → v7 →
-v8 is a lossless in-place migration chain.
+concurrently in v3.5. Remaining open items are the 1M bench gate run
+numbers, real-embedding quantized-recall evaluation before any default
+flip, an edge iterator for dream phases, and hot/cold tiering. Nothing in
+this pass changes the public API contract: all new surface is additive,
+and schema v6 → v7 → v8 is a lossless in-place migration chain.
 
 Methodology for every number below: `scripts/bench.mjs` (deterministic
 fake embedder, 384-dim hash vectors, no model inference counted anywhere).
@@ -198,16 +199,28 @@ prefiltering, LSH/MinHash) for the pairwise phases is future work —
 ## Workstream 6 — storage & tuning notes
 
 - Size: ~4.1 KB/memory @384d float32 (BLOB 1.5 KB + vec0 copy 1.5 KB +
-  content/metadata/indexes). Dual storage is the price of rebuildable
-  vec indexes; quantized-at-rest embeddings (WS3 step 1) would roughly
-  halve it. Hot/cold tiering (deprecated rows keep BLOBs today) is future
-  work — the partial indexes already keep cold rows out of hot paths.
-- Pragmas today: WAL, `synchronous=NORMAL`, `busy_timeout=5000`. No
-  measured case yet for changing `page_size`/`mmap_size`/`cache_size`;
-  any change needs before/after bench rows in the table above.
+  content/metadata/indexes; the int8 shadow adds ~0.4 KB). Dual storage
+  is the price of rebuildable vec indexes; quantized-at-rest primaries
+  would roughly halve it but rescoring needs the float BLOBs, which stay
+  the source of truth. Hot/cold tiering (deprecated rows keep BLOBs
+  today) is future work — the partial indexes already keep cold rows out
+  of hot paths.
+- **Page-cache cliff (fixed)**: with SQLite's default ~2MB cache, bulk
+  insert throughput collapsed superlinearly — measured per-10k-chunk
+  rates decayed 929/s → 97/s by 100k rows (and the first 1M bench run
+  stalled at ~120/s around 230k rows). The working set (id/type/hash/
+  session indexes + v7 composites + vec/vecq shadows + FTS) thrashes a
+  2MB cache; intermediate sizes only move the cliff (16MB cliffs at
+  ~30k rows, 32MB at ~50k; `mmap_size` does not fix the write-side
+  cliff). Default is now `cache_size = -64000` (64MB ceiling/connection,
+  grown on demand so small DBs are unaffected): re-measured curve
+  2164/s → 1529/s at 100k with no cliff.
+- Pragmas today: WAL, `synchronous=NORMAL`, `busy_timeout=5000`,
+  `cache_size=-64000`. `page_size`/`mmap_size` changes remain unmeasured
+  and unchanged.
 - `stats()` exposes counts incl. deprecated/tags/edges/rooms/documents;
   DB/index byte sizes per collection are a worthwhile addition alongside
-  the WS5 migration (not done here).
+  a future maintenance pass (not done here).
 
 ## Workstream 7 — gates
 
