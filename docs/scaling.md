@@ -1,12 +1,14 @@
 # Scaling r-memory toward 1M+ memories: design notes & evidence
 
-Status: **Workstreams 1–6 implemented** (this document records the baseline,
-the decisions, and measured before/after numbers). Workstream 4 landed
-concurrently in v3.5. Remaining open items are the 1M bench gate run
-numbers, real-embedding quantized-recall evaluation before any default
-flip, an edge iterator for dream phases, and hot/cold tiering. Nothing in
-this pass changes the public API contract: all new surface is additive,
-and schema v6 → v7 → v8 is a lossless in-place migration chain.
+Status: **Workstreams 1–6 implemented; 1M bench gate run** (this document
+records the baseline, the decisions, and measured before/after numbers).
+Workstream 4 landed concurrently in v3.5. Remaining open items vs the
+SLO table: vector recall at 1M (both modes), deep-offset/cursor page
+latency at extreme depth, insert throughput at extreme depth,
+real-embedding quantized-recall evaluation before any default flip, an
+edge iterator for dream phases, and hot/cold tiering. Nothing in this
+pass changes the public API contract: all new surface is additive, and
+schema v6 → v7 → v8 is a lossless in-place migration chain.
 
 Methodology for every number below: `scripts/bench.mjs` (deterministic
 fake embedder, 384-dim hash vectors, no model inference counted anywhere).
@@ -153,6 +155,17 @@ truth for rescoring); its payoff is candidate-scan bytes/time, not
 storage. Still future: partition-scoped candidate caps, `deadlineMs`
 budgets, per-leg `explain` output.
 
+Measured speed (bench harness, limit 5): quantized vs exact vector
+recall = 199 ms vs 246 ms avg @100k (1.24×) and 1,940 ms vs 2,469 ms
+@1M (1.27×; hybrid recall 2,824 ms). The int8 scan is still a linear
+brute-force pass over the shadow table — quantization shrinks bytes
+scanned 4× but vec0's per-row distance work does not shrink
+proportionally, and there is no IVF/HNSW in sqlite-vec 0.1.9 to prune
+candidates. Quantized mode therefore does **not** meet the 300 ms SLO
+at 1M; it is a modest constant-factor win with exact rescoring, and
+the remaining levers are partitioning (room-scoped scans) and an
+approximate index when the extension grows one.
+
 ## Workstream 4 — write path (landed in v3.5, `c1e88d7`)
 
 Batch-aware auto-linking: `remember({ autoLink })` /
@@ -228,14 +241,38 @@ prefiltering, LSH/MinHash) for the pairwise phases is future work —
   (pagination/streaming equivalence, v6→v7→v8 fixture migration incl.
   read-only open of a v6 file and newer-schema refusal, quantized
   recall@10 gate, consolidate abort/checkpoint/resume equivalence).
-- The 1M bench gate is **prepared but not yet run**: the harness accepts
-  it directly (`node scripts/bench.mjs 1000000`), but at ~4 GB corpus and
-  multi-minute inserts it was not executed in this pass. Treat the 100k
-  numbers above (plus the linear vector projection) as the evidence
-  until that run exists; do not quote 1M support without it.
+- **1M bench gate: run** (`node scripts/bench.mjs 1000000`, schema v8,
+  64MB cache default; the first attempt with the old ~2MB cache stalled
+  at ~120 inserts/s around 230k rows — see WS6). Measured at 1M:
+  DB 4,328 MB (4,539 B/memory), RSS 288 MB.
+
+  | Operation @1M | Measured | SLO | Verdict |
+  |---|---:|---:|---|
+  | `list` page1000 @0 | 21 ms p95 | <50 ms | ✅ |
+  | `list` page1000 @100k | 33 ms p95 | <50 ms | ✅ |
+  | `list` page1000 @500k (offset) | 80 ms p95 | <50 ms | ❌ (offset scan grows with depth) |
+  | `listPage` cursor @~800k | 111 ms p95 | <50 ms | ❌ (flat-ish but above target; fetched with content+tags) |
+  | `count(all)` | 48 ms p95 | <50 ms | ✅ (borderline) |
+  | `count(type)` | 14 ms p95 | <50 ms | ✅ |
+  | `recall` exact (limit 5) | 2,824 ms avg | <300 ms | ❌ (linear scan, as projected) |
+  | `recall` quantized (limit 5) | 1,940 ms avg | <300 ms | ❌ (only ~1.4× faster; still a linear scan) |
+  | `remember` single | 2,488 ms p95 | <100 ms | ❌ (per-item exact neighbour scan at 1M) |
+  | `rememberMany` 1000 (batch mode) | 89.6 s | measured | at-depth insert cost dominates |
+  | Bulk insert (avg over 1M) | 60/s | — | ❌ cliff returns at extreme depth (see WS6) |
+
+  Reading: list/count SLOs hold for shallow-to-mid depths and miss only
+  at extreme depth; the 100k run on the same code (list@0 19 ms,
+  cursor@80k 27 ms, insert 1,706/s, `rememberMany` 5.9 s vs 297 s
+  baseline) shows the practical envelope. Vector recall at 1M does not
+  meet SLO in either mode — int8 candidates are still a brute-force
+  scan (vec0 0.1.9 has no IVF/HNSW); partitioning by room/collection or
+  an approximate index are the remaining levers, gated on recall@k.
+  Insert throughput at depth remains cache-bound: even 64MB eventually
+  cliffs against a 4.3GB working set (next lever: larger cache and/or
+  fewer maintained indexes per row — measured, not guessed).
 - Regression budget: no core operation may regress >20% without written
-  justification. Recorded exceptions in this pass: bulk insert −33%
-  (three indexes maintained per row; buys 64× list / 100× count-type),
+  justification. Recorded exceptions in this pass: bulk insert −33% at
+  10k (three indexes maintained per row; buys 64× list / 100× count-type),
   `count(all)` within noise of the same covering-index class.
 
 ## Compatibility & migration
