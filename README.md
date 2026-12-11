@@ -16,6 +16,10 @@ retrieval path.
 npm install r-memory
 # or
 bun add r-memory
+# or the installer script (latest GitHub release, SHA-256 verified when published)
+curl -fsSL https://raw.githubusercontent.com/RudyCity/r-memory/main/install.sh | sh
+# or Docker (HTTP/MCP server on 127.0.0.1:8767, data in a volume)
+docker run -d -p 127.0.0.1:8767:8767 -v r-memory-data:/data r-memory
 ```
 
 Runtime notes:
@@ -234,7 +238,17 @@ The HTTP server also speaks **MCP Streamable HTTP** (`POST /mcp`, JSON-RPC
 bearer token that may only read (write routes return 403; MCP write tools
 are filtered out). On loopback binds, non-loopback `Host` headers are
 rejected (DNS-rebinding guard), and write routes reject unknown fields.
-See `docs/http-tls.md` for putting TLS in front of it.
+Set `RMEM_SCHEDULER=1` to run background capture-extraction, lifecycle,
+and dream timers in the server process. See `docs/http-tls.md` for
+putting TLS in front of it.
+
+Agent helpers: `r-memory onboard` wires every detected agent config
+(Claude Code, Cursor, Codex), `r-memory connect <agent>` /
+`disconnect <agent>` manage a single entry, `r-memory view` serves a
+token-guarded read-only browser viewer on loopback, and
+`r-memory upgrade` checks the latest GitHub release (`--apply` installs
+it via your package manager). Release tarballs are published with
+`SHA256SUMS.txt` signed via cosign (Sigstore keyless).
 
 MCP read tools wrap stored text in `<r-memory-stored-data>` fences (disable
 with `RMEM_MCP_FENCE=0`); `RMEM_MCP_READONLY=1` refuses write tools.
@@ -387,11 +401,12 @@ of the same normalized value is refused with `RejectedValueError` until
 
 ```bash
 bun run build           # tsc → dist/
-bun test                # 227 tests (bun:test, no model downloads)
+bun test                # 250 tests (bun:test, no model downloads)
 bun run test:node       # Node + better-sqlite3 smoke over dist/
 bun run bench           # latency/throughput harness (fake embedder, counts 100,1000,10000)
 bun run eval:quality    # paraphrase recall@1/@5 with the real local model (52 planted pairs)
 bun run eval:longmemeval # LongMemEval-S retrieval harness (see benchmarks/longmemeval/)
+bun run eval:locomo     # LoCoMo evidence-retrieval harness (see benchmarks/locomo/)
 RMEM_REAL_MODEL=1 bun run smoke:model   # opt-in real local model round-trips (text + SigLIP)
 bun run example         # text + multimodal demo (downloads models on first run)
 bun run example:document

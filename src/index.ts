@@ -32,6 +32,8 @@ export {
 export { OpenAIEmbeddingProvider } from './embeddings/openai.js';
 export type { OpenAIEmbeddingConfig } from './embeddings/openai.js';
 export { CachedEmbeddingProvider } from './embeddings/cached.js';
+export { FallbackEmbeddingProvider, HashEmbeddingProvider } from './embeddings/fallback.js';
+export type { FallbackEmbeddingOptions } from './embeddings/fallback.js';
 export { FakeHashEmbeddingProvider, makeSurfaceProvider, openSurfaceMemory } from './surfaces/provider.js';
 export type { CachedEmbeddingOptions } from './embeddings/cached.js';
 

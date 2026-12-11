@@ -22,7 +22,11 @@ interface Pretrained<T> {
   from_pretrained(model: string, options?: { device: string; dtype: string }): Promise<T>;
 }
 interface TransformersModule {
-  pipeline(task: 'feature-extraction', model: string, options: { device: string; dtype: string }): Promise<FeatureExtractor>;
+  pipeline(
+    task: 'feature-extraction',
+    model: string,
+    options: { device: string; dtype: string; session_options?: Record<string, unknown> },
+  ): Promise<FeatureExtractor>;
   AutoTokenizer: Pretrained<TokenizerFn>;
   AutoProcessor: Pretrained<ProcessorFn>;
   SiglipModel: Pretrained<SiglipModelFn>;
@@ -56,12 +60,19 @@ export class LocalTextEmbeddingProvider implements EmbeddingProvider {
   private modelName: string;
   private device: string;
   private dtype: string;
+  private threads?: number;
   private extractorPromise: Promise<FeatureExtractor> | null = null;
 
   constructor(config: LocalEmbeddingConfig = {}) {
     this.modelName = config.modelName || 'onnx-community/embeddinggemma-300m-ONNX';
     this.device = config.device || 'cpu';
     this.dtype = config.dtype || 'q4';
+    if (config.threads !== undefined) {
+      if (!Number.isSafeInteger(config.threads) || config.threads < 1) {
+        throw new RangeError('threads must be a positive integer');
+      }
+      this.threads = config.threads;
+    }
     this.dimensions = config.dimensions ?? 768;
     if (!Number.isSafeInteger(this.dimensions) || this.dimensions < 1) {
       throw new RangeError('dimensions must be a positive integer');
@@ -77,6 +88,9 @@ export class LocalTextEmbeddingProvider implements EmbeddingProvider {
         return pipeline('feature-extraction', this.modelName, {
           device: this.device,
           dtype: this.dtype,
+          ...(this.threads !== undefined
+            ? { session_options: { intraOpNumThreads: this.threads, interOpNumThreads: 1 } }
+            : {}),
         });
       })();
       // A failed load must not poison later calls.

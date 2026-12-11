@@ -7,6 +7,7 @@
 import type { TimelineEvent, Tombstone } from './types.js';
 import type { PreparedStatement, SqliteDriver } from '../database/driver.js';
 import type { StoreTables } from './store-schema.js';
+import { timelineChainHash } from './store-support.js';
 
 export class AuditStore {
   private stmts = new Map<string, PreparedStatement>();
@@ -80,41 +81,73 @@ export class AuditStore {
   // ------------------------------------------------------------------ timeline
 
   appendTimeline(memoryId: string, type: string, metadata: Record<string, unknown> = {}): void {
-    this.stmt(`INSERT INTO ${this.t.timeline} (memory_id, type, metadata, created_at) VALUES (?, ?, ?, ?)`).run(
-      memoryId,
-      type,
-      JSON.stringify(metadata),
-      Date.now(),
-    );
+    const createdAt = Date.now();
+    const metadataJson = JSON.stringify(metadata);
+    let prevHash: string | null = null;
+    try {
+      prevHash =
+        this.stmt(`SELECT chain_hash FROM ${this.t.timeline} WHERE memory_id = ? ORDER BY seq DESC LIMIT 1`).get<{
+          chain_hash: string | null;
+        }>(memoryId)?.chain_hash ?? null;
+    } catch {
+      prevHash = null;
+    }
+    const chainHash = timelineChainHash(prevHash, memoryId, type, metadataJson, createdAt);
+    try {
+      this.stmt(`INSERT INTO ${this.t.timeline} (memory_id, type, metadata, created_at, chain_hash) VALUES (?, ?, ?, ?, ?)`).run(
+        memoryId,
+        type,
+        metadataJson,
+        createdAt,
+        chainHash,
+      );
+    } catch {
+      this.stmt(`INSERT INTO ${this.t.timeline} (memory_id, type, metadata, created_at) VALUES (?, ?, ?, ?)`).run(
+        memoryId,
+        type,
+        metadataJson,
+        createdAt,
+      );
+    }
   }
 
   listTimeline(memoryId: string, limit = 50): TimelineEvent[] {
     this.requireLimit(limit);
     return this.stmt(
-      `SELECT seq, memory_id, type, metadata, created_at FROM ${this.t.timeline} WHERE memory_id = ? ORDER BY seq DESC LIMIT ?`,
+      `SELECT seq, memory_id, type, metadata, created_at, chain_hash FROM ${this.t.timeline} WHERE memory_id = ? ORDER BY seq DESC LIMIT ?`,
     )
-      .all<{ seq: number; memory_id: string; type: string; metadata: string; created_at: number }>(memoryId, limit)
-      .map((r) => ({ id: r.seq, memoryId: r.memory_id, type: r.type, metadata: JSON.parse(r.metadata) as Record<string, unknown>, createdAt: r.created_at }));
+      .all<{ seq: number; memory_id: string; type: string; metadata: string; created_at: number; chain_hash: string | null }>(memoryId, limit)
+      .map((r) => ({ id: r.seq, memoryId: r.memory_id, type: r.type, metadata: JSON.parse(r.metadata) as Record<string, unknown>, createdAt: r.created_at, chainHash: r.chain_hash ?? null }));
   }
 
   /** All timeline events across memories, oldest first (full-export path). */
   listAllTimeline(limit: number): TimelineEvent[] {
     this.requireLimit(limit);
     return this.stmt(
-      `SELECT seq, memory_id, type, metadata, created_at FROM ${this.t.timeline} ORDER BY seq ASC LIMIT ?`,
+      `SELECT seq, memory_id, type, metadata, created_at, chain_hash FROM ${this.t.timeline} ORDER BY seq ASC LIMIT ?`,
     )
-      .all<{ seq: number; memory_id: string; type: string; metadata: string; created_at: number }>(limit)
-      .map((r) => ({ id: r.seq, memoryId: r.memory_id, type: r.type, metadata: JSON.parse(r.metadata) as Record<string, unknown>, createdAt: r.created_at }));
+      .all<{ seq: number; memory_id: string; type: string; metadata: string; created_at: number; chain_hash: string | null }>(limit)
+      .map((r) => ({ id: r.seq, memoryId: r.memory_id, type: r.type, metadata: JSON.parse(r.metadata) as Record<string, unknown>, createdAt: r.created_at, chainHash: r.chain_hash ?? null }));
   }
 
   /** Inserts a timeline row preserving its original timestamp (import path). */
-  insertTimelineRow(memoryId: string, type: string, metadata: Record<string, unknown>, createdAt: number): void {
-    this.stmt(`INSERT INTO ${this.t.timeline} (memory_id, type, metadata, created_at) VALUES (?, ?, ?, ?)`).run(
-      memoryId,
-      type,
-      JSON.stringify(metadata),
-      createdAt,
-    );
+  insertTimelineRow(memoryId: string, type: string, metadata: Record<string, unknown>, createdAt: number, chainHash: string | null = null): void {
+    try {
+      this.stmt(`INSERT INTO ${this.t.timeline} (memory_id, type, metadata, created_at, chain_hash) VALUES (?, ?, ?, ?, ?)`).run(
+        memoryId,
+        type,
+        JSON.stringify(metadata),
+        createdAt,
+        chainHash,
+      );
+    } catch {
+      this.stmt(`INSERT INTO ${this.t.timeline} (memory_id, type, metadata, created_at) VALUES (?, ?, ?, ?)`).run(
+        memoryId,
+        type,
+        JSON.stringify(metadata),
+        createdAt,
+      );
+    }
   }
 
   /** Inserts a tombstone preserving its original timestamp (import path). */

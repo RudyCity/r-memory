@@ -28,6 +28,13 @@ export type AuthorType = 'human' | 'agent';
 /** Provenance trust tier derived from `trustScore` (see `trustScoreFor`). */
 export type TrustTier = 'high' | 'medium' | 'low';
 
+/**
+ * ANN index vector quantization: `i8` (default, balanced), `f16`
+ * (half-float, higher fidelity/larger), `b1` (binary 1-bit, smallest
+ * index, lowest candidate fidelity — rescoring keeps distances exact).
+ */
+export type AnnQuantization = 'i8' | 'f16' | 'b1';
+
 /** Recall ranking strategy. `fusion` (the default) fuses vector and hybrid rankings. */
 export type RecallStrategy = 'fusion' | 'vector' | 'fts5' | 'hybrid' | 'graph';
 
@@ -211,6 +218,13 @@ export interface RMemoryConfig {
    * repeated texts across processes are never re-embedded.
    */
   embeddingCachePath?: string;
+  /**
+   * Graceful embed degradation: `true` wraps the provider with a
+   * deterministic hash fallback (same dimensions) so a failing local
+   * model degrades instead of failing writes/queries; or pass an
+   * explicit fallback provider (dimensions must match).
+   */
+  embeddingFallback?: boolean | EmbeddingProvider;
   /** Bounds for the persistent embedding cache (oldest-first eviction + TTL). */
   embeddingCache?: { maxEntries?: number; ttlMs?: number };
   /**
@@ -227,6 +241,10 @@ export interface RMemoryConfig {
   ann?: boolean | 'auto';
   /** Row threshold for `ann: 'auto'` (default: 20000 embedded memories). */
   annAutoThreshold?: number;
+  /** ANN vector quantization (default: `i8`). Ignored when ANN is off. */
+  annQuantization?: AnnQuantization;
+  /** Owner-only (0600) permissions on database/sidecar files, best-effort (default: true). */
+  secureFilePermissions?: boolean;
   /**
    * Capture-queue backpressure: when set, `capture()` throws once
    * pending+extracting observations reach this cap (duplicate turns are
@@ -247,7 +265,11 @@ export interface RMemoryConfig {
 /** Input for `remember()`. Omitted fields get typed defaults (type is inferred). */
 export interface RememberInput {
   id?: string;
-  content: string;
+  /**
+   * Memory text, or a structured JSON value (plain object/array) stored
+   * as its JSON serialization with `metadata._contentType = 'json'`.
+   */
+  content: string | Record<string, unknown> | unknown[];
   image?: string | Buffer | Uint8Array;
   /** Pre-computed embedding; bypasses the provider (image is then ignored). */
   embedding?: number[];
@@ -476,7 +498,7 @@ export interface SearchOptions {
 
 /** Partial update payload for `update()`. Only provided fields change. */
 export interface UpdateInput {
-  content?: string;
+  content?: string | Record<string, unknown> | unknown[];
   tags?: string[];
   metadata?: Record<string, unknown>;
   memoryType?: MemoryType;
@@ -512,6 +534,8 @@ export interface ProvenanceReport {
   hashMatches: boolean;
   /** Wikilink references parsed/resolved from the memory content. */
   wikilinks: WikilinkRef[];
+  /** True when every non-null timeline hash-chain link recomputes correctly, oldest first. */
+  timelineHashChainValid: boolean;
   /** Audit-trail events for the memory, oldest first. */
   timeline: TimelineEvent[];
   /** Typed graph edges touching the memory. */
@@ -641,6 +665,8 @@ export interface TimelineEvent {
   type: string;
   metadata: Record<string, unknown>;
   createdAt: number;
+  /** Hash-chain link over (prevHash, memoryId, type, metadata, createdAt); null on legacy rows. */
+  chainHash?: string | null;
 }
 
 /** A hashed tombstone of a value forgotten as wrong; every write of that value is refused. */
@@ -714,6 +740,12 @@ export interface LocalEmbeddingConfig {
   dtype?: 'fp32' | 'fp16' | 'q8' | 'q4';
   /** Embedding size of the chosen model (defaults: 768 text / 768 image). */
   dimensions?: number;
+  /**
+   * ONNX intra-op thread count for the inference session. Unset uses
+   * the runtime default (all cores). Useful when running several
+   * embedder processes on one machine.
+   */
+  threads?: number;
 }
 
 export interface ConsolidateOptions {
@@ -734,6 +766,30 @@ export interface ConsolidateOptions {
   checkpointJob?: string;
   /** Start after the stored checkpoint for `checkpointJob` instead of from the beginning. */
   resume?: boolean;
+  /**
+   * Preview only: compute clusters and report what would be merged, without
+   * writing summaries, edges or timeline entries, and without deleting sources.
+   * Nothing is persisted, including resumable checkpoints.
+   */
+  dryRun?: boolean;
+  /**
+   * Provenance trust policy: memories with `trustScore` below this floor
+   * are never merged or deleted (they are skipped as seeds and excluded
+   * from clusters).
+   */
+  minTrust?: number;
+  /**
+   * Per-pair control: a neighbour joins a cluster only when this returns
+   * true for (seed, candidate). Throwing counts as a veto.
+   */
+  decidePair?: (seed: Memory, candidate: Memory) => boolean;
+  /**
+   * Segment-aware summarizer input: members longer than this many
+   * characters are split into sentence segments (<= segmentChars each)
+   * before being handed to the summarizer. Membership/deletion
+   * semantics are unchanged.
+   */
+  segmentChars?: number;
 }
 
 export interface ConsolidateProgress {
@@ -748,6 +804,10 @@ export interface ConsolidateResult {
   clustersMerged: number;
   memoriesRemoved: number;
   memoriesAdded: number;
+  /** True when this was a dry run: counters describe what would have happened. */
+  dryRun?: boolean;
+  /** Dry-run only: the member ids that would have been merged, one entry per cluster. */
+  plannedClusters?: Array<{ memberIds: string[] }>;
 }
 
 export interface DreamPhaseResult {

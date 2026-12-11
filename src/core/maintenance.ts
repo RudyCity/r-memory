@@ -129,6 +129,8 @@ function assertLimit(limit: number): void {
    */
   export async function consolidateMemories(deps: EngineDeps, summarizer: (texts: string[]) => Promise<string>, options: ConsolidateOptions = {}): Promise<ConsolidateResult> {
     const result: ConsolidateResult = { clustersMerged: 0, memoriesRemoved: 0, memoriesAdded: 0 };
+    const dryRun = options.dryRun === true;
+    const plannedClusters: Array<{ memberIds: string[] }> = [];
     const threshold = options.threshold ?? 0.15;
     if (!Number.isFinite(threshold) || threshold < 0) throw new RangeError('threshold must be a finite number >= 0');
     const maxNeighbors = options.maxNeighbors ?? 30;
@@ -136,9 +138,68 @@ function assertLimit(limit: number): void {
     const batchSize = options.batchSize ?? 500;
     assertLimit(batchSize);
     const onError = options.onError ?? ((error: unknown) => console.error('Error consolidating cluster:', error));
+    const minTrust = options.minTrust;
+    if (minTrust !== undefined && (typeof minTrust !== 'number' || Number.isNaN(minTrust) || minTrust < 0 || minTrust > 1)) {
+      throw new RangeError('minTrust must be a number in [0, 1]');
+    }
+    const segmentChars = options.segmentChars;
+    if (segmentChars !== undefined && (!Number.isSafeInteger(segmentChars) || segmentChars < 100)) {
+      throw new RangeError('segmentChars must be an integer >= 100');
+    }
+    const pairAllowed = (seed: Memory, candidate: Memory): boolean => {
+      if (options.decidePair === undefined) return true;
+      try {
+        return options.decidePair(seed, candidate) !== false;
+      } catch {
+        return false;
+      }
+    };
+    const segmentTexts = (content: string): string[] => {
+      if (segmentChars === undefined || content.length <= segmentChars) return [content];
+      const cap = segmentChars;
+      const wrapWords = (text: string): string[] => {
+        const pieces: string[] = [];
+        let current = '';
+        for (const word of text.split(/\s+/).filter((w) => w.length > 0)) {
+          if (word.length > cap) {
+            if (current) pieces.push(current);
+            for (let i = 0; i < word.length; i += cap) pieces.push(word.slice(i, i + cap));
+            current = '';
+          } else if (current && current.length + 1 + word.length > cap) {
+            pieces.push(current);
+            current = word;
+          } else {
+            current = current ? `${current} ${word}` : word;
+          }
+        }
+        if (current) pieces.push(current);
+        return pieces;
+      };
+      const sentences = content.split(/(?<=[.!?])\s+/).map((s) => s.trim()).filter((s) => s.length > 0);
+      const out: string[] = [];
+      let current = '';
+      const flush = (): void => {
+        if (current) out.push(current);
+        current = '';
+      };
+      for (const sentence of sentences) {
+        if (sentence.length > cap) {
+          flush();
+          out.push(...wrapWords(sentence));
+        } else if (current && current.length + 1 + sentence.length > cap) {
+          flush();
+          current = sentence;
+        } else {
+          current = current ? `${current} ${sentence}` : sentence;
+        }
+      }
+      flush();
+      return out.length > 0 ? out : [content];
+    };
     const jobName = options.checkpointJob;
     const persistCheckpoint = (rowid: number) => {
-      if (jobName !== undefined) deps.store.setMaintenanceCheckpoint(jobName, rowid);
+      // A dry run must not persist anything, including resumable checkpoints.
+      if (jobName !== undefined && !dryRun) deps.store.setMaintenanceCheckpoint(jobName, rowid);
     };
 
     const scope = options.filter ? { filter: options.filter } : {};
@@ -192,6 +253,11 @@ function assertLimit(limit: number): void {
           lastCompletedRowid = rowid;
           continue;
         }
+        if (minTrust !== undefined && memory.trustScore < minTrust) {
+          visited.add(memory.id);
+          lastCompletedRowid = rowid;
+          continue;
+        }
         const seedVector = normalizeVector(memory.embedding);
 
         const cluster: Array<{ memory: Memory; distance: number }> = [{ memory, distance: 0 }];
@@ -206,7 +272,10 @@ function assertLimit(limit: number): void {
               skippedHits++;
               continue;
             }
-            if (hit.distance <= threshold) cluster.push({ memory: hit.memory, distance: hit.distance });
+            if (minTrust !== undefined && hit.memory.trustScore < minTrust) continue;
+            if (hit.distance <= threshold && pairAllowed(memory, hit.memory)) {
+              cluster.push({ memory: hit.memory, distance: hit.distance });
+            }
           }
         } catch (error) {
           queryFailed = true;
@@ -226,8 +295,18 @@ function assertLimit(limit: number): void {
         }
 
         const clusterMemories = limited.map((m) => m.memory);
+        if (dryRun) {
+          // Report the cluster without calling the summarizer or touching the store.
+          for (const member of clusterMemories) visited.add(member.id);
+          result.clustersMerged += 1;
+          result.memoriesRemoved += clusterMemories.length;
+          plannedClusters.push({ memberIds: clusterMemories.map((m) => m.id) });
+          lastCompletedRowid = rowid;
+          continue;
+        }
         try {
-          const summary = await summarizer(clusterMemories.map((m) => m.content));
+          const summaryTexts = clusterMemories.flatMap((m) => segmentTexts(m.content));
+          const summary = await summarizer(summaryTexts);
           const mergedMetadata: Record<string, unknown> = {};
           for (const member of clusterMemories) Object.assign(mergedMetadata, member.metadata);
           delete mergedMetadata._parentId;
@@ -235,6 +314,10 @@ function assertLimit(limit: number): void {
           mergedMetadata._isConsolidated = true;
           mergedMetadata._consolidatedCount = clusterMemories.length;
           mergedMetadata._sourceIds = clusterMemories.map((m) => m.id);
+          if (segmentChars !== undefined && summaryTexts.length > clusterMemories.length) {
+            mergedMetadata._segmented = true;
+            mergedMetadata._segmentCount = summaryTexts.length;
+          }
 
           const summaryId = await deps.remember({ id: randomUUID(), content: summary, metadata: mergedMetadata });
           result.memoriesAdded += 1;
@@ -258,7 +341,11 @@ function assertLimit(limit: number): void {
       options.onProgress?.({ processed, ...result });
     }
 
-    if (jobName !== undefined) deps.store.clearMaintenanceCheckpoint(jobName);
+    if (jobName !== undefined && !dryRun) deps.store.clearMaintenanceCheckpoint(jobName);
+    if (dryRun) {
+      result.dryRun = true;
+      result.plannedClusters = plannedClusters;
+    }
     return result;
   }
 
@@ -1001,6 +1088,7 @@ const existing = deps.store.getMemory(id, { withEmbedding: true });
     const patch: MemoryPatch = {};
     const changedFields: string[] = [];
     let wikilinkRefs: WikilinkRef[] | null = null;
+    let structuredJson = false;
 
     const maskValue = (value: unknown, depth = 0): unknown => {
       if (typeof value === 'string') return deps.applyPrivacy(value).text;
@@ -1015,7 +1103,8 @@ const existing = deps.store.getMemory(id, { withEmbedding: true });
     };
 
     if (input.content !== undefined) {
-      const validated = validateContent(input.content);
+      structuredJson = typeof input.content !== 'string' && input.content !== null && typeof input.content === 'object';
+      const validated = validateContent(structuredJson ? JSON.stringify(input.content) : input.content);
       const processed = deps.applyPrivacy(validated).text;
       if (processed !== existing.content) {
         deps.assertNotTombstoned(processed);
@@ -1035,6 +1124,7 @@ const existing = deps.store.getMemory(id, { withEmbedding: true });
         : {};
       patch.metadata = { ...existing.metadata, ...maskedIncoming };
       if (wikilinkRefs !== null) patch.metadata.wikilinks = wikilinkRefs;
+      if (structuredJson) patch.metadata._contentType = 'json';
       changedFields.push('metadata');
     }
     if (input.entities !== undefined) {

@@ -1,5 +1,6 @@
 node_modules
 benchmarks/longmemeval/data/
+benchmarks/locomo/data/
 dist/
 .env
 *.db
@@ -13,3 +14,4 @@ npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 .DS_Store
+benchmarks/longmemeval/results/full500*

@@ -10,6 +10,7 @@
  */
 
 import { existsSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import type { AnnQuantization } from './types.js';
 
 interface UsearchIndex {
   add(key: bigint | number, vector: Float32Array): void;
@@ -22,7 +23,7 @@ interface UsearchIndex {
 }
 
 interface UsearchModule {
-  Index: new (options: { dimensions: number; metric: 'cos'; quantization: 'i8'; efConstruction?: number }) => UsearchIndex;
+  Index: new (options: { dimensions: number; metric: 'cos'; quantization: AnnQuantization; efConstruction?: number }) => UsearchIndex;
 }
 
 /** Loaded once at module init (top-level await, same pattern as the SQLite driver); null when unavailable. */
@@ -38,7 +39,7 @@ export interface AnnSearchHit {
 interface AnnMeta {
   version: 1;
   dimensions: number;
-  quantization: 'i8';
+  quantization: string;
   size: number;
   /** SQLite data_version at save time (foreign-write detector); null when unknown. */
   dataVersion: number | null;
@@ -54,6 +55,7 @@ export class AnnIndex {
     readonly dimensions: number,
     private readonly filePath: string | null,
     private readonly dataVersionProvider: (() => number) | null,
+    private readonly quantization: AnnQuantization = 'i8',
     saveEveryOps = 16384,
   ) {
     this.saveEveryOps = saveEveryOps;
@@ -88,10 +90,13 @@ export class AnnIndex {
     readOnly?: boolean;
     /** SQLite data_version probe; enables cross-connection staleness detection. */
     dataVersion?: () => number;
+    /** Vector quantization for the index (default: 'i8'). */
+    quantization?: AnnQuantization;
   }): AnnIndex | null {
     const module = usearchModule;
     if (!module) return null;
-    const ann = new AnnIndex(options.dimensions, options.filePath, options.dataVersion ?? null);
+    const quantization = options.quantization ?? 'i8';
+    const ann = new AnnIndex(options.dimensions, options.filePath, options.dataVersion ?? null, quantization);
     try {
       let loaded = false;
       if (options.readOnly && !options.filePath) return null;
@@ -114,13 +119,13 @@ export class AnnIndex {
           plausible =
             meta !== null &&
             meta.dimensions === options.dimensions &&
-            meta.quantization === 'i8' &&
+            meta.quantization === quantization &&
             meta.size === options.expectedCount &&
             meta.dataVersion === options.dataVersion();
         }
         if (plausible) {
         try {
-          const candidate = new module.Index({ dimensions: options.dimensions, metric: 'cos', quantization: 'i8', efConstruction: 128 });
+          const candidate = new module.Index({ dimensions: options.dimensions, metric: 'cos', quantization, efConstruction: 128 });
           candidate.load(options.filePath);
           if (candidate.size() === options.expectedCount) {
             ann.index = candidate;
@@ -133,7 +138,7 @@ export class AnnIndex {
       }
       if (!loaded) {
         if (options.readOnly) return null;
-        const fresh = new module.Index({ dimensions: options.dimensions, metric: 'cos', quantization: 'i8', efConstruction: 128 });
+        const fresh = new module.Index({ dimensions: options.dimensions, metric: 'cos', quantization, efConstruction: 128 });
         for (const row of options.loadAll()) {
           fresh.add(row.rowid, row.vector);
         }
@@ -164,7 +169,7 @@ export class AnnIndex {
   /** Rebuilds the in-memory index from stored rows and persists it. */
   rebuild(rows: Array<{ rowid: bigint; vector: Float32Array }>): void {
     if (!usearchModule || !this.index) return;
-    const fresh = new usearchModule.Index({ dimensions: this.dimensions, metric: 'cos', quantization: 'i8', efConstruction: 128 });
+    const fresh = new usearchModule.Index({ dimensions: this.dimensions, metric: 'cos', quantization: this.quantization, efConstruction: 128 });
     for (const row of rows) fresh.add(row.rowid, row.vector);
     this.index = fresh;
     this.dirty = 1;
@@ -227,7 +232,7 @@ export class AnnIndex {
         const meta: AnnMeta = {
           version: 1,
           dimensions: this.dimensions,
-          quantization: 'i8',
+          quantization: this.quantization,
           size: this.index.size(),
           dataVersion: this.loadedVersion,
         };

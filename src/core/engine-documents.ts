@@ -11,10 +11,10 @@
 
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { basename } from 'node:path';
+import { basename, extname } from 'node:path';
 import type { DocumentDuplicatePair, DocumentIngestOptions, DocumentRecord, DocumentSearchResult, DocumentSimilarityResult, EmbeddingProvider, PrivacyMode } from './types.js';
 import type { ChunkInsert, SQLiteStore } from './store.js';
-import { chunkTextDetailed, chunkTextParentChildDetailed, extractTextFromBuffer } from './documents.js';
+import { CODE_FILE_EXTENSIONS, chunkCodeDetailed, chunkTextDetailed, chunkTextParentChildDetailed, extractTextFromBuffer } from './documents.js';
 import { detectSecretKinds, maskSecrets } from './privacy.js';
 import { NotFoundError, SecretDetectedError } from '../errors.js';
 import { DUPLICATE_THRESHOLD, SIMILAR_THRESHOLD, cosineDistance } from './scoring.js';
@@ -110,8 +110,11 @@ export async function ingestDocument(
   const now = Date.now();
   const rows: ChunkInsert[] = [];
   const chunkIds: string[] = [];
+  const isCodeFile =
+    typeof options.pathOrBuffer === 'string' &&
+    CODE_FILE_EXTENSIONS.has(extname(options.pathOrBuffer).toLowerCase());
 
-  if (options.parentChild) {
+  if (options.parentChild && !isCodeFile) {
     const parentChunkSize = options.parentChunkSize ?? 1000;
     const parentChunkOverlap = options.parentChunkOverlap ?? Math.min(200, Math.floor(parentChunkSize * 0.2));
     const cappedChild = capChunkSize(provider, chunkSize, chunkOverlap);
@@ -153,7 +156,9 @@ export async function ingestDocument(
     });
   } else {
     const capped = capChunkSize(provider, chunkSize, chunkOverlap);
-    const chunks = chunkTextDetailed(text, capped.chunkSize, capped.chunkOverlap);
+    const chunks = isCodeFile
+      ? chunkCodeDetailed(text, capped.chunkSize, capped.chunkOverlap)
+      : chunkTextDetailed(text, capped.chunkSize, capped.chunkOverlap);
     const embeddings = await provider.embedTexts(chunks.map((c) => c.text), 'passage');
     chunks.forEach((chunk, i) => {
       const chunkId = `${docId}-chunk-${i}`;

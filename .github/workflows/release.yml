@@ -23,6 +23,28 @@ jobs:
           files: README.md
           fail_on_unmatched_files: false
 
+  # Attaches a packed tarball + SHA256SUMS.txt signed with cosign
+  # (Sigstore keyless, OIDC) to the GitHub Release, so installers and
+  # `r-memory upgrade` consumers can verify integrity/provenance.
+  sign-release:
+    needs: verify-and-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - run: bun run build
+      - run: mkdir -p dist-pack && npm pack --pack-destination dist-pack
+      - run: cd dist-pack && sha256sum *.tgz > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - uses: sigstore/cosign-installer@v3
+      - run: cd dist-pack && cosign sign-blob --yes --bundle SHA256SUMS.txt.sigstore.json SHA256SUMS.txt
+      - run: gh release upload "${{ github.ref_name }}" dist-pack/* --clobber
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   # Optional npm publish via trusted publishing (OIDC, no stored token).
   # Enable by configuring a trusted publisher for this repo on npmjs.com
   # and setting the repository variable NPM_TRUSTED_PUBLISHING=true

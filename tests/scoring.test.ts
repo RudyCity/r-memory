@@ -4,8 +4,11 @@ import {
   applyBoosts,
   cosineDistance,
   graphBoost,
+  hasPolarityDifference,
   inferMemoryType,
   inferStoredMemoryType,
+  isMemoryType,
+  jaccard,
   recencyScore,
   salienceScore,
   sanitizeBoostConfig,
@@ -102,6 +105,24 @@ describe('cosine + graph boost', () => {
     expect(cosineDistance([1], [1, 2])).toBe(1);
     expect(cosineDistance([Number.NaN, 0], [1, 0])).toBe(1);
     expect(cosineDistance([2, 0], [5, 0])).toBeCloseTo(0);
+  });
+  it('mutation-hardening: type guard, zero norms, jaccard empties, polarity XOR', () => {
+    expect(isMemoryType('fact')).toBe(true);
+    expect(isMemoryType('decision')).toBe(true);
+    expect(isMemoryType('nope')).toBe(false);
+    expect(isMemoryType(42)).toBe(false);
+    expect(isMemoryType(undefined)).toBe(false);
+    expect(cosineDistance([0, 0], [0, 0])).toBe(1);
+    expect(cosineDistance([1, 0], [0, 0])).toBe(1);
+    expect(Number.isFinite(cosineDistance([0, 0], [1, 0]))).toBe(true);
+    expect(jaccard(new Set(), new Set())).toBe(0);
+    expect(jaccard(new Set(['a']), new Set())).toBe(0);
+    expect(jaccard(new Set(), new Set(['a']))).toBe(0);
+    expect(jaccard(new Set(['a', 'b']), new Set(['b', 'c']))).toBeCloseTo(1 / 3);
+    expect(hasPolarityDifference(new Set(['not', 'alpha']), new Set(['alpha']))).toBe(true);
+    expect(hasPolarityDifference(new Set(['alpha']), new Set(['not', 'alpha']))).toBe(true);
+    expect(hasPolarityDifference(new Set(['not', 'alpha']), new Set(['not', 'beta']))).toBe(false);
+    expect(hasPolarityDifference(new Set(['alpha']), new Set(['beta']))).toBe(false);
   });
   it('graph boost grows logarithmically with diminishing per-edge returns', () => {
     expect(graphBoost(10, 10)).toBeGreaterThan(graphBoost(1, 1));

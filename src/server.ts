@@ -180,6 +180,62 @@ export interface MemoryServerOptions {
   readOnlyToken?: string | null;
   /** Bind host; loopback binds reject non-loopback Host headers (DNS-rebinding guard). */
   bindHost?: string;
+  /**
+   * Background maintenance timers. `true` enables defaults (extract
+   * every minute, lifecycle daily, dream every 3 days); an object
+   * enables only the intervals it sets (ms, >0); `false` disables.
+   * When omitted, `RMEM_SCHEDULER=1` enables the defaults.
+   */
+  scheduler?: SchedulerOptions | boolean;
+}
+
+export interface SchedulerOptions {
+  lifecycleMs?: number;
+  extractMs?: number;
+  dreamMs?: number;
+  extractBudget?: number;
+}
+
+const DEFAULT_SCHEDULER: Required<SchedulerOptions> = {
+  lifecycleMs: 24 * 60 * 60 * 1000,
+  extractMs: 60 * 1000,
+  dreamMs: 72 * 60 * 60 * 1000,
+  extractBudget: 50,
+};
+
+/**
+ * Starts background maintenance timers against an engine instance.
+ * Failures are logged and swallowed — a scheduler tick must never
+ * crash the server. Returns a stop function; timers are unref'd.
+ */
+export function startScheduler(mem: RMemory, options: SchedulerOptions): () => void {
+  const timers: ReturnType<typeof setInterval>[] = [];
+  const run = (label: string, fn: () => Promise<unknown>): void => {
+    void fn().catch((error: unknown) => {
+      console.error(`r-memory-serve scheduler ${label} failed:`, error instanceof Error ? error.message : String(error));
+    });
+  };
+  const every = (ms: number | undefined, label: string, fn: () => Promise<unknown>): void => {
+    if (ms !== undefined && Number.isFinite(ms) && ms > 0) {
+      const timer = setInterval(() => run(label, fn), ms);
+      timer.unref();
+      timers.push(timer);
+    }
+  };
+  every(options.lifecycleMs, 'lifecycle', async () => mem.lifecycleCycle());
+  every(options.extractMs, 'extract', async () => mem.extractQueueRun({ budget: options.extractBudget ?? DEFAULT_SCHEDULER.extractBudget }));
+  every(options.dreamMs, 'dream', async () => mem.dream());
+  return () => {
+    for (const timer of timers) clearInterval(timer);
+  };
+}
+
+function resolveScheduler(options: MemoryServerOptions): SchedulerOptions | null {
+  const opt = options.scheduler;
+  if (opt === false) return null;
+  if (opt === true) return { ...DEFAULT_SCHEDULER };
+  if (opt && typeof opt === 'object') return { ...opt };
+  return process.env.RMEM_SCHEDULER === '1' ? { ...DEFAULT_SCHEDULER } : null;
 }
 
 /** Creates the HTTP server around an engine instance (not yet listening). */
@@ -187,7 +243,7 @@ export function createMemoryServer(mem: RMemory, options: MemoryServerOptions = 
   const authToken = options.authToken ?? process.env.RMEM_AUTH_TOKEN ?? null;
   const readOnlyToken = options.readOnlyToken ?? process.env.RMEM_READONLY_TOKEN ?? null;
   const bindHost = options.bindHost ?? process.env.RMEM_HOST ?? '127.0.0.1';
-  return createServer(async (req: IncomingMessage, res: ServerResponse) => {
+  const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     try {
       const url = new URL(req.url ?? '/', 'http://localhost');
       const method = req.method ?? 'GET';
@@ -539,6 +595,12 @@ export function createMemoryServer(mem: RMemory, options: MemoryServerOptions = 
       sendError(res, error);
     }
   });
+  const schedulerOpts = resolveScheduler(options);
+  if (schedulerOpts) {
+    const stop = startScheduler(mem, schedulerOpts);
+    server.on('close', stop);
+  }
+  return server;
 }
 
 function parseServerFlags(argv: string[]): { db?: string; collection?: string; provider?: string; host: string; port: number } {

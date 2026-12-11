@@ -258,7 +258,9 @@ async function main(): Promise<number> {
   const granularity = str(args, 'granularity') ?? 'session';
   const turnLimit = Math.floor(num(args, 'turn-limit', 500));
   const providerKind = str(args, 'provider') ?? 'local';
-  const provider: EmbeddingProvider = providerKind === 'fake' ? fakeProvider() : new LocalTextEmbeddingProvider();
+  const onnxThreads = Number(process.env.RMEM_ONNX_THREADS ?? '') || undefined;
+  const provider: EmbeddingProvider =
+    providerKind === 'fake' ? fakeProvider() : new LocalTextEmbeddingProvider(onnxThreads ? { threads: onnxThreads } : {});
 
   const done = new Set<string>();
   if (args.resume === true && existsSync(resultsPath)) {

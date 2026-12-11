@@ -1,0 +1,13 @@
+.git
+node_modules
+dist
+coverage
+benchmarks/longmemeval/data
+benchmarks/longmemeval/results
+*.db
+*.db-wal
+*.db-shm
+*.log
+.cache
+.models
+agents

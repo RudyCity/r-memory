@@ -96,10 +96,12 @@ import {
   validateTags,
 } from './validate.js';
 import { executeRecall, executeSearch, executeUnifiedRecall, validateEntities, type RecallDeps } from './recall.js';
-import { parseWikilinks, slugifyTitle, sourceHashFor } from './store-support.js';
+import { parseWikilinks, slugifyTitle, sourceHashFor, timelineChainHash } from './store-support.js';
 import { importDirectoryOf } from './batch-import.js';
 import { RecallCache } from './recall-cache.js';
 import { CachedEmbeddingProvider } from '../embeddings/cached.js';
+import { FallbackEmbeddingProvider } from '../embeddings/fallback.js';
+import { HashEmbeddingProvider } from '../embeddings/hash.js';
 import { detectSecretKinds, maskSecrets } from './privacy.js';
 import { ReadOnlyError, RejectedValueError, SecretDetectedError } from '../errors.js';
 import {
@@ -181,7 +183,12 @@ export class RMemory {
 
   constructor(config: RMemoryConfig) {
     if (!config || !config.embeddingProvider) throw new TypeError('RMemory requires an embeddingProvider');
-    this.provider = config.embeddingProvider;
+    this.provider =
+      config.embeddingFallback === true
+        ? new FallbackEmbeddingProvider(config.embeddingProvider, new HashEmbeddingProvider(config.embeddingProvider.dimensions))
+        : config.embeddingFallback
+          ? new FallbackEmbeddingProvider(config.embeddingProvider, config.embeddingFallback)
+          : config.embeddingProvider;
     this.collectionName = config.collectionName || 'memories';
     this.privacyMode = RMemory.resolvePrivacyMode(config.privacy);
     this.boostConfig = sanitizeBoostConfig(config.recall);
@@ -205,6 +212,8 @@ export class RMemory {
       readOnly: this.readOnlyFlag,
       ann: config.ann ?? 'auto',
       annAutoThreshold: config.annAutoThreshold,
+      annQuantization: config.annQuantization,
+      secureFilePermissions: config.secureFilePermissions,
     });
   }
 
@@ -336,7 +345,7 @@ export class RMemory {
    */
   async remember(input: {
     id?: string;
-    content: string;
+    content: string | Record<string, unknown> | unknown[];
     image?: string | Buffer | Uint8Array;
     embedding?: number[];
     tags?: string[];
@@ -360,7 +369,8 @@ export class RMemory {
     /** Cosine auto-linking against the corpus (default: true). Set false for bulk imports. */
     autoLink?: boolean;
   }): Promise<string> {
-    const validated = validateContent(input.content);
+    const structuredJson = typeof input.content !== 'string' && input.content !== null && typeof input.content === 'object';
+    const validated = validateContent(structuredJson ? JSON.stringify(input.content) : input.content);
     this.assertWritable('store a memory');
     const privacy = this.applyPrivacy(validated);
     const content = privacy.text;
@@ -399,6 +409,7 @@ export class RMemory {
 
     const id = input.id || randomUUID();
     const metadata = this.maskMetadataValues(input.metadata ?? {}) as Record<string, unknown>;
+    if (structuredJson) metadata._contentType = 'json';
     if (privacy.kinds.length > 0) {
       metadata.redacted = { kinds: privacy.kinds };
     }
@@ -876,9 +887,12 @@ export class RMemory {
     summarizer: (texts: string[]) => Promise<string>,
     options: ConsolidateOptions = {},
   ): Promise<ConsolidateResult> {
-    this.assertWritable('consolidate memories');
+    // A dry run performs no writes, so it is allowed on a read-only engine.
+    if (options.dryRun !== true) this.assertWritable('consolidate memories');
     const result = await consolidateMemories(this.engineDeps(), summarizer, options);
-    if (result.memoriesRemoved > 0 || result.memoriesAdded > 0) this.invalidateRecallCache();
+    if (result.dryRun !== true && (result.memoriesRemoved > 0 || result.memoriesAdded > 0)) {
+      this.invalidateRecallCache();
+    }
     return result;
   }
 
@@ -1240,13 +1254,25 @@ export class RMemory {
     const wikilinks: WikilinkRef[] = Array.isArray(storedRefs)
       ? (storedRefs as WikilinkRef[])
       : this.resolveWikilinks(memory.content);
+    const timelineEvents = [...this.timeline(id, 1000)].sort((a, b) => a.id - b.id);
+    let prevHash: string | null = null;
+    let timelineHashChainValid = true;
+    for (const ev of timelineEvents) {
+      const expected = timelineChainHash(prevHash, ev.memoryId, ev.type, JSON.stringify(ev.metadata), ev.createdAt);
+      if (ev.chainHash != null && ev.chainHash !== expected) {
+        timelineHashChainValid = false;
+        break;
+      }
+      prevHash = ev.chainHash ?? null;
+    }
     return {
       memory,
       sourceHash: memory.sourceHash,
       expectedSourceHash,
       hashMatches: memory.sourceHash !== null && memory.sourceHash === expectedSourceHash,
       wikilinks,
-      timeline: this.timeline(id, 200),
+      timelineHashChainValid,
+      timeline: timelineEvents,
       edges: this.edgesFor(id),
       rooms: this.store.roomsForMemory(id),
     };

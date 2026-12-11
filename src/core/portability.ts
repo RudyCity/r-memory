@@ -271,7 +271,7 @@ function applyPrivacyToImportedText(text: string, mode: PrivacyMode): { text: st
 
     let timeline = 0;
     for (const event of [...(bundle.timeline ?? [])].sort((a, b) => a.id - b.id)) {
-      deps.store.insertTimelineRow(event.memoryId, event.type, event.metadata, event.createdAt);
+      deps.store.insertTimelineRow(event.memoryId, event.type, event.metadata, event.createdAt, event.chainHash ?? null);
       timeline++;
     }
 

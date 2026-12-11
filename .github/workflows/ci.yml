@@ -41,3 +41,9 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run build
       - run: bun build examples/test-memory.ts examples/test-document.ts examples/test-advanced.ts examples/test-ultimate.ts --target=bun --external better-sqlite3 --outdir=/tmp/example-build
+
+  docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker build -t r-memory:ci .
