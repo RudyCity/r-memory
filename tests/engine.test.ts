@@ -447,13 +447,14 @@ describe('consolidate', () => {
         const result = await mem.consolidate(async (texts) => texts.join(' '));
         const elapsed = Date.now() - started;
         // Generous bound on slow CI runners (Windows GH runners measured
-        // ~2.2s); still catches pathological regressions.
-        expect(elapsed).toBeLessThan(process.platform === 'win32' ? 5000 : 2000);
+        // 2.2-6s under load); still catches pathological (hang-level)
+        // regressions without flaking on shared runners.
+        expect(elapsed).toBeLessThan(process.platform === 'win32' ? 15000 : 2000);
         expect(result.memoriesRemoved).toBeLessThan(300);
       },
       { provider: hashProvider(64) },
     );
-  });
+  }, 30_000);
 });
 
 describe('maintenance: dream, orphans, prune', () => {
