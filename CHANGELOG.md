@@ -9,6 +9,7 @@ All notable changes to this project will be documented in this file. The format 
 Scaling + evidence pass: schema-v7 composite indexes, batch-aware auto-linking, expanded quality evaluation. No CLI/MCP/HTTP changes from 3.4.0.
 
 ### Added
+* **Cursor pagination + streaming iterators**: `listPage({ cursor, limit, order, ...filters })` keyset-paginates with an opaque rowid-tie-broken cursor (flat page cost at any depth; identical sequences to offset `list()`), plus `iterateMemories`, batched `iterateWithEmbeddings`, `exportJSONLStream`/`importJSONLStream`, and store-level `iterateExportEntries`. Legacy `list({ offset })` and `getAllWithEmbeddings()` are unchanged. See `docs/scaling.md`.
 * **Schema v7 scale indexes**: composite indexes for recent/oldest list walks, type-filtered pages/counts, and importance-ordered pages (superseded single-column deprecated index dropped; one-time `ANALYZE`). List/count query plans are now index-ordered without TEMP B-TREE sorts on the measured shapes.
 * **Batch-aware auto-linking**: `remember({ autoLink })` and `rememberMany(inputs, { autoLink })` with `'batch'` (intra-batch only, default), `'full'`, and `false` modes; `autoLinkSimilar()` rebuilds corpus edges on demand. JSONL import no longer pays a neighbour scan per row.
 * **Release workflow**: tag pushes run the full verification suite and create a GitHub Release with generated notes.

@@ -174,6 +174,21 @@ for (const count of counts) {
       const st = await timeReps(() => mem.list({ limit: 1000, offset }), 5);
       pageStats.push(`list@${offset} p95=${st.p95.toFixed(1)}ms`);
     }
+    // Cursor page at depth (walk ~80% then time one page fetch).
+    let cursorNote = '';
+    if (typeof mem.listPage === 'function' && count >= 10000) {
+      let cursor = null;
+      const target = Math.floor(count * 0.8);
+      for (let seen = 0; seen < target;) {
+        const page = mem.listPage({ cursor, limit: 1000 });
+        seen += page.items.length;
+        if (!page.hasMore) break;
+        cursor = page.nextCursor;
+      }
+      const deepCursor = cursor;
+      const cursorStats = await timeReps(() => mem.listPage({ cursor: deepCursor, limit: 1000 }), 5);
+      cursorNote = `cursor@~${target} p95=${cursorStats.p95.toFixed(1)}ms`;
+    }
     const rememberOne = await timeReps(
       () => mem.remember({ content: `bench remember probe ${count} ${Math.random()}` }),
       10,
@@ -187,7 +202,7 @@ for (const count of counts) {
     }
     const rssMb = Math.round(process.memoryUsage().rss / 1024 / 1024);
     console.log(
-      `  scale[${count}] db=${(dbBytes / 1024 / 1024).toFixed(1)}MB bytes/mem=${Math.round(dbBytes / count)} rss=${rssMb}MB countAll p95=${countAll.p95.toFixed(1)}ms countType p95=${countType.p95.toFixed(1)}ms ${pageStats.join(' ')} remember p95=${rememberOne.p95.toFixed(1)}ms ${manyNote}`,
+      `  scale[${count}] db=${(dbBytes / 1024 / 1024).toFixed(1)}MB bytes/mem=${Math.round(dbBytes / count)} rss=${rssMb}MB countAll p95=${countAll.p95.toFixed(1)}ms countType p95=${countType.p95.toFixed(1)}ms ${pageStats.join(' ')} ${cursorNote} remember p95=${rememberOne.p95.toFixed(1)}ms ${manyNote}`,
     );
     mem.close();
 
