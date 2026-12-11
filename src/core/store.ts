@@ -76,6 +76,7 @@ import {
   migrateToV6,
   migrateToV7,
   migrateToV8,
+  migrateToV9,
   schemaVersionOf,
   setSchemaVersionOf,
   type MemoryRow,
@@ -95,7 +96,7 @@ import { AnnIndex } from './ann.js';
 export type { ChunkInsert };
 export type { ObservationInsert };
 
-export const SCHEMA_VERSION = 8;
+export const SCHEMA_VERSION = 9;
 
 /** Per-connection page-cache ceiling in KiB (see initialize pragmas). */
 export const DEFAULT_CACHE_SIZE_KIB = -64000;
@@ -112,6 +113,12 @@ export interface MemoryScope {
   after?: number;
   before?: number;
   excludeIds?: string[];
+  /** Keep only rows with trust_score >= this floor. */
+  minTrust?: number;
+  /** ANY-match entity filter. */
+  entities?: string[];
+  /** Exact category filter. */
+  category?: string;
 }
 
 /** Partial memory update persisted by `updateMemory` (created_at is never touched here). */
@@ -130,6 +137,10 @@ export interface MemoryPatch {
   slug?: string | null;
   validFrom?: number | null;
   validUntil?: number | null;
+  entities?: string[];
+  category?: string | null;
+  trustScore?: number;
+  sourceHash?: string | null;
 }
 
 /** Decoded keyset cursor payload: sort-key values of the last row of a page. */
@@ -339,7 +350,11 @@ export class SQLiteStore {
         valid_from INTEGER,
         valid_until INTEGER,
         content_hash TEXT,
-        tags_text TEXT NOT NULL DEFAULT ''
+        tags_text TEXT NOT NULL DEFAULT '',
+        entities TEXT NOT NULL DEFAULT '[]',
+        category TEXT,
+        source_hash TEXT,
+        trust_score REAL NOT NULL DEFAULT 0.5
       );
       CREATE TABLE IF NOT EXISTS ${t.cache} (
         rowid INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -458,8 +473,13 @@ export class SQLiteStore {
       version = 7;
       setSchemaVersionOf(this.db, this.collection, 7);
     }
-    if (version < SCHEMA_VERSION) {
+    if (version < 8) {
       migrateToV8(this.db, this.t, this.isVectorExtensionLoaded, this.dimensions);
+      version = 8;
+      setSchemaVersionOf(this.db, this.collection, 8);
+    }
+    if (version < SCHEMA_VERSION) {
+      migrateToV9(this.db, this.t);
       setSchemaVersionOf(this.db, this.collection, SCHEMA_VERSION);
     }
 
@@ -1128,6 +1148,30 @@ export class SQLiteStore {
 
   deleteRoom(slug: string): boolean {
     return this.graph.deleteRoom(slug);
+  }
+
+  resolveRoomSlug(slug: string): string {
+    return this.graph.resolveRoomSlug(slug);
+  }
+
+  renameRoom(oldSlug: string, newSlug: string): boolean {
+    return this.graph.renameRoom(oldSlug, newSlug);
+  }
+
+  roomsForMemory(memoryId: string): string[] {
+    return this.graph.roomsForMemory(memoryId);
+  }
+
+  /** Count of rows stored without an embedding (deferred embed). */
+  countPendingEmbeddings(): number {
+    return this.stmt(`SELECT COUNT(*) AS c FROM ${this.t.memories} WHERE embedding IS NULL`)?.get<{ c: number }>()?.c ?? 0;
+  }
+
+  /** Oldest deferred-embed rows, for `embedPending()`. */
+  fetchPendingEmbeddings(limit: number): Array<{ id: string; content: string }> {
+    return this.stmt(
+      `SELECT id, content FROM ${this.t.memories} WHERE embedding IS NULL ORDER BY created_at ASC, rowid ASC LIMIT ?`,
+    ).all<{ id: string; content: string }>(limit);
   }
 
   linkMemoryToRoom(slug: string, memoryId: string, author: string | null): void {

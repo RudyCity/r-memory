@@ -35,6 +35,7 @@ import type {
   RepairOptions,
   RepairReport,
   RoomSummary,
+  WikilinkRef,
 } from './types.js';
 import { randomUUID } from 'node:crypto';
 import { type MemoryPatch, type SQLiteStore } from './store.js';
@@ -61,7 +62,8 @@ import {
   validateEpochMs,
 } from './validate.js';
 import { chunkTextDetailed } from './documents.js';
-import { contentValueHash } from './store-support.js';
+import { contentValueHash, sourceHashFor, trustScoreFor } from './store-support.js';
+import { validateEntities } from './recall.js';
 
 /** Engine services the extracted partial-update operation needs. */
 export interface UpdateDeps {
@@ -70,6 +72,7 @@ export interface UpdateDeps {
   applyPrivacy: (text: string) => { text: string; kinds: string[] };
   assertNotTombstoned: (content: string) => void;
   invalidateRecallCache?: () => void;
+  resolveWikilinks?: (content: string) => WikilinkRef[];
 }
 
 /** The engine services the extracted operations need. */
@@ -997,6 +1000,19 @@ const existing = deps.store.getMemory(id, { withEmbedding: true });
 
     const patch: MemoryPatch = {};
     const changedFields: string[] = [];
+    let wikilinkRefs: WikilinkRef[] | null = null;
+
+    const maskValue = (value: unknown, depth = 0): unknown => {
+      if (typeof value === 'string') return deps.applyPrivacy(value).text;
+      if (Array.isArray(value)) return depth >= 5 ? value : value.map((v) => maskValue(v, depth + 1));
+      if (value !== null && typeof value === 'object') {
+        if (depth >= 5) return value;
+        const out: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[k] = maskValue(v, depth + 1);
+        return out;
+      }
+      return value;
+    };
 
     if (input.content !== undefined) {
       const validated = validateContent(input.content);
@@ -1006,15 +1022,36 @@ const existing = deps.store.getMemory(id, { withEmbedding: true });
         patch.content = processed;
         patch.embedding = await deps.provider.embedText(processed, 'passage');
         changedFields.push('content');
+        wikilinkRefs = deps.resolveWikilinks ? deps.resolveWikilinks(processed) : null;
       }
     }
     if (input.tags !== undefined) {
       patch.tags = validateTags(input.tags).map((tag) => deps.applyPrivacy(tag).text);
       changedFields.push('tags');
     }
-    if (input.metadata !== undefined) {
-      patch.metadata = { ...existing.metadata, ...input.metadata };
+    if (input.metadata !== undefined || wikilinkRefs !== null) {
+      const maskedIncoming = input.metadata !== undefined
+        ? (maskValue(input.metadata) as Record<string, unknown>)
+        : {};
+      patch.metadata = { ...existing.metadata, ...maskedIncoming };
+      if (wikilinkRefs !== null) patch.metadata.wikilinks = wikilinkRefs;
       changedFields.push('metadata');
+    }
+    if (input.entities !== undefined) {
+      patch.entities = validateEntities(input.entities);
+      changedFields.push('entities');
+    }
+    if (input.category !== undefined) {
+      if (input.category === null) {
+        patch.category = null;
+      } else {
+        if (typeof input.category !== 'string' || input.category.trim().length === 0) {
+          throw new TypeError('category must be a non-empty string or null');
+        }
+        if (input.category.length > 128) throw new RangeError('category must be at most 128 characters');
+        patch.category = input.category.trim();
+      }
+      changedFields.push('category');
     }
     const typeInput = input.memoryType ?? input.type;
     if (typeInput !== undefined) {
@@ -1030,7 +1067,7 @@ const existing = deps.store.getMemory(id, { withEmbedding: true });
       changedFields.push('pinned');
     }
     if (input.author !== undefined) {
-      patch.author = input.author === null ? null : validateAuthor(input.author);
+      patch.author = input.author === null ? null : deps.applyPrivacy(validateAuthor(input.author)).text;
       changedFields.push('author');
     }
     if (input.authorType !== undefined) {
@@ -1038,7 +1075,7 @@ const existing = deps.store.getMemory(id, { withEmbedding: true });
       changedFields.push('authorType');
     }
     if (input.source !== undefined) {
-      patch.source = input.source;
+      patch.source = input.source === null ? null : deps.applyPrivacy(input.source).text;
       changedFields.push('source');
     }
     if (input.sourceType !== undefined) {
@@ -1056,6 +1093,31 @@ const existing = deps.store.getMemory(id, { withEmbedding: true });
     if (input.validUntil !== undefined) {
       patch.validUntil = input.validUntil === null ? null : validateEpochMs(input.validUntil, 'validUntil') ?? null;
       changedFields.push('validUntil');
+    }
+
+    // Provenance fields changed -> refresh trust score and tamper-evident hash.
+    const provenanceTouched =
+      patch.content !== undefined ||
+      patch.author !== undefined ||
+      patch.authorType !== undefined ||
+      patch.source !== undefined ||
+      patch.sourceType !== undefined ||
+      patch.memoryType !== undefined ||
+      patch.pinned !== undefined;
+    if (provenanceTouched) {
+      const finalAuthorType = patch.authorType ?? existing.authorType;
+      const finalSourceType = patch.sourceType ?? existing.sourceType;
+      const finalPinned = patch.pinned ?? existing.pinned;
+      patch.trustScore = trustScoreFor(finalSourceType, finalAuthorType, finalPinned);
+      patch.sourceHash = sourceHashFor({
+        content: patch.content ?? existing.content,
+        author: patch.author !== undefined ? patch.author : existing.author,
+        authorType: finalAuthorType,
+        source: patch.source !== undefined ? patch.source : existing.source,
+        sourceType: finalSourceType,
+        createdAt: existing.createdAt,
+        memoryType: patch.memoryType ?? existing.memoryType,
+      });
     }
 
     deps.store.updateMemory(id, patch);

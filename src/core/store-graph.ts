@@ -153,7 +153,7 @@ export class GraphStore {
     const row = this.stmt(
       `SELECT r.slug, r.title, r.description, r.created_at, r.updated_at, (SELECT COUNT(*) FROM ${this.t.roomMemories} rm WHERE rm.room_slug = r.slug) AS c
        FROM ${this.t.rooms} r WHERE r.slug = ?`,
-    ).get<{ slug: string; title: string; description: string | null; created_at: number; updated_at: number; c: number }>(slug);
+    ).get<{ slug: string; title: string; description: string | null; created_at: number; updated_at: number; c: number }>(this.resolveRoomSlug(slug));
     if (!row) return null;
     return { slug: row.slug, title: row.title, description: row.description, createdAt: row.created_at, updatedAt: row.updated_at, memoryCount: row.c };
   }
@@ -178,13 +178,61 @@ export class GraphStore {
       sets.push('description = ?');
       params.push(patch.description);
     }
-    return this.changesOf(this.stmt(`UPDATE ${this.t.rooms} SET ${sets.join(', ')} WHERE slug = ?`).run(...params, slug)) > 0;
+    return this.changesOf(this.stmt(`UPDATE ${this.t.rooms} SET ${sets.join(', ')} WHERE slug = ?`).run(...params, this.resolveRoomSlug(slug))) > 0;
+  }
+
+  /** Follows room aliases (renamed slugs) to the canonical room slug. */
+  resolveRoomSlug(slug: string): string {
+    let current = slug;
+    for (let hop = 0; hop < 8; hop++) {
+      const row = this.stmt(`SELECT room_slug FROM ${this.t.roomAliases} WHERE alias = ?`).get<{ room_slug: string }>(current);
+      if (!row) break;
+      current = row.room_slug;
+    }
+    return current;
+  }
+
+  /**
+   * Renames a room slug. The old slug becomes an alias that keeps
+   * resolving to the room, so existing links and agent configs survive.
+   */
+  renameRoom(oldSlug: string, newSlug: string): boolean {
+    const canonical = this.resolveRoomSlug(oldSlug);
+    const existing = this.stmt(`SELECT slug FROM ${this.t.rooms} WHERE slug = ?`).get<{ slug: string }>(canonical);
+    if (!existing) return false;
+    if (newSlug !== canonical) {
+      const clash = this.stmt(`SELECT slug FROM ${this.t.rooms} WHERE slug = ?`).get<{ slug: string }>(newSlug);
+      if (clash) throw new Error(`Room already exists: ${newSlug}`);
+    }
+    const now = Date.now();
+    const runTx = this.db.transaction(() => {
+      this.stmt(`UPDATE ${this.t.rooms} SET slug = ?, updated_at = ? WHERE slug = ?`).run(newSlug, now, canonical);
+      this.stmt(`UPDATE ${this.t.roomMemories} SET room_slug = ? WHERE room_slug = ?`).run(newSlug, canonical);
+      // Retarget older aliases, then alias the previous canonical slug.
+      this.stmt(`UPDATE ${this.t.roomAliases} SET room_slug = ? WHERE room_slug = ?`).run(newSlug, canonical);
+      if (newSlug !== canonical) {
+        this.stmt(
+          `INSERT INTO ${this.t.roomAliases} (alias, room_slug, created_at) VALUES (?, ?, ?) ON CONFLICT(alias) DO UPDATE SET room_slug = excluded.room_slug`,
+        ).run(canonical, newSlug, now);
+        this.stmt(`DELETE FROM ${this.t.roomAliases} WHERE alias = ?`).run(newSlug);
+      }
+    });
+    runTx();
+    return true;
+  }
+
+  roomsForMemory(memoryId: string): string[] {
+    return this.stmt(`SELECT room_slug FROM ${this.t.roomMemories} WHERE memory_id = ? ORDER BY room_slug ASC`)
+      .all<{ room_slug: string }>(memoryId)
+      .map((r) => r.room_slug);
   }
 
   deleteRoom(slug: string): boolean {
+    const canonical = this.resolveRoomSlug(slug);
     const runTx = this.db.transaction(() => {
-      this.stmt(`DELETE FROM ${this.t.roomMemories} WHERE room_slug = ?`).run(slug);
-      return this.changesOf(this.stmt(`DELETE FROM ${this.t.rooms} WHERE slug = ?`).run(slug));
+      this.stmt(`DELETE FROM ${this.t.roomMemories} WHERE room_slug = ?`).run(canonical);
+      this.stmt(`DELETE FROM ${this.t.roomAliases} WHERE room_slug = ? OR alias = ?`).run(canonical, canonical);
+      return this.changesOf(this.stmt(`DELETE FROM ${this.t.rooms} WHERE slug = ?`).run(canonical));
     });
     return runTx() > 0;
   }
@@ -192,7 +240,7 @@ export class GraphStore {
   linkMemoryToRoom(slug: string, memoryId: string, author: string | null): void {
     this.stmt(
       `INSERT OR IGNORE INTO ${this.t.roomMemories} (room_slug, memory_id, author, created_at) VALUES (?, ?, ?, ?)`,
-    ).run(slug, memoryId, author, Date.now());
+    ).run(this.resolveRoomSlug(slug), memoryId, author, Date.now());
   }
 
   unlinkMemoryFromRoom(slug: string, memoryId: string): boolean {

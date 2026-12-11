@@ -25,6 +25,9 @@ export type SourceType = 'user' | 'url' | 'file' | 'import' | 'derived' | 'syste
 /** Whether a human or an agent authored the memory. */
 export type AuthorType = 'human' | 'agent';
 
+/** Provenance trust tier derived from `trustScore` (see `trustScoreFor`). */
+export type TrustTier = 'high' | 'medium' | 'low';
+
 /** Recall ranking strategy. `fusion` (the default) fuses vector and hybrid rankings. */
 export type RecallStrategy = 'fusion' | 'vector' | 'fts5' | 'hybrid' | 'graph';
 
@@ -57,7 +60,34 @@ export interface Memory {
   deprecatedAt: number | null;
   validFrom: number | null;
   validUntil: number | null;
+  /** Named entities the memory mentions (first-class, filterable). */
+  entities: string[];
+  /** Optional single category label (first-class, filterable). */
+  category: string | null;
+  /** Provenance trust score in [0, 1], assigned at write time from source/author. */
+  trustScore: number;
+  /** Trust tier label derived from `trustScore`. */
+  trustTier: TrustTier;
+  /** SHA-256 over the canonical provenance payload; tamper-evident, see `provenance()`. */
+  sourceHash: string | null;
   embedding?: number[];
+}
+
+/** One resolved `[[wikilink]]` reference from a memory to a document. */
+export interface WikilinkRef {
+  /** Raw target text inside `[[...]]`. */
+  target: string;
+  /** Resolved document id, or null when no document matched. */
+  documentId: string | null;
+  /** Resolved document title, when matched. */
+  title: string | null;
+}
+
+/** Document excerpt attached to a recall hit when `enrich: true` resolves its wikilinks. */
+export interface EnrichedDocumentRef {
+  documentId: string;
+  title: string;
+  excerpt: string;
 }
 
 /** Per-stage ranking breakdown for one hit, populated when `explain: true` is requested. */
@@ -85,6 +115,8 @@ export interface QueryResult {
   score?: number;
   similarity?: number;
   explain?: RecallExplanation;
+  /** Documents linked from the hit memory via `[[wikilinks]]`; only with `recall({ enrich: true })`. */
+  enrichedDocuments?: EnrichedDocumentRef[];
 }
 
 /** Alias matching the reference vocabulary. */
@@ -94,8 +126,13 @@ export type RecallResult = QueryResult;
 export interface MemoryInsert {
   id: string;
   content: string;
-  embedding: number[];
+  /** Null for deferred-embed rows (embedded later by `embedPending()`). */
+  embedding: number[] | null;
   metadata: Record<string, unknown>;
+  entities?: string[];
+  category?: string | null;
+  trustScore?: number;
+  sourceHash?: string | null;
   tags?: string[];
   memoryType?: MemoryType;
   importance?: number;
@@ -196,6 +233,15 @@ export interface RMemoryConfig {
    * exempt — they do not grow the queue). Undefined = unlimited.
    */
   captureMaxPending?: number;
+  /**
+   * Refuse/store-as-duplicate near-identical writes: when the closest
+   * existing memory has cosine >= `dedupeThreshold`, `remember` returns
+   * the existing id instead of inserting (pinned memories are never
+   * treated as duplicates). Default false (verbatim-hash dedup only).
+   */
+  dedupeOnInsert?: boolean;
+  /** Cosine threshold for `dedupeOnInsert` (default: 0.95). */
+  dedupeThreshold?: number;
 }
 
 /** Input for `remember()`. Omitted fields get typed defaults (type is inferred). */
@@ -221,6 +267,16 @@ export interface RememberInput {
   room?: string;
   validFrom?: number | null;
   validUntil?: number | null;
+  /** Named entities this memory mentions (stored first-class; filterable via recall `entities`). */
+  entities?: string[];
+  /** Single category label (stored first-class; filterable via recall `category`). */
+  category?: string;
+  /**
+   * Store without embedding now; fill it later with `embedPending()`.
+   * The memory is immediately keyword-searchable but has no vector leg
+   * (and does not auto-link) until embedded.
+   */
+  deferEmbed?: boolean;
   /** Backfill/import support: explicit creation time in epoch ms. */
   createdAt?: number;
   /**
@@ -314,6 +370,17 @@ export interface RecallOptions {
   pack?: boolean;
   /** Character budget for `pack: true` (default: 4000). */
   budgetChars?: number;
+  /** Keep only hits whose provenance trust score is at least this floor [0, 1]. */
+  minTrust?: number;
+  /** ANY-match entity filter: a hit must mention at least one listed entity. */
+  entities?: string[];
+  /** Exact category filter. */
+  category?: string;
+  /**
+   * Attach documents linked from each hit via `[[doc-slug]]` wikilinks
+   * (`enrichedDocuments` on the hit: title + excerpt of the first chunk).
+   */
+  enrich?: boolean;
 }
 
 export type UnifiedSearchType = 'all' | 'memory' | 'doc';
@@ -423,6 +490,8 @@ export interface UpdateInput {
   slug?: string;
   validFrom?: number | null;
   validUntil?: number | null;
+  entities?: string[];
+  category?: string | null;
 }
 
 export interface ForgetOptions {
@@ -430,6 +499,72 @@ export interface ForgetOptions {
   reason?: string;
   /** Erase the row entirely instead of soft-deleting (default). */
   hard?: boolean;
+}
+
+/** Tamper-evidence report for one memory (`provenance()`). */
+export interface ProvenanceReport {
+  memory: Memory;
+  /** Stored SHA-256 over the canonical provenance payload. */
+  sourceHash: string | null;
+  /** Recomputed hash from the currently stored fields. */
+  expectedSourceHash: string | null;
+  /** True when stored and recomputed hashes agree (null hashes count as unverifiable). */
+  hashMatches: boolean;
+  /** Wikilink references parsed/resolved from the memory content. */
+  wikilinks: WikilinkRef[];
+  /** Audit-trail events for the memory, oldest first. */
+  timeline: TimelineEvent[];
+  /** Typed graph edges touching the memory. */
+  edges: MemoryEdge[];
+  /** Rooms the memory is filed in. */
+  rooms: string[];
+}
+
+/** Options for `importDirectory()`. */
+export interface ImportDirectoryOptions {
+  /** Recurse into subdirectories (default: true). */
+  recursive?: boolean;
+  /** Walk and classify only; write nothing. */
+  dryRun?: boolean;
+  /** Force every routed file to a document instead of auto-routing by extension. */
+  asDoc?: boolean;
+  /** Force every routed file to memory extraction. */
+  asMemory?: boolean;
+  /** Store memories without embeddings (fill later with `embedPending()`). */
+  deferEmbed?: boolean;
+  /** Room to file extracted memories into. */
+  room?: string;
+  /** Author recorded on extracted memories. */
+  author?: string;
+}
+
+export interface ImportDirectoryError {
+  path: string;
+  message: string;
+}
+
+export interface ImportDirectoryResult {
+  /** Files classified as documents. */
+  documents: number;
+  /** Files routed to memory extraction (`.txt`, `.jsonl`). */
+  memoryFiles: number;
+  /** Memories created (extraction + JSONL rows). */
+  memoriesCreated: number;
+  /** Memories stored without embeddings (defer-embed). */
+  deferredEmbeddings: number;
+  /** Files skipped (unknown type or forced routing mismatch). */
+  skipped: number;
+  /** Per-file failures; processing continues past them. */
+  errors: ImportDirectoryError[];
+  planned: Array<{ path: string; kind: 'document' | 'memories' | 'skip' }>;
+}
+
+/** Result of `embedPending()`. */
+export interface EmbedPendingResult {
+  /** Rows embedded in this call. */
+  embedded: number;
+  /** Rows still waiting afterwards. */
+  remaining: number;
 }
 
 export type ListOrder = 'recent' | 'oldest' | 'importance';
@@ -716,6 +851,8 @@ export interface ExportEntry {
   room: string | null;
   validFrom: number | null;
   validUntil: number | null;
+  entities?: string[];
+  category?: string | null;
   createdAt: number;
   updatedAt: number;
   embedding?: number[];

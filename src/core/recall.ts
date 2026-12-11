@@ -92,9 +92,15 @@ function scopeFrom(options: {
   after?: number;
   before?: number;
   excludeIds?: string[];
+  minTrust?: number;
+  entities?: string[];
+  category?: string;
 }): MemoryScope {
   const type = options.memoryType ?? options.type;
   if (type !== undefined && !isMemoryType(type)) throw new TypeError(`Invalid memory type '${String(type)}'`);
+  if (options.minTrust !== undefined && (typeof options.minTrust !== 'number' || Number.isNaN(options.minTrust) || options.minTrust < 0 || options.minTrust > 1)) {
+    throw new RangeError('minTrust must be a number in [0, 1]');
+  }
   return {
     filter: options.filter,
     room: options.room !== undefined ? validateRoomSlug(options.room) : undefined,
@@ -104,7 +110,22 @@ function scopeFrom(options: {
     after: validateEpochMs(options.after, 'after'),
     before: validateEpochMs(options.before, 'before'),
     excludeIds: options.excludeIds,
+    minTrust: options.minTrust,
+    entities: options.entities !== undefined ? validateEntities(options.entities) : undefined,
+    category: options.category,
   };
+}
+
+export function validateEntities(entities: string[]): string[] {
+  if (!Array.isArray(entities)) throw new TypeError('entities must be an array of strings');
+  const out: string[] = [];
+  for (const e of entities) {
+    if (typeof e !== 'string' || e.trim().length === 0) throw new TypeError('Each entity must be a non-empty string');
+    if (e.length > 128) throw new RangeError('Each entity must be at most 128 characters');
+    if (!out.includes(e)) out.push(e);
+  }
+  if (out.length > 32) throw new RangeError('At most 32 entities are allowed');
+  return out;
 }
 
 function stableStringify(value: unknown): string {
@@ -142,6 +163,9 @@ function cacheKeyFor(
       before: scope.before ?? null,
       excludeIds: scope.excludeIds ? [...scope.excludeIds] : null,
       includeDeprecated: scope.includeDeprecated === true,
+      minTrust: scope.minTrust ?? null,
+      entities: scope.entities ? [...scope.entities].sort() : null,
+      category: scope.category ?? null,
     }),
   ].join('\n');
   return createHash('sha256').update(material).digest('hex');

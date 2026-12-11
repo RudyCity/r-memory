@@ -6,12 +6,22 @@
 
 import type { ExportEntry, Memory, MemoryType, QueryResult, SourceType, StoreStats } from './types.js';
 import type { PreparedStatement, SqlParam, SqliteDriver } from '../database/driver.js';
-import { buildFilter, decodeVector } from './store-support.js';
+import { buildFilter, decodeVector, trustTierFor } from './store-support.js';
 import { isMemoryType } from './scoring.js';
 import { MEMORY_COLUMNS, type MemoryRow, type StoreTables } from './store-schema.js';
 import type { MemoryScope } from './store.js';
 
 const VALID_SOURCE_TYPES: readonly string[] = ['user', 'url', 'file', 'import', 'derived', 'system', 'unknown'];
+
+function parseEntities(raw: string | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string') : [];
+  } catch {
+    return [];
+  }
+}
 
 /** Re-exported here so store.ts can keep one scope type import site. */
 export type { MemoryScope };
@@ -67,7 +77,7 @@ export class QueryStore {
       clauses.push(
         `EXISTS (SELECT 1 FROM ${this.t.roomMemories} rm WHERE rm.memory_id = ${alias}id AND rm.room_slug = ?)`,
       );
-      params.push(scope.room);
+      params.push(this.resolveRoomAlias(scope.room));
     }
     if (scope.tags && scope.tags.length > 0) {
       clauses.push(
@@ -79,10 +89,39 @@ export class QueryStore {
       clauses.push(`${alias}id NOT IN (${scope.excludeIds.map(() => '?').join(', ')})`);
       params.push(...scope.excludeIds);
     }
+    if (scope.minTrust !== undefined) {
+      clauses.push(`${alias}trust_score >= ?`);
+      params.push(scope.minTrust);
+    }
+    if (scope.category !== undefined) {
+      clauses.push(`${alias}category = ?`);
+      params.push(scope.category);
+    }
+    if (scope.entities && scope.entities.length > 0) {
+      clauses.push(
+        `EXISTS (SELECT 1 FROM json_each(${alias}entities) WHERE value IN (${scope.entities.map(() => '?').join(', ')}))`,
+      );
+      params.push(...scope.entities);
+    }
     const filtered = buildFilter(scope.filter, alias);
     clauses.push(...filtered.clauses);
     params.push(...filtered.params);
     return { clauses, params };
+  }
+
+  /** Follows room rename aliases; unknown slugs pass through unchanged. */
+  resolveRoomAlias(slug: string): string {
+    try {
+      let current = slug;
+      for (let hop = 0; hop < 8; hop++) {
+        const row = this.stmt(`SELECT room_slug FROM ${this.t.roomAliases} WHERE alias = ?`).get<{ room_slug: string }>(current);
+        if (!row) break;
+        current = row.room_slug;
+      }
+      return current;
+    } catch {
+      return slug;
+    }
   }
 
   toMemory(row: MemoryRow, tags: string[]): Memory {
@@ -107,6 +146,11 @@ export class QueryStore {
       deprecatedAt: row.deprecated_at,
       validFrom: row.valid_from,
       validUntil: row.valid_until,
+      entities: parseEntities(row.entities),
+      category: row.category,
+      trustScore: row.trust_score ?? 0.5,
+      trustTier: trustTierFor(row.trust_score ?? 0.5),
+      sourceHash: row.source_hash,
     };
   }
 
@@ -156,6 +200,8 @@ export class QueryStore {
       room,
       validFrom: memory.validFrom,
       validUntil: memory.validUntil,
+      entities: memory.entities,
+      category: memory.category,
       createdAt: memory.createdAt,
       updatedAt: memory.updatedAt,
     };
