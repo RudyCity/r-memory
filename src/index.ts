@@ -1,36 +1,39 @@
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { SQLiteAdapter } from './database/sqlite.js';
-import type { 
-  Memory, 
-  QueryResult, 
-  EmbeddingProvider, 
-  RMemoryConfig, 
+import type {
+  Memory,
+  MemoryInsert,
+  QueryResult,
+  EmbeddingProvider,
+  RMemoryConfig,
   QueryOptions,
   DocumentIngestOptions,
-  ConsolidateOptions
+  ConsolidateOptions,
+  ConsolidateResult,
 } from './types.js';
-import { 
-  extractTextFromPDF, 
-  extractTextFromDocx, 
-  extractTextFromXlsx, 
+import {
+  extractTextFromPDF,
+  extractTextFromDocx,
+  extractTextFromXlsx,
   chunkText,
-  chunkTextParentChild
+  chunkTextParentChild,
 } from './utils/document.js';
 
-export type { 
-  Memory, 
-  QueryResult, 
-  EmbeddingProvider, 
-  RMemoryConfig, 
+export type {
+  Memory,
+  QueryResult,
+  EmbeddingProvider,
+  RMemoryConfig,
   QueryOptions,
   DocumentIngestOptions,
-  ConsolidateOptions
-};
+  ConsolidateOptions,
+  ConsolidateResult,
+} from './types.js';
 
-export { 
-  LocalTextEmbeddingProvider, 
-  LocalCLIPEmbeddingProvider 
+export {
+  LocalTextEmbeddingProvider,
+  LocalCLIPEmbeddingProvider,
 } from './embeddings/local.js';
 
 import { OpenAIEmbeddingProvider } from './embeddings/openai.js';
@@ -44,8 +47,16 @@ export {
   extractTextFromDocx,
   extractTextFromXlsx,
   chunkText,
-  chunkTextParentChild
+  chunkTextParentChild,
 };
+
+const MAX_LIMIT = 10000;
+
+function assertLimit(limit: number): void {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_LIMIT) {
+    throw new RangeError(`limit must be an integer between 1 and ${MAX_LIMIT}`);
+  }
+}
 
 export class RMemory {
   private db: SQLiteAdapter;
@@ -55,21 +66,12 @@ export class RMemory {
   constructor(config: RMemoryConfig) {
     this.provider = config.embeddingProvider;
     this.collectionName = config.collectionName || 'memories';
-    
-    // Initialize DB adapter with dynamic dimensions
-    this.db = new SQLiteAdapter(
-      config.dbPath, 
-      this.collectionName, 
-      this.provider.dimensions
-    );
+    this.db = new SQLiteAdapter(config.dbPath, this.collectionName, this.provider.dimensions);
   }
 
   /**
-   * Adds a memory to the agent's database.
-   * If an image is provided, its embedding is generated. Otherwise, the text embedding of content is used.
-   * 
-   * @param options Memory insertion options
-   * @returns The memory ID (generated if not provided)
+   * Adds (or updates, when id already exists) a memory.
+   * Returns the memory ID.
    */
   async addMemory(options: {
     id?: string;
@@ -78,10 +80,13 @@ export class RMemory {
     metadata?: Record<string, any>;
     embedding?: number[]; // Bypass embedding generation if pre-computed is supplied
   }): Promise<string> {
+    if (typeof options.content !== 'string' || options.content.trim().length === 0) {
+      throw new TypeError('Memory content must be a non-empty string');
+    }
     const id = options.id || randomUUID();
-    const content = options.content;
-    const metadata = options.metadata || {};
-    
+    // Copy caller metadata so internal flags never mutate the caller's object.
+    const metadata = { ...(options.metadata || {}) };
+
     let embedding: number[];
     if (options.embedding) {
       embedding = options.embedding;
@@ -89,28 +94,31 @@ export class RMemory {
       embedding = await this.provider.embedImage(options.image);
       metadata._hasImage = true;
     } else {
-      embedding = await this.provider.embedText(content, 'passage');
+      embedding = await this.provider.embedText(options.content, 'passage');
     }
 
-    this.db.insert(id, content, embedding, metadata);
+    this.db.insert(id, options.content, embedding, metadata);
     return id;
   }
 
   /**
-   * Queries memories based on semantic similarity, support for lexical query, and hybrid search.
-   * Resolves parent-child references dynamically and applies optional time-decay recency weights.
-   * 
-   * @param options Query configuration options
-   * @returns Array of query results containing memory details and similarity score
+   * Semantic (or hybrid FTS5+vector RRF) search with optional time decay.
+   * Parent chunks are resolved to their parent content and never returned
+   * as standalone results. Decay multiplies the RRF score in hybrid mode
+   * and the cosine similarity in pure vector mode.
    */
   async query(options: QueryOptions): Promise<QueryResult[]> {
     const limit = options.limit ?? 5;
-    const filter = options.filter;
+    assertLimit(limit);
+    const decayFactor = options.decayFactor;
+    if (decayFactor !== undefined && (!Number.isFinite(decayFactor) || decayFactor < 0)) {
+      throw new RangeError('decayFactor must be a finite number >= 0');
+    }
 
-    // 1. Ingest query and compute raw search results
+    const hybrid = Boolean(options.hybrid) && typeof options.query === 'string';
     let rawResults: QueryResult[];
-    if (options.hybrid && typeof options.query === 'string') {
-      rawResults = await this.queryHybrid(options.query, limit, filter);
+    if (hybrid) {
+      rawResults = await this.queryHybrid(options.query as string, limit, options.filter);
     } else {
       let queryEmbedding: number[];
       if (typeof options.query === 'string') {
@@ -118,117 +126,80 @@ export class RMemory {
       } else {
         queryEmbedding = await this.provider.embedImage(options.query);
       }
-      rawResults = this.db.query(queryEmbedding, limit, filter);
+      rawResults = this.db.query(queryEmbedding, limit, options.filter);
     }
 
-    // 2. Apply optional Time Decay (Recency Weighting)
-    if (options.decayFactor !== undefined && options.decayFactor > 0) {
+    if (decayFactor !== undefined && decayFactor > 0) {
       const now = Date.now();
-      rawResults.forEach(res => {
-        // Compute age in hours
-        const ageHours = (now - res.memory.createdAt) / (1000 * 60 * 60);
-        const decayMultiplier = Math.exp(-options.decayFactor! * ageHours);
-        
-        // Decay similarity score (where similarity is 1.0 - distance)
-        const similarity = 1.0 - res.distance;
-        const decayedSimilarity = similarity * decayMultiplier;
-        
-        // Convert back to cosine distance
-        res.distance = 1.0 - decayedSimilarity;
-      });
-
-      // Sort by decayed distance ascending (closer matches first)
-      rawResults.sort((a, b) => a.distance - b.distance);
-    }
-
-    // 3. Resolve Parent-Child References
-    // Swap child chunk content with parent content if _parentId is present in metadata
-    const resolvedResults: QueryResult[] = [];
-    for (const res of rawResults) {
-      const parentId = res.memory.metadata._parentId;
-      if (parentId) {
-        const parentMemory = this.db.getById(parentId);
-        if (parentMemory) {
-          resolvedResults.push({
-            ...res,
-            memory: {
-              ...res.memory,
-              content: parentMemory.content, // Return parent rich context
-              metadata: {
-                ...res.memory.metadata,
-                _childContent: res.memory.content // Preserve child text
-              }
-            }
-          });
-          continue;
+      for (const res of rawResults) {
+        const ageHours = Math.max(0, (now - res.memory.createdAt) / 3_600_000);
+        const multiplier = Math.exp(-decayFactor * ageHours);
+        if (hybrid) {
+          res.score = (res.score ?? 0) * multiplier;
+        } else {
+          res.distance = 1.0 - (1.0 - res.distance) * multiplier;
         }
       }
-      resolvedResults.push(res);
+      if (hybrid) {
+        rawResults.sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
+      } else {
+        rawResults.sort((a, b) => a.distance - b.distance);
+      }
     }
 
-    return resolvedResults.slice(0, limit);
+    // Resolve child chunks to their parent's rich context.
+    const resolved: QueryResult[] = rawResults.map((res) => {
+      const parentId = res.memory.metadata._parentId;
+      if (!parentId) return res;
+      const parent = this.db.getById(parentId);
+      if (!parent) return res;
+      return {
+        ...res,
+        memory: {
+          ...res.memory,
+          content: parent.content,
+          metadata: { ...res.memory.metadata, _childContent: res.memory.content },
+        },
+      };
+    });
+
+    return resolved.slice(0, limit);
   }
 
-  /**
-   * Performs hybrid search combining semantic (Vector) and lexical (FTS5) queries,
-   * merged using Reciprocal Rank Fusion (RRF).
-   */
+  /** FTS5 + vector search merged with Reciprocal Rank Fusion (k=60). */
   private async queryHybrid(queryText: string, limit: number, filter?: Record<string, any>): Promise<QueryResult[]> {
     const candidateLimit = limit * 2;
-
     const queryEmbedding = await this.provider.embedText(queryText, 'query');
     const semanticResults = this.db.query(queryEmbedding, candidateLimit, filter);
-
     const lexicalResults = this.db.queryLexical(queryText, candidateLimit, filter);
 
-    const rrfScores: Record<string, { memory: Memory; semanticRank?: number; lexicalRank?: number; distance: number }> = {};
-
+    const merged = new Map<string, { memory: Memory; distance: number; semanticRank?: number; lexicalRank?: number }>();
     semanticResults.forEach((res, index) => {
-      const id = res.memory.id;
-      if (!rrfScores[id]) {
-        rrfScores[id] = { memory: res.memory, distance: res.distance };
-      }
-      rrfScores[id].semanticRank = index + 1;
+      const entry = merged.get(res.memory.id) ?? { memory: res.memory, distance: res.distance };
+      entry.semanticRank = index + 1;
+      merged.set(res.memory.id, entry);
     });
-
     lexicalResults.forEach((res, index) => {
-      const id = res.memory.id;
-      if (!rrfScores[id]) {
-        rrfScores[id] = { memory: res.memory, distance: 1.0 };
-      }
-      rrfScores[id].lexicalRank = index + 1;
+      const entry = merged.get(res.memory.id) ?? { memory: res.memory, distance: 1.0 };
+      entry.lexicalRank = index + 1;
+      merged.set(res.memory.id, entry);
     });
 
-    const k = 60; 
+    const k = 60;
     const combined: QueryResult[] = [];
-
-    for (const [id, info] of Object.entries(rrfScores)) {
+    for (const info of merged.values()) {
       let score = 0;
-      if (info.semanticRank !== undefined) {
-        score += 1.0 / (k + info.semanticRank);
-      }
-      if (info.lexicalRank !== undefined) {
-        score += 1.0 / (k + info.lexicalRank);
-      }
-
-      combined.push({
-        memory: info.memory,
-        distance: info.distance,
-        score: score
-      });
+      if (info.semanticRank !== undefined) score += 1.0 / (k + info.semanticRank);
+      if (info.lexicalRank !== undefined) score += 1.0 / (k + info.lexicalRank);
+      combined.push({ memory: info.memory, distance: info.distance, score });
     }
-
     combined.sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
-
     return combined;
   }
 
   /**
-   * Extracts text, chunks it, and adds a whole document to the database.
-   * Performs parallel batch embedding generation to accelerate ingestion speed.
-   * 
-   * @param options Document ingestion configuration
-   * @returns Array of generated memory IDs for each chunk
+   * Extracts text, chunks it, batch-embeds, and stores the document in a
+   * single transaction. Returns the child/chunk IDs (parents excluded).
    */
   async addDocument(options: DocumentIngestOptions): Promise<string[]> {
     const docId = options.id || randomUUID();
@@ -236,230 +207,177 @@ export class RMemory {
     const chunkSize = options.chunkSize ?? 500;
     const chunkOverlap = options.chunkOverlap ?? Math.min(100, Math.floor(chunkSize * 0.2));
 
-    let buffer: Buffer;
-    if (typeof options.pathOrBuffer === 'string') {
-      buffer = readFileSync(options.pathOrBuffer);
-    } else {
-      buffer = options.pathOrBuffer;
-    }
+    const buffer = typeof options.pathOrBuffer === 'string'
+      ? await readFile(options.pathOrBuffer)
+      : options.pathOrBuffer;
 
     let text = '';
     switch (options.type) {
-      case 'pdf':
-        text = await extractTextFromPDF(buffer);
-        break;
-      case 'docx':
-        text = await extractTextFromDocx(buffer);
-        break;
-      case 'xlsx':
-        text = await extractTextFromXlsx(buffer);
-        break;
-      case 'txt':
-        text = buffer.toString('utf-8');
-        break;
-      default:
-        throw new Error(`Unsupported document type: ${options.type}`);
+      case 'pdf': text = await extractTextFromPDF(buffer); break;
+      case 'docx': text = await extractTextFromDocx(buffer); break;
+      case 'xlsx': text = await extractTextFromXlsx(buffer); break;
+      case 'txt': text = buffer.toString('utf-8'); break;
+      default: throw new Error(`Unsupported document type: ${options.type}`);
     }
+    if (!text.trim()) return [];
 
+    const rows: MemoryInsert[] = [];
     const chunkIds: string[] = [];
 
     if (options.parentChild) {
       const parentChunkSize = options.parentChunkSize ?? 1000;
       const parentChunkOverlap = options.parentChunkOverlap ?? Math.min(200, Math.floor(parentChunkSize * 0.2));
+      const parentChildData = chunkTextParentChild(text, parentChunkSize, parentChunkOverlap, chunkSize, chunkOverlap);
 
-      const parentChildData = chunkTextParentChild(
-        text, 
-        parentChunkSize, 
-        parentChunkOverlap, 
-        chunkSize, 
-        chunkOverlap
-      );
-
-      // Collect all child texts across parents to generate batch embeddings in one call
-      const allChildTexts: string[] = [];
-      parentChildData.forEach(p => allChildTexts.push(...p.childChunks));
-      
+      const allChildTexts = parentChildData.flatMap((p) => p.childChunks);
       const allChildEmbeddings = await this.provider.embedTexts(allChildTexts, 'passage');
+      const zeroEmbedding = new Array<number>(this.provider.dimensions).fill(0);
 
-      let childEmbedIndex = 0;
-      for (let pIdx = 0; pIdx < parentChildData.length; pIdx++) {
+      let childIndex = 0;
+      parentChildData.forEach((parent, pIdx) => {
         const parentId = `${docId}-parent-${pIdx}`;
-        const parentText = parentChildData[pIdx].parentText;
-
-        // Store parent chunk without embedding (saves space)
-        const dummyEmbedding = new Array(this.provider.dimensions).fill(0);
-        await this.addMemory({
+        rows.push({
           id: parentId,
-          content: parentText,
-          metadata: { _isParent: true, _documentId: docId },
-          embedding: dummyEmbedding
+          content: parent.parentText,
+          embedding: zeroEmbedding,
+          metadata: { ...customMetadata, _isParent: true, _documentId: docId },
         });
-
-        // Store child chunks with pre-computed batch embeddings
-        const childTexts = parentChildData[pIdx].childChunks;
-        for (let cIdx = 0; cIdx < childTexts.length; cIdx++) {
+        parent.childChunks.forEach((childText, cIdx) => {
           const childId = `${docId}-child-${pIdx}-${cIdx}`;
-          const childMetadata = {
-            ...customMetadata,
-            _documentId: docId,
-            _parentId: parentId
-          };
-
-          await this.addMemory({
+          rows.push({
             id: childId,
-            content: childTexts[cIdx],
-            metadata: childMetadata,
-            embedding: allChildEmbeddings[childEmbedIndex++]
+            content: childText,
+            embedding: allChildEmbeddings[childIndex++],
+            metadata: { ...customMetadata, _documentId: docId, _parentId: parentId },
           });
           chunkIds.push(childId);
-        }
-      }
+        });
+      });
     } else {
-      // Flat Ingestion with Batch Embedding
       const chunks = chunkText(text, chunkSize, chunkOverlap);
       const embeddings = await this.provider.embedTexts(chunks, 'passage');
-
-      for (let i = 0; i < chunks.length; i++) {
+      chunks.forEach((chunk, i) => {
         const chunkId = `${docId}-chunk-${i}`;
-        const chunkMetadata = {
-          ...customMetadata,
-          _documentId: docId,
-          _chunkIndex: i,
-          _chunkCount: chunks.length
-        };
-
-        await this.addMemory({
+        rows.push({
           id: chunkId,
-          content: chunks[i],
-          metadata: chunkMetadata,
-          embedding: embeddings[i]
+          content: chunk,
+          embedding: embeddings[i],
+          metadata: { ...customMetadata, _documentId: docId, _chunkIndex: i, _chunkCount: chunks.length },
         });
         chunkIds.push(chunkId);
-      }
+      });
     }
 
+    this.db.insertMany(rows);
     return chunkIds;
   }
 
-  /**
-   * Retrieves a cached LLM response for a query based on semantic similarity.
-   */
+  /** Semantic-cache lookup by query similarity within a distance threshold. */
   async getSemanticCache(queryText: string, threshold = 0.05): Promise<string | null> {
     const queryEmbedding = await this.provider.embedText(queryText, 'query');
     return this.db.getCache(queryEmbedding, threshold);
   }
 
-  /**
-   * Caches an LLM response for a query.
-   */
   async setSemanticCache(queryText: string, responseText: string, ttlSeconds = 3600): Promise<void> {
     const queryEmbedding = await this.provider.embedText(queryText, 'query');
     this.db.setCache(queryText, responseText, queryEmbedding, ttlSeconds);
   }
 
-  /**
-   * Clears the semantic cache.
-   */
   clearCache(): void {
     this.db.clearCache();
   }
 
   /**
-   * Consolidates older, highly similar memories by clustering them and merging
-   * using a developer-provided summarizer LLM callback.
+   * Clusters overlapping memories and merges each cluster via the
+   * summarizer. The summary is stored before its sources are deleted, so
+   * a summarizer/embedding failure never loses data. Returns merge stats.
    */
   async consolidate(
     summarizer: (texts: string[]) => Promise<string>,
     options: ConsolidateOptions = {}
-  ): Promise<void> {
+  ): Promise<ConsolidateResult> {
+    const result: ConsolidateResult = { clustersMerged: 0, memoriesRemoved: 0, memoriesAdded: 0 };
     const threshold = options.threshold ?? 0.15;
-    const filter = options.filter;
+    if (!Number.isFinite(threshold) || threshold < 0) throw new RangeError('threshold must be a finite number >= 0');
+    const maxNeighbors = options.maxNeighbors ?? 30;
+    assertLimit(maxNeighbors);
+    const onError = options.onError ?? ((error: unknown) => console.error('Error consolidating cluster:', error));
 
-    // Retrieve all memories in the collection (without vector query)
-    const allMemories = this.db.getAll(filter);
-
-    if (allMemories.length <= 1) return;
+    const allMemories = this.db.getAll(options.filter);
+    if (allMemories.length <= 1) return result;
 
     const visited = new Set<string>();
 
-    for (let i = 0; i < allMemories.length; i++) {
-      const current = allMemories[i];
-      if (visited.has(current.id)) continue;
-      if (current.metadata._isParent) continue;
+    for (const current of allMemories) {
+      if (visited.has(current.id) || current.metadata._isParent) continue;
+      visited.add(current.id);
 
-      // Load full memory record containing its embedding float array
       const fullCurrent = this.db.getById(current.id);
-      if (!fullCurrent || !fullCurrent.embedding) continue;
+      if (!fullCurrent?.embedding) continue;
 
-      // Query database for nearest neighbors of current memory
-      const matches = this.db.query(fullCurrent.embedding, 30, filter);
-      const cluster: Memory[] = [];
+      const matches = this.db.query(fullCurrent.embedding, maxNeighbors, options.filter);
+      const cluster = matches.filter(
+        (m) => m.distance <= threshold && !m.memory.metadata._isParent
+      );
+      // db.query already excludes parents and visited-skipping is handled
+      // below; keep only unvisited members so clusters never overlap.
+      const fresh = cluster.filter((m) => !visited.has(m.memory.id) || m.memory.id === current.id);
+      if (fresh.length <= 1) continue;
 
-      for (const match of matches) {
-        if (visited.has(match.memory.id)) continue;
-        if (match.memory.metadata._isParent) continue;
+      const clusterMemories = fresh.map((m) => m.memory);
+      try {
+        const summary = await summarizer(clusterMemories.map((m) => m.content));
+        const mergedMetadata: Record<string, any> = {};
+        for (const member of clusterMemories) Object.assign(mergedMetadata, member.metadata);
+        delete mergedMetadata._parentId;
+        mergedMetadata._isConsolidated = true;
+        mergedMetadata._consolidatedCount = clusterMemories.length;
+        mergedMetadata._sourceIds = clusterMemories.map((m) => m.id);
 
-        if (match.distance <= threshold) {
-          cluster.push(match.memory);
+        await this.addMemory({ content: summary, metadata: mergedMetadata });
+        result.memoriesAdded += 1;
+
+        for (const member of clusterMemories) {
+          visited.add(member.id);
+          this.db.delete(member.id);
+          result.memoriesRemoved += 1;
         }
-      }
-
-      // Summarize and consolidate if there's overlap (> 1 similar memory)
-      if (cluster.length > 1) {
-        const clusterTexts = cluster.map(m => m.content);
-        
-        try {
-          const summary = await summarizer(clusterTexts);
-          
-          // Delete merged child memories
-          const clusterIds = cluster.map(m => m.id);
-          clusterIds.forEach(id => {
-            visited.add(id);
-            this.db.delete(id);
-          });
-
-          // Insert summarized memory back
-          const consolidatedMetadata = {
-            _isConsolidated: true,
-            _consolidatedCount: cluster.length,
-            _sourceIds: clusterIds
-          };
-
-          await this.addMemory({
-            content: summary,
-            metadata: consolidatedMetadata
-          });
-        } catch (e) {
-          console.error('Error consolidating cluster:', e);
-        }
+        result.clustersMerged += 1;
+      } catch (error) {
+        clusterMemories.forEach((m) => visited.add(m.id));
+        onError(error);
       }
     }
+
+    return result;
   }
 
-  /**
-   * Deletes a memory by its ID.
-   */
+  /** Fetches one memory by ID (embedding stripped) or null. */
+  getById(id: string): Memory | null {
+    const found = this.db.getById(id);
+    if (!found) return null;
+    const { embedding: _embedding, ...rest } = found;
+    return rest;
+  }
+
+  /** Counts memories, optionally narrowed by a metadata filter. */
+  count(filter?: Record<string, any>): number {
+    return this.db.count(filter);
+  }
+
   delete(id: string): void {
     this.db.delete(id);
   }
 
-  /**
-   * Clears all memories from the collection.
-   */
   clear(): void {
     this.db.clear();
   }
 
-  /**
-   * Closes the underlying database connection.
-   */
+  /** Idempotent: safe to call more than once. */
   close(): void {
     this.db.close();
   }
 
-  /**
-   * Returns whether the fast native sqlite-vec extension was successfully loaded.
-   */
   isVectorExtensionLoaded(): boolean {
     return this.db.getIsVectorExtensionLoaded();
   }

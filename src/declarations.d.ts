@@ -21,6 +21,10 @@ declare module 'mammoth' {
   export function extractRawText(options: { buffer: Buffer }): Promise<MammothResult>;
 }
 
+declare module 'bun:sqlite' {
+  export const Database: any;
+}
+
 declare module 'better-sqlite3' {
   const Database: any;
   export default Database;

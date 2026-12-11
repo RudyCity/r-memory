@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import { RMemory } from '../src/index.js';
 import type { EmbeddingProvider } from '../src/types.js';
 import { existsSync, unlinkSync } from 'node:fs';

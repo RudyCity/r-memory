@@ -12,6 +12,14 @@ export interface QueryResult {
   score?: number; // Combined RRF score for hybrid search
 }
 
+/** One row to persist through DatabaseAdapter.insertMany. */
+export interface MemoryInsert {
+  id: string;
+  content: string;
+  embedding: number[];
+  metadata: Record<string, any>;
+}
+
 export interface EmbeddingProvider {
   readonly dimensions: number;
   embedText(text: string, context?: 'query' | 'passage'): Promise<number[]>;
@@ -54,14 +62,27 @@ export interface LocalEmbeddingConfig {
 export interface ConsolidateOptions {
   filter?: Record<string, any>;
   threshold?: number; // Max cosine distance for clustering (default: 0.15)
+  /** Nearest-neighbour candidates inspected per memory (default: 30). */
+  maxNeighbors?: number;
+  /** Called when a cluster fails to consolidate; sources are kept intact. */
+  onError?: (error: unknown) => void;
+}
+
+export interface ConsolidateResult {
+  clustersMerged: number;
+  memoriesRemoved: number;
+  memoriesAdded: number;
 }
 
 export interface DatabaseAdapter {
   insert(id: string, content: string, embedding: number[], metadata: Record<string, any>): void;
+  /** Atomically upserts many rows in a single transaction. */
+  insertMany(rows: MemoryInsert[]): void;
   query(queryEmbedding: number[], limit: number, filter?: Record<string, any>): QueryResult[];
   queryLexical(queryText: string, limit: number, filter?: Record<string, any>): QueryResult[];
   getById(id: string): Memory | null;
   getAll(filter?: Record<string, any>): Memory[];
+  count(filter?: Record<string, any>): number;
   delete(id: string): void;
   clear(): void;
   close(): void;

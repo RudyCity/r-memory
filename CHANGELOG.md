@@ -4,6 +4,31 @@ All notable changes to this project will be documented in this file. The format 
 
 ---
 
+## [2.0.0] - 2026-12-11
+
+Internal rewrite of the storage and provider layers. Public API is
+preserved; the behavioural changes below are intentional fixes.
+
+### Fixed
+* **Filtered vector queries no longer drop matches**: vec0 applies `MATCH`+`k` before other `WHERE` clauses, so filtered native queries previously returned only matches inside the top-k window (often zero). Filtered queries now scan all candidates and return exact results; unfiltered queries keep the fast `k = limit` path.
+* **Parent chunks no longer pollute search results**: `_isParent` rows were returned as standalone memories. They are now excluded from semantic and lexical search and only surface through child-to-parent resolution.
+* **Native distances are now truly cosine**: vec0's default metric is L2, which made native ranking and cache/consolidation thresholds disagree with the portable fallback. Vec tables are migrated to `distance_metric=cosine` (schema v2, tracked per collection in `rmemory_schema_versions`); embeddings in the main table become the source of truth, so databases created in either mode can switch modes freely.
+* **Hybrid + time-decay ordering**: decay now scales the RRF score instead of rewriting distances and undoing the fusion ranking.
+* **FTS5 injection hardening**: lexical queries are tokenized into quoted `AND` terms; punctuation/operators in user text can no longer break or bend the `MATCH` expression (matching is now term-based rather than phrase-based).
+* **Chunker termination and structure**: the sliding window now guarantees progress when overlap approaches chunkSize (previously it could crawl one character at a time), and newlines are preserved so CSV/list structure survives ingestion.
+* **Consolidation is failure-safe**: the summary is stored before its sources are deleted, per-cluster failures report through `ConsolidateOptions.onError` (default: `console.error`), and merged metadata (scope/session) is retained.
+
+### Changed
+* Unified SQLite schema with a typed driver layer (`bun:sqlite` / `better-sqlite3`), prepared-statement caching, `PRAGMA synchronous = NORMAL` under WAL (atomic commits without per-transaction fsync; a crash may lose the last transaction but never corrupts), and bulk `insertMany` — document ingestion now writes in a single transaction.
+* Document parsers (`pdf-parse`, `mammoth`, `xlsx`) load lazily; text-only consumers no longer import them.
+* Local embedding providers memoize their initialization promise (no duplicate model loads under concurrency) and validate output dimensions with a clear error.
+* `OpenAIEmbeddingProvider` has one request path for single/batch calls, per-request timeout (`timeoutMs`, default 30s), batch chunking (`maxBatchSize`), injectable `fetchFn`, and refuses to store shorter-than-configured vectors.
+* `RMemory.getById()` / `RMemory.count()` added; `consolidate()` now returns `{ clustersMerged, memoriesRemoved, memoriesAdded }`; inputs (`limit`, `decayFactor`, empty content, filter value types, cache TTL/threshold) are validated.
+* Removed unused dependencies (`sharp`, `dotenv`) and dev tooling (`vitest`, `ts-node`, `@types/better-sqlite3`); tests run entirely on `bun test`. `prepare` now runs `tsc` directly so git installs work without Bun. Package ships only `dist/`.
+
+### Performance (1000 rows × 384 dims, Bun + native vec)
+* Insert ×1000: ~4080ms → ~600ms; document ingestion (134 chunks): ~540ms → ~30ms; lexical search unchanged or faster via a two-phase FTS-only ranking.
+
 ## [1.3.3] - 2026-11-12
 
 ### Fixed

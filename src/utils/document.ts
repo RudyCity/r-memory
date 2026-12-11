@@ -1,28 +1,24 @@
-import pdf from 'pdf-parse';
-import mammoth from 'mammoth';
-import * as XLSX from 'xlsx';
-
 /**
- * Extracts raw text from a PDF document buffer.
+ * Document text extraction and chunking.
+ *
+ * Parser libraries (pdf-parse, mammoth, xlsx) are imported lazily inside
+ * each extractor so consumers that only use text memories never load them.
  */
+
 export async function extractTextFromPDF(buffer: Buffer): Promise<string> {
-  // pdf-parse library exports a default function
+  const { default: pdf } = await import('pdf-parse');
   const data = await pdf(buffer);
   return data.text || '';
 }
 
-/**
- * Extracts raw text from a Microsoft Word (.docx) document buffer.
- */
 export async function extractTextFromDocx(buffer: Buffer): Promise<string> {
+  const mammoth = await import('mammoth');
   const result = await mammoth.extractRawText({ buffer });
   return result.value || '';
 }
 
-/**
- * Extracts comma-separated spreadsheet data from an Excel (.xlsx, .xls, .csv) document buffer.
- */
 export async function extractTextFromXlsx(buffer: Buffer): Promise<string> {
+  const XLSX = await import('xlsx');
   const workbook = XLSX.read(buffer, { type: 'buffer' });
   let text = '';
   for (const sheetName of workbook.SheetNames) {
@@ -35,43 +31,49 @@ export async function extractTextFromXlsx(buffer: Buffer): Promise<string> {
   return text;
 }
 
+function assertChunkParams(chunkSize: number, chunkOverlap: number): void {
+  if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0) {
+    throw new RangeError('chunkSize must be a positive integer');
+  }
+  if (!Number.isSafeInteger(chunkOverlap) || chunkOverlap < 0 || chunkOverlap >= chunkSize) {
+    throw new RangeError('chunkOverlap must be an integer with 0 <= chunkOverlap < chunkSize');
+  }
+}
+
 /**
- * Splitting text into smaller semantic passages using a sliding window approach with word alignment.
- * 
- * @param text The full text to split
- * @param chunkSize The maximum size of each chunk (characters)
- * @param chunkOverlap The overlap size between consecutive chunks (characters)
+ * Splits text into chunks with a sliding window and word-boundary alignment.
+ *
+ * Whitespace runs are collapsed to single spaces but newlines are kept, so
+ * structured text (CSV rows, lists, code) retains its line structure.
+ * The window advances by at least half of chunkSize per step, which keeps
+ * termination guaranteed even when the overlap is close to chunkSize and
+ * word-boundary trimming shortens a chunk below the overlap.
  */
 export function chunkText(text: string, chunkSize = 500, chunkOverlap = 100): string[] {
-  if (chunkSize <= 0) throw new Error('chunkSize must be greater than 0');
-  if (chunkOverlap < 0 || chunkOverlap >= chunkSize) {
-    throw new Error('chunkOverlap must be non-negative and less than chunkSize');
-  }
+  assertChunkParams(chunkSize, chunkOverlap);
 
+  const normalized = text.replace(/\r\n?/g, '\n').replace(/[ \t]+/g, ' ');
+  const minStep = Math.max(1, Math.floor(chunkSize / 2));
   const chunks: string[] = [];
-  const normalizedText = text.replace(/\r\n/g, '\n').replace(/\s+/g, ' ');
-  let index = 0;
 
-  while (index < normalizedText.length) {
-    let end = index + chunkSize;
-    let chunk = normalizedText.substring(index, end);
+  let start = 0;
+  while (start < normalized.length) {
+    let end = Math.min(start + chunkSize, normalized.length);
 
-    // Align with word boundary if not at the very end of the text
-    if (end < normalizedText.length) {
-      const lastSpace = chunk.lastIndexOf(' ');
-      // Only align if space is found in the last 20% of the chunk
-      if (lastSpace > chunkSize * 0.8) {
-        chunk = chunk.substring(0, lastSpace);
+    if (end < normalized.length) {
+      const lastSpace = normalized.lastIndexOf(' ', end - 1);
+      const lastNewline = normalized.lastIndexOf('\n', end - 1);
+      const boundary = Math.max(lastSpace, lastNewline);
+      if (boundary > start + chunkSize * 0.8) {
+        end = boundary;
       }
     }
 
-    const trimmed = chunk.trim();
-    if (trimmed) {
-      chunks.push(trimmed);
-    }
+    const trimmed = normalized.slice(start, end).trim();
+    if (trimmed) chunks.push(trimmed);
 
-    const step = chunk.length - chunkOverlap;
-    index += step > 0 ? step : 1; // Safely advance by at least 1 character
+    if (end >= normalized.length) break;
+    start = Math.max(end - chunkOverlap, start + minStep);
   }
 
   return chunks;
@@ -82,10 +84,7 @@ export interface ParentChildChunks {
   childChunks: string[];
 }
 
-/**
- * Splits text hierarchically into parent chunks and child chunks.
- * Useful for Parent-Child retrieval.
- */
+/** Splits text hierarchically into parent chunks and smaller child chunks. */
 export function chunkTextParentChild(
   text: string,
   parentSize = 1000,
@@ -93,13 +92,10 @@ export function chunkTextParentChild(
   childSize = 200,
   childOverlap = 50
 ): ParentChildChunks[] {
-  const parents = chunkText(text, parentSize, parentOverlap);
-  
-  return parents.map(parentText => {
-    const childChunks = chunkText(parentText, childSize, childOverlap);
-    return {
-      parentText,
-      childChunks
-    };
-  });
+  assertChunkParams(parentSize, parentOverlap);
+  assertChunkParams(childSize, childOverlap);
+  return chunkText(text, parentSize, parentOverlap).map((parentText) => ({
+    parentText,
+    childChunks: chunkText(parentText, childSize, childOverlap),
+  }));
 }

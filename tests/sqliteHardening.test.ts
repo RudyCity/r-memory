@@ -91,12 +91,10 @@ describe("SQLite memory P0/P1 hardening", () => {
     const db = new SQLiteAdapter(tempDb(), "rollback", 3);
     try {
       db.insert("same", "original", [1, 0, 0], {});
-      const internal = (db as any).db;
-      const originalPrepare = internal.prepare.bind(internal);
-      internal.prepare = (sql: string) => sql.includes("INSERT INTO vec_memories_rollback") ?
-        { run: () => { throw new Error("forced vector failure"); } } : originalPrepare(sql);
-      expect(() => db.insert("same", "changed", [0, 1, 0], {})).toThrow("forced vector failure");
-      internal.prepare = originalPrepare;
+      // Force the vec0 write to fail by removing the vec table; the meta
+      // upsert in the same transaction must roll back with it.
+      (db as any).db.exec("DROP TABLE vec_memories_rollback");
+      expect(() => db.insert("same", "changed", [0, 1, 0], {})).toThrow();
       expect(db.getById("same")?.content).toBe("original");
       expect(db.getById("same")?.embedding).toEqual([1, 0, 0]);
     } finally { db.close(); }

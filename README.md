@@ -53,9 +53,19 @@ Node.js (install the native driver explicitly):
 npm install r-memory better-sqlite3
 ```
 
-The Node.js addon requires a compatible prebuilt binary or C++ build tools. `sharp` is required for local image decoding; `pdf-parse`, `mammoth`, and `xlsx` are needed only for document ingestion.
+The Node.js addon requires a compatible prebuilt binary or C++ build tools. `pdf-parse`, `mammoth`, and `xlsx` are loaded lazily and are only needed for document ingestion.
 
 ---
+
+### v2.0 changes (from 1.x)
+
+* **Cosine everywhere**: native vec0 tables now use `distance_metric=cosine` (auto-migrated on first open; schema version tracked per collection). Existing databases keep working — embeddings in the main table are the source of truth, so fallback-created databases gain native acceleration when reopened with the extension available, and vice versa.
+* **Filtered queries are exact**: filtering by metadata no longer only considers the top-k neighbours — matches beyond the nearest window are found (slower on huge filtered native queries, by necessity of vec0's ranking model).
+* **Parent chunks never appear as standalone results**; they are only returned through child resolution, with the child text kept in `metadata._childContent`.
+* **Hybrid + decay** scales the RRF score by recency instead of rewriting distances.
+* **Lexical search** tokenizes input into quoted terms (safe against FTS5 syntax injection; term-AND semantics instead of phrase).
+* **Durability**: WAL with `synchronous = NORMAL` — commits are atomic and fast; a power loss can drop the last transaction but cannot corrupt the database.
+* New APIs: `getById()`, `count(filter)`, `DatabaseAdapter.insertMany()`; `consolidate()` returns merge statistics and accepts `onError` / `maxNeighbors`. `OpenAIEmbeddingProvider` accepts `timeoutMs`, `maxBatchSize`, and an injectable `fetchFn`. Removed unused dependencies (`sharp`, `dotenv`).
 
 ### SQL safety and upsert behavior
 
