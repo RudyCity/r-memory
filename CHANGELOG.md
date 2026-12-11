@@ -4,6 +4,33 @@ All notable changes to this project will be documented in this file. The format 
 
 ---
 
+## [3.3.0] - 2026-12-11
+
+Remaining-gaps pass over v3.2. Still library-only (no CLI/MCP/HTTP surface), schema v6 migrates in place, full-export bundles move to v4 (v3 still imports).
+
+### Fixed
+* **Capture privacy**: masking now applies at capture time (strict refuses), with redacted kinds recorded; raw secrets no longer sit in the queue.
+* **Stuck extractions**: `extractQueueRun` reaps rows stuck in `extracting` past their lease (`leaseMs`, default 15m) back to pending, or to `failed` at `maxAttempts`.
+* **Skill indexing privacy**: file contents are masked/refused per policy before hashing, chunking, and embedding, with redactions recorded in document metadata.
+* **Cross-instance recall-cache freshness**: cached candidate sets are dropped when the SQLite `data_version` moves (another connection/process committed writes).
+* **Read-only recall/get paths**: access recording and cache reaping no longer attempt writes on read-only connections.
+
+### Added
+* **Unified recall** (`recallUnified`): fused memory + document rankings with `searchType`, shared `offset` pagination, and `pack`/`budgetChars` character-budget packing (also on plain `recall()`).
+* **Bulk verbs**: `forgetByTag`, `forgetCold`, `forgetAll`; `contradictions()` listing with `undoContradiction` and `undoSupersede` (restores the old memory); `feedbackHelpful`/`feedbackUnhelpful`.
+* **Document hierarchy**: `parentId` on ingest/`upsertDocument`, `listDocumentChildren`, `documentBreadcrumbs`, `documentDescendants`, cycle/depth-guarded `moveDocument` (max depth 10), plus `documentSimilar`/`documentDuplicates` over mean chunk vectors.
+* **Batch + safety APIs**: `rememberMany` (upfront validation), `readOnly` open mode with `ReadOnlyError` guards on write verbs, structured error taxonomy (`MemoryError`/`NotFoundError`/`errorCodeOf`).
+* **Full export v4**: tombstones, timeline, capture observations, and the skill registry round-trip through `exportAll`/`importAll`.
+* **Embedding cache bounds**: `maxEntries` oldest-first eviction, `ttlMs` expiry, within-batch and concurrent-call deduplication.
+* **Skill usage/approval**: `recordSkillUsage`, `approveSkill`.
+
+### Evidence
+* CI workflow (`.github/workflows/ci.yml`): strict typecheck + bun tests, Node smoke, build + examples bundle.
+* `scripts/quality-eval.mjs`: planted-paraphrase eval against the real local model — recall@1 37.5%, recall@5 100% (n=16, EN+ID).
+* All four examples executed against real models (multimodal section of `test-memory` skips by design: its fixture image is absent on this machine).
+* Node smoke now asserts the sqlite-vec extension actually loads under Node.
+* `better-sqlite3` is a devDependency: `test:node` passes from a clean `bun install`.
+
 ## [3.2.0] - 2026-12-11
 
 Gap-closing pass over v3.1: correctness fixes (CRLF chunk offsets, validity windows, Indonesian polarity), the remaining library surfaces (health, room summaries, capture queue, skill library), and the missing evidence (extractor tests, bench harness, real SigLIP smoke, examples executed, clean-clone Node smoke). Still library-only: no CLI/MCP/HTTP surface.

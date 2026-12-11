@@ -41,7 +41,7 @@ const dir = mkdtempSync(join(tmpdir(), 'rmemory-node-smoke-'));
 const dbPath = join(dir, 'smoke.db');
 try {
   const mem = new RMemory({ dbPath, embeddingProvider: provider });
-  check('sqlite driver opens under Node', typeof mem.isVectorExtensionLoaded() === 'boolean');
+  check('sqlite-vec extension loads under Node (native path)', mem.isVectorExtensionLoaded() === true);
 
   const deployId = await mem.remember({ content: 'Deploy v2.1 to staging at 3pm', tags: ['deploy'] });
   const dbId = await mem.remember({ content: 'Database runs on Postgres port 5432', tags: ['db'] });

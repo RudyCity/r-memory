@@ -112,6 +112,12 @@ findable as keywords too.
 | `clear()` / `close()` | Clear memories+vectors+tags+edges+room links+cache (rooms, documents, timeline, and tombstones are kept); idempotent close. |
 | `recallCacheStats()` / `clearRecallCache()` | Inspect/drop the in-memory recall candidate cache. |
 | `doctor()` / `verify()` / `repair(options?)` | Health report (schema, index sync, FTS, integrity, cache), strict verification, and derivative-index rebuild (+ optional `reembedMissing`). |
+| `recallUnified(options?)` | Fused memory + document chunk ranking (`searchType: all\|memory\|doc`), with the same `offset` pagination and `pack`/`budgetChars` packing as `recall()`. |
+| `rememberMany(inputs)` | Batch store with upfront shape validation of every row. |
+| `forgetByTag(tag, options?)` / `forgetCold(options?)` / `forgetAll(options?)` | Bulk soft-delete (or hard-erase with `{ hard: true }`). |
+| `contradictions()` / `undoContradiction(a, b)` / `undoSupersede(old, new)` | List contradiction pairs, remove contradiction links, or undo a supersession (restoring the old memory). |
+| `feedbackHelpful(id)` / `feedbackUnhelpful(id)` | Adjust importance by ±0.1 (clamped), returning the new value. |
+| `recordSkillUsage(slug)` / `approveSkill(slug)` | Skill usage counter and approval flag. |
 | `roomSummary(slug)` / `saveRoomSummaryDocument(slug)` | Deterministic type-grouped room digest; optionally stored as a searchable document. |
 | `capture(input)` / `captureStatus()` / `extractQueueRun(options?)` | Queue raw conversation turns, then extract them into memories later (offline sentence splitting by default, or a custom extractor) under a budget with retries. |
 
@@ -188,6 +194,13 @@ the extracted text are masked before chunking/embedding (recorded as
 mode. Semantic chunk search uses a vec0 chunk index when available, with
 the exact JS cosine fallback otherwise.
 
+Documents form a hierarchy (max depth 10): pass `parentId` to
+`addDocument()`, create text documents directly with `upsertDocument()`,
+reparent with `moveDocument()` (cycle- and depth-guarded), and walk the
+tree with `listDocumentChildren()`, `documentBreadcrumbs()`, and
+`documentDescendants()`. `documentSimilar(target)` and
+`documentDuplicates()` compare mean chunk vectors.
+
 ## Skill library
 
 Index a skill directory (text files such as `SKILL.md`) so agents can find
@@ -207,7 +220,10 @@ await memory.searchSkills('deploy rollback procedure');
 ## Capture queue
 
 Queue raw conversation turns with no embedding and no LLM call, then turn
-them into memories later under a budget:
+them into memories later under a budget. Privacy masking applies at
+capture time (raw secrets never sit in the queue), and turns stuck in
+`extracting` past their lease are reaped back to pending (or failed at
+`maxAttempts`) at the start of each run:
 
 ```ts
 memory.capture({ sessionId: 'chat-1', role: 'user', content: '...' });
@@ -303,24 +319,31 @@ of the same normalized value is refused with `RejectedValueError` until
   `memories`) get their own prefixed tables inside it.
 - WAL mode with `synchronous = NORMAL`: commits are atomic without an
   fsync per transaction.
-- Schema v5 migrates earlier databases in place on open: a denormalized
+- Schema v6 migrates earlier databases in place on open: a denormalized
   `tags_text` column joins the FTS index (content + tags + type become
   keyword-searchable), chunks gain char offsets and a vec0 chunk index,
   typed columns/tags/types are backfilled from metadata, legacy
   document-as-memory rows are moved into the document tables, and the
-  capture-queue/skill-registry tables are added. No data loss by design.
-  Point-in-time recall (`at`) also intersects each memory's
-  `validFrom`/`validUntil` interval.
+  capture-queue/skill-registry/document-hierarchy columns are added. No
+  data loss by design. Point-in-time recall (`at`) also intersects each
+  memory's `validFrom`/`validUntil` interval. Full export bundles (v4)
+  carry tombstones, timeline, capture queue, and the skill registry
+  alongside memories/documents; v3 bundles still import.
 - Vector tables are a rebuildable index over the embedding BLOBs; the BLOBs
   are the source of truth, so fallback↔native mode switches lose nothing.
+- `readOnly: true` opens an existing database without write access: reads
+  work (access counters simply stop updating), write verbs throw
+  `ReadOnlyError`. The in-memory recall cache also self-invalidates when
+  another connection commits writes (SQLite `data_version` check).
 
 ## Examples & tests
 
 ```bash
 bun run build           # tsc → dist/
-bun test                # 143 tests (bun:test, no model downloads)
+bun test                # 163 tests (bun:test, no model downloads)
 bun run test:node       # Node + better-sqlite3 smoke over dist/
 bun run bench           # latency/throughput harness (fake embedder, counts 100,1000,10000)
+bun run eval:quality    # paraphrase recall@1/@5 with the real local model (16 planted pairs)
 RMEM_REAL_MODEL=1 bun run smoke:model   # opt-in real local model round-trips (text + SigLIP)
 bun run example         # text + multimodal demo (downloads models on first run)
 bun run example:document

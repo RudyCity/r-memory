@@ -318,3 +318,29 @@ strict tsc clean; Node smoke PASS; real-model smokes PASS (text +
 SigLIP); bench executed; examples executed; largest src file 996 lines
 (`store.ts`, within the repo's 1000-line rule); forbidden-name sweep
 clean; no CLI/MCP/HTTP surface added (library-only constraint kept).
+
+## v3.3 remaining-gaps pass (feat/v3.3-remaining)
+
+| Gap | Fix | Evidence |
+|---|---|---|
+| Raw secrets in capture queue | mask/refuse at capture time; `redacted_kinds` column (schema v6) | v33 tests (masked content + kinds; strict refuses, queue stays empty) |
+| Stuck `extracting` rows | lease reaper at extract start (pending vs failed by attempts) | v33 tests (raw-SQL stuck rows recovered / failed at cap) |
+| Skill indexing unmasked | privacy applied per file before hash/embed/store, kinds in doc metadata | v33 test |
+| Recall cache stale across instances | SQLite `data_version` sync clears cache on foreign commits | v33 two-engine same-file test |
+| Read-path writes on read-only DBs | access recording + cache reaping become no-ops read-only | v33 read-only tests |
+| Full export losses | bundle v4: tombstones, timeline, observations, skills round-trip; v3 still imports | v33 round-trip test (tombstone still refuses after restore) |
+| No unified/pack/pagination | `recallUnified`, `pack`/`budgetChars`, `offset` on recall+unified | v33 tests |
+| No bulk/undo/feedback | `forgetByTag/Cold/All`, `contradictions`+undo, `undoSupersede`, `feedback*` | v33 tests |
+| Flat documents only | hierarchy: parentId/upsert/move/breadcrumbs/descendants, depth ≤10, cycle guard; `documentSimilar`/`documentDuplicates` via mean chunk vectors | v33 tests |
+| No batch/read-only/structured errors | `rememberMany`, `readOnly` open + `ReadOnlyError` guards, `MemoryError` taxonomy (`errorCodeOf`) | v33 tests |
+| Unbounded embedding cache | maxEntries eviction, ttlMs expiry, in-flight + within-batch dedup | v33 tests (size bound, concurrent single inner call) |
+| No CI | `.github/workflows/ci.yml` (bun test+typecheck, node smoke, build+bundle) — YAML validated locally; not executed on a runner from here | `python yaml.safe_load` OK |
+| Quality unmeasured | `scripts/quality-eval.mjs`: 16 planted EN+ID paraphrases vs real model — recall@1 37.5%, recall@5 100% | eval output in session |
+| Examples unexecuted | all 4 run in temp dirs vs real models (multimodal section skips by design: fixture image absent) | example output in session |
+| Node smoke didn't assert vec | asserts `isVectorExtensionLoaded() === true` under Node | test:node PASS |
+
+Suite after v3.3: **163 tests pass, 0 fail** (`bun test`, 14 files);
+strict tsc clean; Node smoke PASS with vec assertion; largest src file
+998 lines (`engine.ts` — hierarchy/bulk/update/write blocks extracted to
+`engine-documents.ts`/`maintenance.ts`/`store-write.ts` to stay under the
+repo limit); forbidden-name sweep clean.
