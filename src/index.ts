@@ -11,6 +11,7 @@
 export { RMemory } from './core/engine.js';
 export type { ContradictionPair } from './core/maintenance.js';
 export { offlineExtract } from './core/capture.js';
+export { capChunkSize } from './core/engine-documents.js';
 export {
   accessSignal,
   cosineDistance,

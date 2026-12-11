@@ -51,6 +51,8 @@ function needsE5Prefix(modelName: string): boolean {
 export class LocalTextEmbeddingProvider implements EmbeddingProvider {
   readonly dimensions: number;
   readonly identity: string;
+  /** EmbeddingGemma accepts 2048 tokens. */
+  readonly maxSeqLen = 2048;
   private modelName: string;
   private device: string;
   private dtype: string;
@@ -121,6 +123,8 @@ interface SiglipRuntime {
 export class LocalSiglipEmbeddingProvider implements EmbeddingProvider {
   readonly dimensions: number;
   readonly identity: string;
+  /** SigLIP text tower truncates at 64 tokens. */
+  readonly maxSeqLen = 64;
   private modelId: string;
   private device: string;
   private dtype: string;

@@ -14,7 +14,7 @@ import { basename, join, relative, resolve } from 'node:path';
 import type { DocumentSearchResult, EmbeddingProvider, PrivacyMode, SkillDetail, SkillIndexResult, SkillRecord } from './types.js';
 import type { SQLiteStore } from './store.js';
 import { chunkTextDetailed } from './documents.js';
-import { searchDocumentChunks } from './engine-documents.js';
+import { capChunkSize, searchDocumentChunks } from './engine-documents.js';
 import { detectSecretKinds, maskSecrets } from './privacy.js';
 import { SecretDetectedError } from '../errors.js';
 
@@ -114,7 +114,8 @@ export async function indexSkillDirectoryOf(deps: SkillDeps, dirPath: string): P
   const now = Date.now();
   for (const file of files) {
     const docId = `skill/${slug}/${file.rel}`;
-    const detailed = chunkTextDetailed(file.content, 800, 100);
+    const capped = capChunkSize(deps.provider, 800, 100);
+    const detailed = chunkTextDetailed(file.content, capped.chunkSize, capped.chunkOverlap);
     const embeddings = detailed.length > 0 ? await deps.provider.embedTexts(detailed.map((c) => c.text), 'passage') : [];
     deps.store.insertDocumentWithChunks(
       {

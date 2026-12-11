@@ -41,6 +41,22 @@ function assertLimit(limit: number): void {
   }
 }
 
+/**
+ * Caps an embedding chunk size at ~4 chars per model token when the
+ * provider declares `maxSeqLen`, so embedded chunks are not silently
+ * truncated by the model tokenizer. Overlap is scaled down with it.
+ */
+export function capChunkSize(
+  provider: EmbeddingProvider,
+  chunkSize: number,
+  chunkOverlap: number,
+): { chunkSize: number; chunkOverlap: number } {
+  const maxChars = provider.maxSeqLen ? Math.floor(provider.maxSeqLen * 4) : undefined;
+  if (maxChars === undefined || chunkSize <= maxChars) return { chunkSize, chunkOverlap };
+  const capped = Math.max(4, maxChars);
+  return { chunkSize: capped, chunkOverlap: Math.min(chunkOverlap, Math.floor(capped * 0.5)) };
+}
+
 function applyPrivacyToText(text: string, mode: PrivacyMode): { text: string; kinds: string[]; count: number } {
   if (mode === 'off') return { text, kinds: [], count: 0 };
   const kinds = detectSecretKinds(text);
@@ -98,7 +114,8 @@ export async function ingestDocument(
   if (options.parentChild) {
     const parentChunkSize = options.parentChunkSize ?? 1000;
     const parentChunkOverlap = options.parentChunkOverlap ?? Math.min(200, Math.floor(parentChunkSize * 0.2));
-    const parentChildData = chunkTextParentChildDetailed(text, parentChunkSize, parentChunkOverlap, chunkSize, chunkOverlap);
+    const cappedChild = capChunkSize(provider, chunkSize, chunkOverlap);
+    const parentChildData = chunkTextParentChildDetailed(text, parentChunkSize, parentChunkOverlap, cappedChild.chunkSize, cappedChild.chunkOverlap);
 
     const allChildTexts = parentChildData.flatMap((p) => p.children.map((c) => c.text));
     const allChildEmbeddings = await provider.embedTexts(allChildTexts, 'passage');
@@ -135,7 +152,8 @@ export async function ingestDocument(
       });
     });
   } else {
-    const chunks = chunkTextDetailed(text, chunkSize, chunkOverlap);
+    const capped = capChunkSize(provider, chunkSize, chunkOverlap);
+    const chunks = chunkTextDetailed(text, capped.chunkSize, capped.chunkOverlap);
     const embeddings = await provider.embedTexts(chunks.map((c) => c.text), 'passage');
     chunks.forEach((chunk, i) => {
       const chunkId = `${docId}-chunk-${i}`;
@@ -198,7 +216,8 @@ export async function upsertTextDocument(
 
   const existing = store.getDocument(docId);
   const now = Date.now();
-  const detailed = chunkTextDetailed(text, 800, 100);
+  const capped = capChunkSize(provider, 800, 100);
+  const detailed = chunkTextDetailed(text, capped.chunkSize, capped.chunkOverlap);
   const embeddings = detailed.length > 0 ? await provider.embedTexts(detailed.map((c) => c.text), 'passage') : [];
   store.insertDocumentWithChunks(
     {

@@ -28,6 +28,7 @@ export interface OpenAIEmbeddingConfig {
 export class OpenAIEmbeddingProvider implements EmbeddingProvider {
   readonly dimensions: number;
   readonly identity: string;
+  readonly maxSeqLen: number;
   private baseURL: string;
   private apiKey: string;
   private model: string;
@@ -46,6 +47,7 @@ export class OpenAIEmbeddingProvider implements EmbeddingProvider {
     this.maxBatchSize = config.maxBatchSize && config.maxBatchSize > 0 ? Math.floor(config.maxBatchSize) : 2048;
     this.fetchFn = config.fetchFn || fetch;
     this.identity = `openai-compatible:${this.baseURL}:${this.model}:${this.dimensions}:${this.sendDimensionsParam}`;
+    this.maxSeqLen = this.model.includes('ada-002') ? 1536 : 8191;
   }
 
   async embedText(text: string, _context?: 'query' | 'passage'): Promise<number[]> {

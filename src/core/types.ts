@@ -123,6 +123,12 @@ export interface EmbeddingProvider {
    * Defaults to the constructor name + dimensions when unset.
    */
   readonly identity?: string;
+  /**
+   * Maximum input tokens the model accepts (optional). When set, document
+   * chunk sizes are capped at ~4 chars/token so embedded chunks are not
+   * silently truncated by the model tokenizer.
+   */
+  readonly maxSeqLen?: number;
 }
 
 export interface PrivacyConfig {

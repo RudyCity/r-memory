@@ -381,3 +381,49 @@ describe('embedding cache bounds + dedup', () => {
     }
   });
 });
+
+describe('newer-schema guard + token-aware chunking', () => {
+  it('refuses to open a database stamped with a newer schema (writable and read-only)', async () => {
+    const { SQLiteStore } = await import('../src/core/store.js');
+    const { openDatabase } = await import('../src/database/driver.js');
+    const dir = mkdtempSync(join(tmpdir(), 'rmemory-newer-'));
+    const dbPath = join(dir, 'future.db');
+    try {
+      const raw = openDatabase(dbPath);
+      raw.exec('CREATE TABLE rmemory_schema_versions (collection TEXT PRIMARY KEY, version INTEGER NOT NULL)');
+      raw.prepare('INSERT INTO rmemory_schema_versions VALUES (?, ?)').run('memories', 99);
+      raw.exec('CREATE TABLE IF NOT EXISTS memories_memories (rowid INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL)');
+      raw.close();
+
+      expect(() => new SQLiteStore(dbPath, 'memories', 4)).toThrow(/newer than the supported/);
+      expect(() => new SQLiteStore(dbPath, 'memories', 4, { readOnly: true })).toThrow(/newer than the supported/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('caps embedded chunk sizes at ~4 chars per provider token', async () => {
+    const provider = { ...hashProvider(32), maxSeqLen: 10 };
+    await withEngine(
+      async ({ mem }) => {
+        await mem.addDocument({
+          pathOrBuffer: Buffer.from('word '.repeat(600)),
+          type: 'txt',
+        });
+        const doc = mem.listDocuments()[0];
+        const chunks = (mem as unknown as { store: { listDocumentChunks(id: string): Array<{ content: string }> } }).store.listDocumentChunks(doc.id);
+        expect(chunks.length).toBeGreaterThan(10);
+        for (const chunk of chunks) expect(chunk.content.length).toBeLessThanOrEqual(40);
+      },
+      { provider },
+    );
+  });
+
+  it('built-in providers declare maxSeqLen', async () => {
+    const { LocalTextEmbeddingProvider, LocalSiglipEmbeddingProvider, OpenAIEmbeddingProvider } = await import('../src/index.js');
+    expect(new LocalTextEmbeddingProvider().maxSeqLen).toBe(2048);
+    expect(new LocalSiglipEmbeddingProvider().maxSeqLen).toBe(64);
+    expect(new OpenAIEmbeddingProvider().maxSeqLen).toBe(8191);
+    expect(new OpenAIEmbeddingProvider({ model: 'text-ada-002' }).maxSeqLen).toBe(1536);
+  });
+});

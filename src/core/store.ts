@@ -207,6 +207,12 @@ export class SQLiteStore {
       if (!exists) {
         throw new Error('Database does not exist (read-only open requires an existing database file)');
       }
+      const existingVersion = schemaVersionOf(this.db, this.collection);
+      if (existingVersion > SCHEMA_VERSION) {
+        throw new Error(
+          `Database schema v${existingVersion} is newer than the supported v${SCHEMA_VERSION}; upgrade r-memory to open it`,
+        );
+      }
       return;
     }
     this.db.exec('PRAGMA journal_mode = WAL');
@@ -226,6 +232,11 @@ export class SQLiteStore {
     }
 
     let version = schemaVersionOf(this.db, this.collection);
+    if (version > SCHEMA_VERSION) {
+      throw new Error(
+        `Database schema v${version} is newer than the supported v${SCHEMA_VERSION}; upgrade r-memory to open it`,
+      );
+    }
 
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS ${t.memories} (
