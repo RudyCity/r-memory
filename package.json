@@ -5,6 +5,11 @@
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "type": "module",
+  "bin": {
+    "r-memory": "./dist/cli.js",
+    "r-memory-mcp": "./dist/mcp.js",
+    "r-memory-serve": "./dist/server.js"
+  },
   "files": [
     "dist"
   ],
