@@ -1,11 +1,11 @@
 # Scaling r-memory toward 1M+ memories: design notes & evidence
 
-Status: **Workstreams 1–2 implemented** (this document records the baseline,
+Status: **Workstreams 1–5 implemented** (this document records the baseline,
 the decisions, and measured before/after numbers). Workstream 4 landed
-concurrently in v3.5. Workstreams 3, 5, 6 are evaluated below with the next
-steps sequenced. Nothing in this pass changes the public API contract:
-all new surface is additive, and schema v6 → v7 is a lossless in-place
-migration.
+concurrently in v3.5. Workstream 6 is partially addressed (quantized
+shadow storage; tuning still open). Nothing in this pass changes the
+public API contract: all new surface is additive, and schema v6 → v7 →
+v8 is a lossless in-place migration chain.
 
 Methodology for every number below: `scripts/bench.mjs` (deterministic
 fake embedder, 384-dim hash vectors, no model inference counted anywhere).
@@ -116,25 +116,41 @@ regardless of future indexes/statistics. Measured after the fix:
 `remember` ×300 = 728 ms (vs 591 ms pre-v7 — the honest index-write cost),
 consolidate = 709 ms (vs 704 ms).
 
-## Workstream 3 — vector search: evaluation, not yet implemented
+## Workstream 3 — vector search: int8 candidate generation (implemented, opt-in)
 
-Exact sqlite-vec (`vec0`, brute-force cosine; the 0.1.x extension exposes
-no IVF/HNSW) measured: 28 ms @10k, 279 ms @100k (limit 5, 384d). The curve
-is linear ⇒ ~2.8 s projected at 1M, versus the 300 ms SLO. Exact search
-alone cannot meet the SLO at 1M; no approximation is claimed anywhere in
-this release. Sequenced next steps, each gated on recall@10 ≥ 0.95 vs the
-exact brute-force ranking on the same deterministic fixture (per the
-"correctness > speed" principle):
+Exact sqlite-vec (`vec0`, brute-force cosine; the installed extension
+v0.1.9 exposes no IVF/HNSW) measured: 28 ms @10k, 279 ms @100k (limit 5,
+384d). The curve is linear ⇒ ~2.8 s projected at 1M, versus the 300 ms
+SLO. Implemented in schema v8 (additive):
 
-1. int8-quantized vec0 shadow index + float32 rescoring of top-100
-   candidates (expected: same exact top-10 in practice; must be proven
-   per-dataset, not asserted).
-2. Logical partitioning by room/collection scope already supported by
-   `scopeWhere` — when a query is room-scoped, the vec search should run
-   only over that partition (candidate cap per leg + early termination).
-3. `deadlineMs` budget on `recall` with graceful degradation and an
-   `explain` mode reporting per-leg contribution (vector/keyword/
-   salience/recency) — API design only so far; not implemented.
+- `vec_quantized_memories_<collection>`: a `vec0` shadow table of
+  `int8[dim]` vectors (1 byte/dim), dual-written on insert/update/delete
+  and backfilled on open/migration via `vec_quantize_int8(blob, 'unit')`.
+  Backfill is a batched JS loop — vec0 rejects table-sourced
+  `INSERT...SELECT` into an int8 column, while the parameterized form
+  (also used on the write path) is accepted.
+- `store.queryVectorQuantized(query, limit, scope, { candidateK })`:
+  MATCH against the shadow index (adaptive widening for filtered scopes,
+  same `CROSS JOIN ... NOT INDEXED` planner pinning as the exact path),
+  then exact float32 rescoring of the candidate pool. Returned distances
+  are exact; only candidate generation is approximate. Falls back to the
+  exact path when the extension/shadow is unavailable.
+- `recall({ quantized: true, quantizedCandidates })` opts the recall
+  vector leg in; default remains exact search. The recall cache key
+  includes the quantized mode.
+
+Quality gate (`tests/quantized-recall.test.ts`, clustered fixture,
+600×64d, 30 queries): **recall@10 = 1.000 and top-1 30/30** at the default
+candidate pool and down to candidateK=100; at candidateK ≥ corpus size
+the ranking and distances reproduce the exact search precisely. Caveat:
+well-separated clusters are an easy fixture — int8 error is small
+relative to inter-cluster gaps. Real-embedding loss must be measured
+with `scripts/quality-eval.mjs` before quantized mode is made default;
+it stays opt-in until then. Note the shadow costs +1 byte/dim/row on top
+of the float32 BLOB + float vec0 copies (the BLOB remains the source of
+truth for rescoring); its payoff is candidate-scan bytes/time, not
+storage. Still future: partition-scoped candidate caps, `deadlineMs`
+budgets, per-leg `explain` output.
 
 ## Workstream 4 — write path (landed in v3.5, `c1e88d7`)
 
@@ -148,15 +164,36 @@ search (31.6 ms p95 @10k with the fake embedder) — acceptable today,
 bounded by the WS3 work above. Capture-queue concurrency/backpressure
 metrics remain future work.
 
-## Workstream 5 — maintenance at scale (partially unblocked)
+## Workstream 5 — maintenance at scale (streaming + resumable consolidate)
 
-`consolidate`/`prune`/`aging`/`dream` still scan via
-`getAllWithEmbeddings()`/`listMemories({ limit: MAX_LIMIT })` in places.
-WS1's `iterateWithEmbeddings` is the drop-in streaming replacement and
-should be migrated next, followed by checkpoint/resumable cursors per job
-(persist last-processed rowid; idempotent re-entry) and blocking
-(tag/room/type/time-window) instead of pairwise candidate generation.
-None of that is claimed done here.
+Implemented: `consolidate`, `orphans`, `pruneDeprecated`,
+`recomputeImportance`, `agingPreview/Cleanup`, `findContradictions`
+(first-N cap streamed), dream `lint` phase, `repairStore` re-embed,
+`autoLinkSimilar`, `forgetByTag`/`forgetAll`, and `buildRoomSummary` all
+stream in bounded batches (500/page) via the WS1 iterators instead of
+materializing the corpus or a `MAX_LIMIT` window. Result/order semantics
+are preserved (existing equivalence + maintenance suites green); the one
+documented nuance is aging candidate tie-order among equal `created_at`
+(streamed oldest-first by `(created_at, rowid)`).
+
+`consolidate` additionally supports:
+
+- `onProgress` per batch, cooperative `AbortSignal` cancellation, and
+  `batchSize` control.
+- Checkpoint/resume: with `checkpointJob` set, the last completed rowid
+  is persisted to `rmemory_maintenance_checkpoints` after each batch
+  (and before an abort throws); `resume: true` continues after it and
+  the checkpoint is cleared on success. Re-entry is idempotent — merged
+  sources are already deleted, summaries are skipped by their
+  `_isConsolidated` flag, and at most one interrupted batch is
+  re-examined. Proven by `tests/maintenance-streaming.test.ts`
+  (abort mid-run → resume → identical totals to an uninterrupted run).
+
+Still open: dream `backlinks`/`dedup` and `contradictionsOf` still page
+edges through `listAllEdges(MAX_LIMIT)` (needs an edge iterator to stream
+past 10k edges), and duplicate-candidate blocking (tag/room/time-window
+prefiltering, LSH/MinHash) for the pairwise phases is future work —
+`findContradictions` remains capped by `contradictMaxMemories` by design.
 
 ## Workstream 6 — storage & tuning notes
 
@@ -174,9 +211,10 @@ None of that is claimed done here.
 
 ## Workstream 7 — gates
 
-- Full suite: 184 tests green (`bun test`), including the 13 new
-  scale tests (pagination/streaming equivalence, v6→v7 fixture migration
-  incl. read-only open of a v6 file and newer-schema refusal).
+- Full suite: 201 tests green (`bun test`), including the scale tests
+  (pagination/streaming equivalence, v6→v7→v8 fixture migration incl.
+  read-only open of a v6 file and newer-schema refusal, quantized
+  recall@10 gate, consolidate abort/checkpoint/resume equivalence).
 - The 1M bench gate is **prepared but not yet run**: the harness accepts
   it directly (`node scripts/bench.mjs 1000000`), but at ~4 GB corpus and
   multi-minute inserts it was not executed in this pass. Treat the 100k
