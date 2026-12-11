@@ -1,10 +1,15 @@
 {
   "name": "r-memory",
-  "version": "3.3.0",
+  "version": "3.4.0",
   "description": "TypeScript long-term memory for AI agents: hybrid vector + full-text recall in one SQLite store, with rooms, a relationship graph, and a document engine",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "type": "module",
+  "bin": {
+    "r-memory": "./dist/cli.js",
+    "r-memory-mcp": "./dist/mcp.js",
+    "r-memory-serve": "./dist/server.js"
+  },
   "files": [
     "dist"
   ],

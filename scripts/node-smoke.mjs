@@ -7,9 +7,11 @@
  * Run after building:  npm run build && node scripts/node-smoke.mjs
  * (or simply: npm run test:node)
  */
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { RMemory } from '../dist/index.js';
 
 const DIMS = 32;
@@ -72,6 +74,20 @@ try {
   check('forget + restore work', mem.forget(dbId) === true && mem.restore(dbId) === true);
   check('stats count active memories', mem.stats().memories === 2, mem.stats().memories);
   mem.close();
+
+  const cliPath = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
+  const cliDb = join(dir, 'cli.db');
+  const cliRemember = spawnSync(process.execPath, [cliPath, '--provider', 'fake', '--db', cliDb, 'remember', 'CLI node smoke fact about lighthouses'], { encoding: 'utf8' });
+  check('CLI bin runs under Node (remember)', cliRemember.status === 0, cliRemember.stderr);
+  const cliRecall = spawnSync(process.execPath, [cliPath, '--provider', 'fake', '--db', cliDb, 'recall', 'lighthouses', '--json'], { encoding: 'utf8' });
+  let cliRecallOk = false;
+  try {
+    const hits = JSON.parse(cliRecall.stdout);
+    cliRecallOk = cliRecall.status === 0 && hits[0]?.memory?.content?.includes('lighthouses') === true;
+  } catch {
+    cliRecallOk = false;
+  }
+  check('CLI bin recall returns the fact', cliRecallOk, cliRecall.stdout + cliRecall.stderr);
   console.log(`\n${failed === 0 ? 'NODE SMOKE PASS' : 'NODE SMOKE FAIL'}`);
 } catch (error) {
   console.error('NODE SMOKE ERROR', error);

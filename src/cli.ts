@@ -1,0 +1,422 @@
+#!/usr/bin/env node
+/**
+ * r-memory CLI. Thin wrapper over the RMemory engine: parse flags, call
+ * the library, print human-readable or JSON output.
+ *
+ * Global flags (anywhere): --db <path> (env RMEM_DB, default r-memory.db),
+ * --collection <name> (env RMEM_COLLECTION, default memories),
+ * --provider local|siglip|openai|fake (env RMEM_PROVIDER, default local),
+ * --json, --help.
+ */
+
+import { readFile, writeFile } from 'node:fs/promises';
+import { extname } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { openSurfaceMemory, parseMemoryType, parseStrategy } from './surfaces/provider.js';
+import type { RMemory } from './core/engine.js';
+import type { SourceType } from './core/types.js';
+
+const HELP = `r-memory — long-term memory for AI agents
+
+Usage: r-memory <command> [args] [flags]
+
+Global flags: --db <path>  --collection <name>  --provider <local|siglip|openai|fake>  --json  --help
+Env: RMEM_DB, RMEM_COLLECTION, RMEM_PROVIDER, RMEM_FAKE_DIMS
+
+Memory:
+  remember <content...> [--tags a,b] [--type T] [--room R] [--author A] [--pinned] [--importance N]
+  recall <query...> [--limit N] [--strategy fusion|vector|fts5|hybrid|graph] [--room R] [--tags a,b] [--explain]
+  search <query...> [--limit N]
+  list [--limit N] [--tag T] [--include-deprecated]
+  get <id>
+  update <id> [--content TEXT] [--tags a,b] [--pinned|--unpin] [--importance N] [--type T]
+  forget <id> [--hard] [--reason wrong]
+  restore <id>
+  pin <id> | unpin <id>
+  stats | count | timeline <id>
+  tags [list] | tag rename <a> <b> | tag delete <t>
+
+Rooms:
+  room create <slug> [title...] | room list | room recall <slug> <query...>
+
+Documents:
+  doc add <path> [--type pdf|docx|xlsx|txt] [--parent <id>]
+  doc list | doc get <id> | doc delete <id> | doc search <query...>
+
+Skills:
+  skill index <dir> | skill list | skill search <query...>
+
+Capture:
+  capture <text...> --session <id>
+  capture status
+  extract [--budget N]
+
+Maintenance:
+  doctor | verify | repair [--reembed]
+  dream | orphans | prune [--ttl <days>] [--dry-run]
+  recompute | aging [--dry-run]
+
+Portability:
+  export [--out <file>]   (JSONL)
+  import <file>           (JSONL)
+`;
+
+interface ParsedArgs {
+  positional: string[];
+  flags: Map<string, string | true>;
+  db?: string;
+  collection?: string;
+  provider?: string;
+  json: boolean;
+  help: boolean;
+}
+
+function parseArgs(argv: string[]): ParsedArgs {
+  const parsed: ParsedArgs = { positional: [], flags: new Map(), json: false, help: false };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--json') parsed.json = true;
+    else if (arg === '--help' || arg === '-h') parsed.help = true;
+    else if (arg === '--db') parsed.db = argv[++i];
+    else if (arg === '--collection') parsed.collection = argv[++i];
+    else if (arg === '--provider') parsed.provider = argv[++i];
+    else if (arg.startsWith('--')) {
+      const eq = arg.indexOf('=');
+      if (eq >= 0) parsed.flags.set(arg.slice(2, eq), arg.slice(eq + 1));
+      else if (i + 1 < argv.length && !argv[i + 1].startsWith('--')) parsed.flags.set(arg.slice(2), argv[++i]);
+      else parsed.flags.set(arg.slice(2), true);
+    } else {
+      parsed.positional.push(arg);
+    }
+  }
+  return parsed;
+}
+
+function flagStr(parsed: ParsedArgs, name: string): string | undefined {
+  const value = parsed.flags.get(name);
+  return typeof value === 'string' ? value : undefined;
+}
+
+function flagBool(parsed: ParsedArgs, name: string): boolean {
+  return parsed.flags.get(name) === true || parsed.flags.get(name) === 'true';
+}
+
+function flagInt(parsed: ParsedArgs, name: string, fallback?: number): number | undefined {
+  const raw = flagStr(parsed, name);
+  if (raw === undefined) return fallback;
+  const num = Number(raw);
+  if (!Number.isSafeInteger(num)) throw new Error(`--${name} must be an integer`);
+  return num;
+}
+
+function flagTags(parsed: ParsedArgs): string[] | undefined {
+  const raw = flagStr(parsed, 'tags') ?? flagStr(parsed, 'tag');
+  return raw ? raw.split(',').map((t) => t.trim()).filter(Boolean) : undefined;
+}
+
+function inferDocType(path: string): 'pdf' | 'docx' | 'xlsx' | 'txt' {
+  const ext = extname(path).toLowerCase();
+  if (ext === '.pdf') return 'pdf';
+  if (ext === '.docx') return 'docx';
+  if (ext === '.xlsx' || ext === '.xls') return 'xlsx';
+  return 'txt';
+}
+
+async function main(argv: string[]): Promise<number> {
+  const parsed = parseArgs(argv);
+  const command = parsed.positional[0];
+  if (parsed.help || !command || command === 'help') {
+    console.log(HELP);
+    return 0;
+  }
+
+  const mem: RMemory = openSurfaceMemory({ dbPath: parsed.db, collectionName: parsed.collection, provider: parsed.provider });
+  const out = (value: unknown, human: string): void => {
+    if (parsed.json) console.log(JSON.stringify(value, null, 2));
+    else console.log(human);
+  };
+
+  try {
+    switch (command) {
+      case 'remember': {
+        const content = flagStr(parsed, 'content') ?? parsed.positional.slice(1).join(' ');
+        if (!content.trim()) throw new Error('remember requires content text');
+        const id = await mem.remember({
+          content,
+          tags: flagTags(parsed),
+          type: parseMemoryType(flagStr(parsed, 'type')),
+          room: flagStr(parsed, 'room'),
+          author: flagStr(parsed, 'author'),
+          pinned: flagBool(parsed, 'pinned') || undefined,
+          importance: (() => { const v = flagStr(parsed, 'importance'); return v === undefined ? undefined : Number(v); })(),
+          sourceType: flagStr(parsed, 'source-type') as SourceType | undefined,
+        });
+        out({ id }, `remembered: ${id}`);
+        return 0;
+      }
+      case 'recall': {
+        const query = parsed.positional.slice(1).join(' ');
+        if (!query.trim()) throw new Error('recall requires a query');
+        const hits = await mem.recall({
+          query,
+          limit: flagInt(parsed, 'limit', 5),
+          strategy: parseStrategy(flagStr(parsed, 'strategy')),
+          room: flagStr(parsed, 'room'),
+          tags: flagTags(parsed),
+          explain: flagBool(parsed, 'explain') || undefined,
+          relatedDepth: flagInt(parsed, 'related-depth'),
+        });
+        out(hits, hits.map((h, i) => `[${i + 1}] score=${h.score?.toFixed(4)} ${h.memory.content}`).join('\n') || '(no results)');
+        return 0;
+      }
+      case 'search': {
+        const query = parsed.positional.slice(1).join(' ');
+        if (!query.trim()) throw new Error('search requires a query');
+        const hits = await mem.search(query, { limit: flagInt(parsed, 'limit', 5) });
+        out(hits, hits.map((h, i) => `[${i + 1}] ${h.memory.content}`).join('\n') || '(no results)');
+        return 0;
+      }
+      case 'list': {
+        const rows = mem.list({
+          limit: flagInt(parsed, 'limit', 100),
+          tags: flagTags(parsed),
+          type: parseMemoryType(flagStr(parsed, 'type')),
+          includeDeprecated: flagBool(parsed, 'include-deprecated') || undefined,
+        });
+        out(rows, rows.map((m) => `${m.id.slice(0, 8)}  ${m.memoryType.padEnd(10)} ${m.content}`).join('\n') || '(empty)');
+        return 0;
+      }
+      case 'get': {
+        const id = requireArg(parsed, 1, 'get <id>');
+        const memory = mem.get(id);
+        if (!memory) throw new Error(`Memory not found: ${id}`);
+        out(memory, `${memory.id}\n${memory.content}\ntype=${memory.memoryType} tags=[${memory.tags.join(',')}]`);
+        return 0;
+      }
+      case 'update': {
+        const id = requireArg(parsed, 1, 'update <id>');
+        const updated = await mem.update(id, {
+          content: flagStr(parsed, 'content'),
+          tags: flagTags(parsed),
+          pinned: flagBool(parsed, 'pinned') ? true : flagBool(parsed, 'unpin') ? false : undefined,
+          importance: (() => { const v = flagStr(parsed, 'importance'); return v === undefined ? undefined : Number(v); })(),
+          type: parseMemoryType(flagStr(parsed, 'type')),
+        });
+        if (!updated) throw new Error(`Memory not found: ${id}`);
+        out(updated, `updated: ${updated.id}`);
+        return 0;
+      }
+      case 'forget': {
+        const id = requireArg(parsed, 1, 'forget <id>');
+        const ok = mem.forget(id, { hard: flagBool(parsed, 'hard') || undefined, reason: flagStr(parsed, 'reason') });
+        if (!ok) throw new Error(`Memory not found: ${id}`);
+        out({ id, forgotten: true }, `forgotten: ${id}`);
+        return 0;
+      }
+      case 'restore': {
+        const id = requireArg(parsed, 1, 'restore <id>');
+        const restored = mem.restore(id);
+        out({ id, restored }, restored ? `restored: ${id}` : `not deprecated or missing: ${id}`);
+        return 0;
+      }
+      case 'pin':
+      case 'unpin': {
+        const id = requireArg(parsed, 1, `${command} <id>`);
+        out({ id, ok: await mem.pin(id, command === 'pin') }, `${command === 'pin' ? 'pinned' : 'unpinned'}: ${id}`);
+        return 0;
+      }
+      case 'stats': {
+        const stats = mem.stats();
+        out(stats, Object.entries(stats).map(([k, v]) => `${k}: ${v}`).join('\n'));
+        return 0;
+      }
+      case 'count': {
+        const count = mem.count();
+        out({ count }, `count: ${count}`);
+        return 0;
+      }
+      case 'timeline': {
+        const id = requireArg(parsed, 1, 'timeline <id>');
+        const events = mem.timeline(id, flagInt(parsed, 'limit', 50));
+        out(events, events.map((e) => `${new Date(e.createdAt).toISOString()} ${e.type}`).join('\n') || '(no events)');
+        return 0;
+      }
+      case 'tags': {
+        const rows = mem.listTags();
+        out(rows, rows.map((t) => `${t.name} (${t.count})`).join('\n') || '(no tags)');
+        return 0;
+      }
+      case 'tag': {
+        const sub = parsed.positional[1];
+        if (sub === 'rename') {
+          const from = requireArg(parsed, 2, 'tag rename <from> <to>');
+          const to = requireArg(parsed, 3, 'tag rename <from> <to>');
+          out({ renamed: mem.renameTag(from, to) }, `renamed ${from} -> ${to}`);
+        } else if (sub === 'delete') {
+          const tag = requireArg(parsed, 2, 'tag delete <tag>');
+          out({ deleted: mem.deleteTag(tag) }, `deleted tag: ${tag}`);
+        } else {
+          throw new Error('Usage: tag rename <from> <to> | tag delete <tag>');
+        }
+        return 0;
+      }
+      case 'room': {
+        const sub = parsed.positional[1];
+        if (sub === 'create') {
+          const slug = requireArg(parsed, 2, 'room create <slug>');
+          const room = mem.createRoom(slug, parsed.positional.slice(3).join(' ') || undefined);
+          out(room, `room: ${room.slug}`);
+        } else if (sub === 'list') {
+          const rooms = mem.listRooms();
+          out(rooms, rooms.map((r) => `${r.slug}  ${r.title}  (${r.memoryCount ?? 0} memories)`).join('\n') || '(no rooms)');
+        } else if (sub === 'recall') {
+          const slug = requireArg(parsed, 2, 'room recall <slug> <query>');
+          const query = parsed.positional.slice(3).join(' ');
+          const hits = await mem.recall({ query, room: slug, limit: flagInt(parsed, 'limit', 5) });
+          out(hits, hits.map((h, i) => `[${i + 1}] ${h.memory.content}`).join('\n') || '(no results)');
+        } else {
+          throw new Error('Usage: room create <slug> | room list | room recall <slug> <query>');
+        }
+        return 0;
+      }
+      case 'doc': {
+        const sub = parsed.positional[1];
+        if (sub === 'add') {
+          const path = requireArg(parsed, 2, 'doc add <path>');
+          const type = (flagStr(parsed, 'type') as 'pdf' | 'docx' | 'xlsx' | 'txt' | undefined) ?? inferDocType(path);
+          const ids = await mem.addDocument({ pathOrBuffer: path, type, parentId: flagStr(parsed, 'parent') ?? null });
+          out({ chunks: ids.length, ids }, `indexed ${ids.length} chunks from ${path}`);
+        } else if (sub === 'list') {
+          const docs = mem.listDocuments({ limit: flagInt(parsed, 'limit', 100) });
+          out(docs, docs.map((d) => `${d.id}  ${d.title}  (${d.chunkCount ?? 0} chunks)`).join('\n') || '(no documents)');
+        } else if (sub === 'get') {
+          const id = requireArg(parsed, 2, 'doc get <id>');
+          const doc = mem.getDocument(id);
+          if (!doc) throw new Error(`Document not found: ${id}`);
+          out(doc, `${doc.title}\n${doc.content.slice(0, 500)}`);
+        } else if (sub === 'delete') {
+          const id = requireArg(parsed, 2, 'doc delete <id>');
+          out({ deleted: mem.deleteDocument(id) }, `deleted: ${id}`);
+        } else if (sub === 'search') {
+          const query = parsed.positional.slice(2).join(' ');
+          const hits = await mem.searchDocuments(query, { limit: flagInt(parsed, 'limit', 5) });
+          out(hits, hits.map((h, i) => `[${i + 1}] ${h.document.title}: ${h.chunk.content}`).join('\n') || '(no results)');
+        } else {
+          throw new Error('Usage: doc add|list|get|delete|search ...');
+        }
+        return 0;
+      }
+      case 'skill': {
+        const sub = parsed.positional[1];
+        if (sub === 'index') {
+          const dir = requireArg(parsed, 2, 'skill index <dir>');
+          const result = await mem.indexSkillDirectory(dir);
+          out(result, `indexed skill ${result.slug}: ${result.fileCount} files, ${result.contentHash}`);
+        } else if (sub === 'list') {
+          const skills = mem.listSkills();
+          out(skills, skills.map((s) => `${s.slug}  ${s.fileCount} files  ${s.contentHash.slice(0, 19)}...`).join('\n') || '(no skills)');
+        } else if (sub === 'search') {
+          const query = parsed.positional.slice(2).join(' ');
+          const hits = await mem.searchSkills(query, { limit: flagInt(parsed, 'limit', 5) });
+          out(hits, hits.map((h, i) => `[${i + 1}] ${h.document.title}: ${h.chunk.content}`).join('\n') || '(no results)');
+        } else {
+          throw new Error('Usage: skill index <dir> | skill list | skill search <query>');
+        }
+        return 0;
+      }
+      case 'capture': {
+        if (parsed.positional[1] === 'status') {
+          const status = mem.captureStatus();
+          out(status, Object.entries(status).map(([k, v]) => `${k}: ${v}`).join('\n'));
+          return 0;
+        }
+        const text = parsed.positional.slice(1).join(' ');
+        if (!text.trim()) throw new Error('capture requires turn text (or `capture status`)');
+        const id = mem.capture({ sessionId: flagStr(parsed, 'session') ?? 'cli', role: flagStr(parsed, 'role') ?? 'user', content: text });
+        out({ id }, `captured: ${id}`);
+        return 0;
+      }
+      case 'extract': {
+        const result = await mem.extractQueueRun({ budget: flagInt(parsed, 'budget', 10) });
+        out(result, `processed=${result.processed} memories=${result.memoriesCreated} failed=${result.failed}`);
+        return 0;
+      }
+      case 'doctor': {
+        const report = mem.doctor();
+        out(report, report.checks.map((c) => `[${c.status}] ${c.name}: ${c.detail}`).join('\n'));
+        return report.status === 'error' ? 1 : 0;
+      }
+      case 'verify': {
+        const report = mem.verify();
+        out(report, report.ok ? 'verify: ok' : `verify: FAILED\n${report.issues.join('\n')}`);
+        return report.ok ? 0 : 1;
+      }
+      case 'repair': {
+        const report = await mem.repair({ reembedMissing: flagBool(parsed, 'reembed') || undefined });
+        out(report, `repaired: vec+${report.vecRowsAdded} chunkVec+${report.chunkVecRowsAdded} orphans-${report.orphanVectorRowsRemoved + report.orphanChunkVectorRowsRemoved} reembedded=${report.reembedded}`);
+        return 0;
+      }
+      case 'dream': {
+        const report = await mem.dream();
+        out(report, report.phases.map((p) => `[${p.status}] ${p.name}`).join('\n'));
+        return 0;
+      }
+      case 'orphans': {
+        const found = mem.orphans({ limit: flagInt(parsed, 'limit', 20) });
+        out(found, found.map((o) => `${o.memory.id.slice(0, 8)} score=${o.score.toFixed(2)} ${o.memory.content}`).join('\n') || '(none)');
+        return 0;
+      }
+      case 'prune': {
+        const result = mem.prune({ deprecatedTtlDays: flagInt(parsed, 'ttl', 30), dryRun: flagBool(parsed, 'dry-run') || undefined });
+        out(result, `pruned: ${result.ids.length} (dry=${flagBool(parsed, 'dry-run')})`);
+        return 0;
+      }
+      case 'recompute': {
+        const result = mem.recomputeImportance();
+        out(result, `updated=${result.updated} considered=${result.considered}`);
+        return 0;
+      }
+      case 'aging': {
+        const preview = mem.agingPreview({});
+        out(preview, preview.candidates.map((m) => `${m.id.slice(0, 8)} ${m.content}`).join('\n') || '(no candidates)');
+        return 0;
+      }
+      case 'export': {
+        const jsonl = mem.exportJSONL();
+        const outFile = flagStr(parsed, 'out');
+        if (outFile) await writeFile(outFile, jsonl, 'utf8');
+        out({ bytes: Buffer.byteLength(jsonl, 'utf8'), lines: jsonl.trim() ? jsonl.trim().split('\n').length : 0 }, outFile ? `exported to ${outFile}` : jsonl);
+        return 0;
+      }
+      case 'import': {
+        const file = requireArg(parsed, 1, 'import <file>');
+        const text = await readFile(file, 'utf8');
+        const result = await mem.importJSONL(text);
+        out(result, `imported=${result.imported} skippedDuplicates=${result.skippedDuplicates} skippedTombstoned=${result.skippedTombstoned} errors=${result.errors.length}`);
+        return 0;
+      }
+      default:
+        throw new Error(`Unknown command '${command}'. Run with --help for usage.`);
+    }
+  } finally {
+    mem.close();
+  }
+}
+
+function requireArg(parsed: ParsedArgs, index: number, usage: string): string {
+  const value = parsed.positional[index];
+  if (!value) throw new Error(`Usage: r-memory ${usage}`);
+  return value;
+}
+
+const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isMain) {
+  main(process.argv.slice(2))
+    .then((code) => {
+      process.exitCode = code;
+    })
+    .catch((error: unknown) => {
+      console.error(`Error: ${error instanceof Error ? error.message : String(error)}`);
+      process.exitCode = 1;
+    });
+}
