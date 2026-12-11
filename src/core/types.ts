@@ -211,6 +211,13 @@ export interface RMemoryConfig {
    * repeated texts across processes are never re-embedded.
    */
   embeddingCachePath?: string;
+  /**
+   * Graceful embed degradation: `true` wraps the provider with a
+   * deterministic hash fallback (same dimensions) so a failing local
+   * model degrades instead of failing writes/queries; or pass an
+   * explicit fallback provider (dimensions must match).
+   */
+  embeddingFallback?: boolean | EmbeddingProvider;
   /** Bounds for the persistent embedding cache (oldest-first eviction + TTL). */
   embeddingCache?: { maxEntries?: number; ttlMs?: number };
   /**

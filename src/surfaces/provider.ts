@@ -11,44 +11,12 @@ import { RMemory } from '../core/engine.js';
 import type { EmbeddingProvider, MemoryType, RecallStrategy } from '../core/types.js';
 import { LocalSiglipEmbeddingProvider, LocalTextEmbeddingProvider } from '../embeddings/local.js';
 import { OpenAIEmbeddingProvider } from '../embeddings/openai.js';
+import { HashEmbeddingProvider } from '../embeddings/hash.js';
 
 export type SurfaceProviderName = 'local' | 'siglip' | 'openai' | 'fake';
 
 /** Deterministic bag-of-words hashing embedder (tests/offline scripts, no downloads). */
-export class FakeHashEmbeddingProvider implements EmbeddingProvider {
-  readonly dimensions: number;
-  readonly identity: string;
-  readonly maxSeqLen = 8191;
-
-  constructor(dimensions = 64) {
-    this.dimensions = dimensions;
-    this.identity = `fake-hash:${dimensions}`;
-  }
-
-  private embed(text: string): number[] {
-    const vector = new Array<number>(this.dimensions).fill(0);
-    for (const token of text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []) {
-      let hash = 0;
-      for (const ch of token) hash = (hash * 31 + (ch.codePointAt(0) ?? 0)) >>> 0;
-      vector[hash % this.dimensions] += 1;
-    }
-    const magnitude = Math.sqrt(vector.reduce((sum, x) => sum + x * x, 0)) || 1;
-    return vector.map((x) => x / magnitude);
-  }
-
-  async embedText(text: string): Promise<number[]> {
-    return this.embed(text);
-  }
-
-  async embedTexts(texts: string[]): Promise<number[][]> {
-    return texts.map((t) => this.embed(t));
-  }
-
-  async embedImage(image: string | Buffer | Uint8Array): Promise<number[]> {
-    void image;
-    return this.embed('image');
-  }
-}
+export { HashEmbeddingProvider as FakeHashEmbeddingProvider };
 
 export function makeSurfaceProvider(requested?: string): EmbeddingProvider {
   const name = (requested ?? process.env.RMEM_PROVIDER ?? 'local').toLowerCase();
@@ -65,7 +33,7 @@ export function makeSurfaceProvider(requested?: string): EmbeddingProvider {
       });
     case 'fake': {
       const dims = Number(process.env.RMEM_FAKE_DIMS ?? '64');
-      return new FakeHashEmbeddingProvider(Number.isSafeInteger(dims) && dims > 0 ? dims : 64);
+      return new HashEmbeddingProvider(Number.isSafeInteger(dims) && dims > 0 ? dims : 64);
     }
     default:
       throw new Error(`Unknown provider '${name}'. Valid values: local, siglip, openai, fake`);
@@ -85,6 +53,7 @@ export function openSurfaceMemory(options: SurfaceOpenOptions = {}): RMemory {
     dbPath: options.dbPath ?? process.env.RMEM_DB ?? 'r-memory.db',
     collectionName: options.collectionName ?? process.env.RMEM_COLLECTION ?? 'memories',
     embeddingProvider: makeSurfaceProvider(options.provider),
+    embeddingFallback: process.env.RMEM_EMBED_FALLBACK === '1' || process.env.RMEM_EMBED_FALLBACK === 'hash' ? true : undefined,
     ann: options.ann ?? (process.env.RMEM_ANN === '1' ? true : process.env.RMEM_ANN === 'auto' ? 'auto' : undefined),
   });
 }

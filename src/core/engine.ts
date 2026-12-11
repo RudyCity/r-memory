@@ -100,6 +100,8 @@ import { parseWikilinks, slugifyTitle, sourceHashFor } from './store-support.js'
 import { importDirectoryOf } from './batch-import.js';
 import { RecallCache } from './recall-cache.js';
 import { CachedEmbeddingProvider } from '../embeddings/cached.js';
+import { FallbackEmbeddingProvider } from '../embeddings/fallback.js';
+import { HashEmbeddingProvider } from '../embeddings/hash.js';
 import { detectSecretKinds, maskSecrets } from './privacy.js';
 import { ReadOnlyError, RejectedValueError, SecretDetectedError } from '../errors.js';
 import {
@@ -181,7 +183,12 @@ export class RMemory {
 
   constructor(config: RMemoryConfig) {
     if (!config || !config.embeddingProvider) throw new TypeError('RMemory requires an embeddingProvider');
-    this.provider = config.embeddingProvider;
+    this.provider =
+      config.embeddingFallback === true
+        ? new FallbackEmbeddingProvider(config.embeddingProvider, new HashEmbeddingProvider(config.embeddingProvider.dimensions))
+        : config.embeddingFallback
+          ? new FallbackEmbeddingProvider(config.embeddingProvider, config.embeddingFallback)
+          : config.embeddingProvider;
     this.collectionName = config.collectionName || 'memories';
     this.privacyMode = RMemory.resolvePrivacyMode(config.privacy);
     this.boostConfig = sanitizeBoostConfig(config.recall);
