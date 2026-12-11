@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file. The format 
 
 ---
 
-## [Unreleased]
+## [3.8.0] - 2026-12-12
 
 Parity pass: provenance/trust + entities, wikilinks, defer-embed and batch import, wider MCP/HTTP surfaces, and a LongMemEval-S harness. Schema v9 migrates in place.
 
