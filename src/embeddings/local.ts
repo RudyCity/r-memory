@@ -36,16 +36,20 @@ function needsE5Prefix(modelName: string): boolean {
 }
 
 export class LocalTextEmbeddingProvider implements EmbeddingProvider {
-  readonly dimensions = 384;
+  readonly dimensions: number;
   private modelName: string;
   private device: string;
   private dtype: string;
   private extractorPromise: Promise<FeatureExtractor> | null = null;
 
   constructor(config: LocalEmbeddingConfig = {}) {
-    this.modelName = config.modelName || 'Xenova/multilingual-e5-small';
+    this.modelName = config.modelName || 'onnx-community/embeddinggemma-300m-ONNX';
     this.device = config.device || 'cpu';
-    this.dtype = config.dtype || 'q8';
+    this.dtype = config.dtype || 'q4';
+    this.dimensions = config.dimensions ?? 768;
+    if (!Number.isSafeInteger(this.dimensions) || this.dimensions < 1) {
+      throw new RangeError('dimensions must be a positive integer');
+    }
   }
 
   private getExtractor(): Promise<FeatureExtractor> {
@@ -91,7 +95,7 @@ export class LocalTextEmbeddingProvider implements EmbeddingProvider {
 }
 
 export class LocalCLIPEmbeddingProvider implements EmbeddingProvider {
-  readonly dimensions = 512;
+  readonly dimensions: number;
   private modelId: string;
   private device: string;
   private dtype: string;
@@ -102,6 +106,10 @@ export class LocalCLIPEmbeddingProvider implements EmbeddingProvider {
     this.modelId = config.modelName || 'Xenova/clip-vit-base-patch16';
     this.device = config.device || 'cpu';
     this.dtype = config.dtype || 'fp32';
+    this.dimensions = config.dimensions ?? 512;
+    if (!Number.isSafeInteger(this.dimensions) || this.dimensions < 1) {
+      throw new RangeError('dimensions must be a positive integer');
+    }
   }
 
   private initTextModel(): Promise<{ tokenizer: TokenizerFn; textModel: TextModelFn }> {

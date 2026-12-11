@@ -10,7 +10,7 @@ A high-performance, light-weight TypeScript memory agent library. It equips AI a
     *   *Native Mode*: Natively loads the `sqlite-vec` extension and utilizes high-performance virtual `vec0` tables.
     *   *Portable Fallback Mode*: Automatically registers a custom JavaScript-based `vec_distance_cosine` function inside SQLite if the extension is not available. 100% portable across Windows, macOS, and Linux out-of-the-box.
 *   **🌐 Flexible Embeddings (Local & OpenAI-Compatible)**:
-    *   *Local Text*: Runs the state-of-the-art `Xenova/multilingual-e5-small` model on ONNX Runtime (384 dimensions) for excellent Bahasa Indonesia & English support. Supports **8-bit integer quantization (`dtype: 'q8'`)** and **WebGPU hardware acceleration**.
+    *   *Local Text*: Runs Google's `embeddinggemma-300m` model (ONNX port `onnx-community/embeddinggemma-300m-ONNX`, 768 dimensions) on ONNX Runtime for excellent Bahasa Indonesia & English support across 100+ languages. Defaults to 4-bit quantization (`dtype: 'q4'`); `fp32`/`fp16`/`q8` and **WebGPU hardware acceleration** are supported. Other local models (e.g. `Xenova/multilingual-e5-small`, 384 dimensions) can be selected via `modelName` + `dimensions`.
     *   *Local Multimodal (CLIP)*: Runs the `Xenova/clip-vit-base-patch16` model (512 dimensions) to index images and text in the same vector space, enabling cross-modal searches. Supports **JPEG, PNG, WebP** formats.
     *   *OpenAI-Compatible*: Connects to any OpenAI-compatible API (standard OpenAI, Ollama, LM Studio) for text embeddings.
 *   **📐 Matryoshka & Dynamic Dimensions**:

@@ -5,7 +5,7 @@ import { RMemory, LocalTextEmbeddingProvider, LocalCLIPEmbeddingProvider } from 
 const testImagePath = 'C:\\Users\\USER\\.gemini\\antigravity\\brain\\7cec3376-7042-453d-8698-c89f42468bcf\\cat_sleeping_1783775572959.png';
 
 async function runTextMemoryDemo() {
-  console.log('\n--- 1. DEMO MEMORI TEKS LOKAL (multilingual-e5-small) ---');
+  console.log('\n--- 1. DEMO MEMORI TEKS LOKAL (embeddinggemma-300m) ---');
   
   const provider = new LocalTextEmbeddingProvider();
   console.log(`Menginisialisasi model teks. Dimensi embedding: ${provider.dimensions}`);

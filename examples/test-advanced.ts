@@ -26,7 +26,7 @@ async function runAdvancedDemo() {
   createSampleDocument();
 
   console.log('\nMenginisialisasi RMemory dengan Kuantisasi 8-bit (q8)...');
-  // Load model multilingual-e5-small using 8-bit integer quantization to save RAM/CPU load
+  // Load model embeddinggemma-300m using 8-bit integer quantization to save RAM/CPU load
   const provider = new LocalTextEmbeddingProvider({
     dtype: 'q8', // 8-bit quantization
     device: 'cpu'

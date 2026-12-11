@@ -37,7 +37,7 @@ dan dukungan ekstraksi dokumen (PDF, Word, TXT, Excel).
 async function runDemo() {
   createSampleFiles();
 
-  console.log('\nMenginisialisasi RMemory dengan model multilingual-e5-small...');
+  console.log('\nMenginisialisasi RMemory dengan model embeddinggemma-300m...');
   const provider = new LocalTextEmbeddingProvider();
   const memory = new RMemory({
     dbPath: 'document_memories.db',
