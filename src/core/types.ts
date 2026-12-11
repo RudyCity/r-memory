@@ -265,6 +265,14 @@ export interface RecallOptions {
   quantized?: boolean;
   /** Candidate pool size before rescoring in quantized mode (default: max(limit*8, 256) at the store layer). */
   quantizedCandidates?: number;
+  /**
+   * Cooperative time budget for this recall (ms, finite > 0). Legs that
+   * have not started by the deadline are skipped (the embedding provider
+   * call itself cannot be cancelled); whatever candidates were gathered
+   * are still ranked and returned. Deadline-truncated candidate sets are
+   * cached separately from untruncated ones.
+   */
+  deadlineMs?: number;
   /** Point-in-time recall: memories as they existed at this epoch-ms instant. */
   at?: number;
   /** Creation-time window (epoch ms, inclusive). */
@@ -321,6 +329,8 @@ export interface UnifiedRecallOptions {
   query: string;
   limit?: number;
   offset?: number;
+  /** Cooperative time budget (ms) forwarded to the memory recall leg. */
+  deadlineMs?: number;
   strategy?: RecallStrategy;
   searchType?: UnifiedSearchType;
   room?: string;

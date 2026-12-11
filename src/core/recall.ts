@@ -187,30 +187,39 @@ export async function executeRecall(deps: RecallDeps, options: RecallOptions): P
 
   const needsVector = strategy !== 'fts5';
   const needsLexical = strategy !== 'vector' && isTextQuery;
+  if (options.deadlineMs !== undefined && (!Number.isFinite(options.deadlineMs) || options.deadlineMs <= 0)) {
+    throw new RangeError('deadlineMs must be a finite number > 0');
+  }
+  const deadlineAt = options.deadlineMs !== undefined ? Date.now() + options.deadlineMs : Number.POSITIVE_INFINITY;
+  const pastDeadline = () => Date.now() >= deadlineAt;
   if (deps.getDataVersion) deps.cache.syncDataVersion(deps.getDataVersion());
   // ANN (HNSW) takes precedence over the quantized shadow index when both
   // are configured: queryVector already dispatches to ANN, which has the
   // better latency/quality trade-off at scale.
   const useQuantized = options.quantized === true && !deps.store.getIsAnnEnabled();
   const quantizedMode = useQuantized ? `quantized:${options.quantizedCandidates ?? 'default'}` : '';
-  const key = cacheKeyFor(strategy, totalWanted, options.query, scope, quantizedMode);
+  // Deadline-truncated candidate sets must not poison the untruncated cache (or vice versa).
+  const modeKey = quantizedMode + (options.deadlineMs !== undefined ? '|deadline' : '');
+  const key = cacheKeyFor(strategy, totalWanted, options.query, scope, modeKey);
 
   let candidateSet = deps.cache.get(key);
   if (!candidateSet) {
     let queryEmbedding: number[] | undefined;
-    if (needsVector) {
+    if (needsVector && !pastDeadline()) {
       queryEmbedding = isTextQuery
         ? await deps.provider.embedText(options.query as string, 'query')
         : await deps.provider.embedImage(options.query as Buffer | Uint8Array);
     }
-    const vectorHits: CachedHit[] = needsVector && queryEmbedding
+    const vectorHits: CachedHit[] = needsVector && queryEmbedding && !pastDeadline()
       ? (useQuantized
           ? deps.store.queryVectorQuantized(queryEmbedding, candidateLimit, scope, { candidateK: options.quantizedCandidates })
           : deps.store.queryVector(queryEmbedding, candidateLimit, scope)).map(toCachedHit)
       : [];
-    const lexicalHits: CachedHit[] = needsLexical ? deps.store.queryLexical(options.query as string, candidateLimit, scope, 'and').map(toCachedHit) : [];
+    const lexicalHits: CachedHit[] = needsLexical && !pastDeadline() ? deps.store.queryLexical(options.query as string, candidateLimit, scope, 'and').map(toCachedHit) : [];
     candidateSet = { vectorHits, lexicalHits };
-    deps.cache.set(key, candidateSet);
+    // Never cache a deadline-truncated set: it is incomplete by
+    // construction and would poison later identical-mode calls.
+    if (!pastDeadline()) deps.cache.set(key, candidateSet);
   }
 
   const candidates = new Map<string, Candidate>();
@@ -490,6 +499,7 @@ export async function executeUnifiedRecall(deps: RecallDeps, options: UnifiedRec
       memoryType: options.memoryType,
       filter: options.filter,
       explain: options.explain,
+      deadlineMs: options.deadlineMs,
       relatedDepth: options.relatedDepth,
       relatedRelation: options.relatedRelation,
       pack: false,
