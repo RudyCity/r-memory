@@ -383,7 +383,15 @@ Examples import from `dist/`, so run `bun run build` first.
 - sqlite-vec `vec0` is a brute-force index (exact search), not an ANN index;
   it is fast at the scales this library targets, and the JS fallback is exact
   at any size.
-- Chunk sizes are in **characters**, not tokens.
+- Chunk sizes are in **characters**, capped at ~4 chars per model token
+  when the provider declares `maxSeqLen`.
+- On purely paraphrased queries (no shared keywords), the lexical leg is
+  mostly noise: in our 40-pair paraphrase eval the `vector` strategy
+  scored recall@1 97.5% vs `fusion` 32.5% (both 90–100% @5). `fusion`
+  remains the default because it wins on mixed keyword+semantic corpora
+  (LongMemEval-style), but for paraphrase-only workloads consider
+  `strategy: 'vector'` for sharper top-1 ranking. See
+  `scripts/quality-eval.mjs`.
 - A string recall query is always a *text* query; image queries must pass
   `Buffer`/`Uint8Array` data.
 - `count()` counts active (non-deprecated) memories; use `stats()` for the

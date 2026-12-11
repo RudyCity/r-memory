@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file. The format 
 
 ---
 
+## [3.5.0] - 2026-12-11
+
+Scaling + evidence pass: schema-v7 composite indexes, batch-aware auto-linking, expanded quality evaluation. No CLI/MCP/HTTP changes from 3.4.0.
+
+### Added
+* **Schema v7 scale indexes**: composite indexes for recent/oldest list walks, type-filtered pages/counts, and importance-ordered pages (superseded single-column deprecated index dropped; one-time `ANALYZE`). List/count query plans are now index-ordered without TEMP B-TREE sorts on the measured shapes.
+* **Batch-aware auto-linking**: `remember({ autoLink })` and `rememberMany(inputs, { autoLink })` with `'batch'` (intra-batch only, default), `'full'`, and `false` modes; `autoLinkSimilar()` rebuilds corpus edges on demand. JSONL import no longer pays a neighbour scan per row.
+* **Release workflow**: tag pushes run the full verification suite and create a GitHub Release with generated notes.
+* `examples/test-surfaces.ts` demonstrating the HTTP and MCP surfaces in-process.
+
+### Changed
+* `rememberMany` default auto-linking is now intra-batch instead of per-row full-corpus scans (measured at 10k corpus: 34.3s → 6.6s for 1,000 rows). Pass `{ autoLink: true }` for the previous per-item corpus linking.
+* Quality evaluation expanded to 40 planted paraphrase pairs with per-strategy comparison: vector recall@1 97.5% / @5 100%, fusion 32.5% / 90% — the lexical leg is noise on paraphrase-only queries (see README Limitations); fusion remains the default for mixed corpora.
+
 ## [3.4.0] - 2026-12-11
 
 Parity surfaces over the unchanged library engine: CLI, MCP stdio server, and HTTP server as package bins. The library remains the basis — every surface is a thin delegating wrapper.

@@ -371,3 +371,33 @@ ANN indexing and pagination work is tracked separately on
 
 Suite after v3.4 surfaces (at time of writing): **171 tests pass, 0 fail**;
 strict tsc clean; Node smoke PASS including CLI bin checks.
+
+## v3.5 scaling + evidence (feat/v3.3-remaining continuation)
+
+Landed from the parallel scaling workstream (`feat/scaling-pagination-indexes`
+cursor pagination/iterators + extended bench harness were already merged
+into this history) plus this pass:
+
+- Schema v7 composite scale indexes (dep+created, type+recent, active
+  importance) with one-time ANALYZE; EXPLAIN-verified index-ordered
+  list/count shapes (importance-ordered shape still sorts in the bench
+  EXPLAIN — planner choice at that corpus size, noted not hidden).
+- Batch-aware auto-linking: `rememberMany` default intra-batch linking
+  instead of per-row corpus scans; `rememberMany(1000)` at 10k corpus
+  measured **34.3s -> 6.6s**; `autoLinkSimilar()` rebuilds corpus edges.
+- Quality eval expanded to 40 EN+ID paraphrase pairs with per-strategy
+  comparison against the real model: **vector recall@1 97.5% / @5 100%**,
+  fusion 32.5% / 90%, hybrid 2.5% / 22.5%, fts5 0% / 0%. The lexical leg
+  is pure noise on paraphrase-only queries at this corpus size; fusion
+  stays the default (LongMemEval-tuned for mixed corpora) and the
+  trade-off is documented in README Limitations rather than silently
+  retuned on a 40-pair synthetic set.
+- CI actions bumped (checkout v5); tag-triggered release workflow
+  (verify + GitHub Release, no npm publish automation).
+- `examples/test-surfaces.ts` executed: HTTP remember/recall round-trip
+  and MCP initialize/call with fencing, in-process.
+
+Remaining known scale gap: recall/write neighbour scans are still exact
+brute-force over vec0 (100k fusion recall ~400ms at 384d in the extended
+bench; write auto-link is the dominant bulk cost when enabled in `full`
+mode). ANN remains future work pending measurements at larger scale.
