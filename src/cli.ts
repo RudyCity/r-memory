@@ -9,10 +9,16 @@
  * --json, --help.
  */
 
+import { randomBytes } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { extname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { openSurfaceMemory, parseMemoryType, parseStrategy } from './surfaces/provider.js';
+import { createViewerServer } from './viewer.js';
+import { AGENT_NAMES, connectAgent, detectAgents, disconnectAgent, type AgentName } from './surfaces/agent-config.js';
+import { applyUpgrade, checkForUpgrade } from './surfaces/upgrade.js';
 import type { RMemory } from './core/engine.js';
 import type { SourceType } from './core/types.js';
 
@@ -61,6 +67,12 @@ Portability:
   import <file>           (JSONL)
   import-dir <dir> [--no-recursive] [--dry-run] [--defer-embed] [--as-doc|--as-memory]
   embed-pending [--limit N]
+
+Viewer / agents / upgrade:
+  view [--port N]         read-only browser viewer on loopback (token printed)
+  onboard [--agent claude-code|cursor|codex] [--dry-run]
+  connect <agent> | disconnect <agent>
+  upgrade [--apply]       check the latest GitHub release (apply via npm/bun -g)
 `;
 
 interface ParsedArgs {
@@ -463,11 +475,93 @@ async function main(argv: string[]): Promise<number> {
         );
         return 0;
       }
+      case 'view': {
+        const token = process.env.RMEM_VIEW_TOKEN ?? randomBytes(24).toString('hex');
+        const port = flagInt(parsed, 'port', 8768) ?? 8768;
+        const server = createViewerServer(mem, { token });
+        await new Promise<void>((resolve, reject) => {
+          server.once('error', reject);
+          server.listen(port, '127.0.0.1', () => resolve());
+        });
+        const url = `http://127.0.0.1:${port}/?token=${token}`;
+        console.log(`r-memory viewer (read-only): ${url}`);
+        console.log('Press Ctrl-C to stop.');
+        await new Promise<void>((resolve) => {
+          const stop = (): void => {
+            server.close(() => resolve());
+          };
+          process.once('SIGINT', stop);
+          process.once('SIGTERM', stop);
+        });
+        return 0;
+      }
+      case 'connect':
+      case 'disconnect': {
+        const agentRaw = requireArg(parsed, 1, `${command} <claude-code|cursor|codex>`);
+        if (!(AGENT_NAMES as string[]).includes(agentRaw)) {
+          throw new Error(`Unknown agent '${agentRaw}'. Valid values: ${AGENT_NAMES.join(', ')}`);
+        }
+        const home = flagStr(parsed, 'home') ?? homedir();
+        const opts = { home, dryRun: flagBool(parsed, 'dry-run') || undefined, command: flagStr(parsed, 'command') };
+        const result = command === 'connect'
+          ? connectAgent(agentRaw as AgentName, opts)
+          : disconnectAgent(agentRaw as AgentName, opts);
+        out(result, `${command} ${agentRaw}: ${result.path} changed=${result.changed}${result.backup ? ` backup=${result.backup}` : ''}${result.dryRun ? ' (dry-run)' : ''}`);
+        return 0;
+      }
+      case 'onboard': {
+        const home = flagStr(parsed, 'home') ?? homedir();
+        const dryRun = flagBool(parsed, 'dry-run') || undefined;
+        const agentFlag = flagStr(parsed, 'agent');
+        let targets = detectAgents(home);
+        if (agentFlag !== undefined) {
+          if (!(AGENT_NAMES as string[]).includes(agentFlag)) {
+            throw new Error(`Unknown agent '${agentFlag}'. Valid values: ${AGENT_NAMES.join(', ')}`);
+          }
+          targets = targets.filter((t) => t.agent === agentFlag);
+        } else {
+          const detected = targets.filter((t) => t.configExists || t.dirExists);
+          if (detected.length > 0) targets = detected;
+        }
+        const results = targets.map((t) => connectAgent(t.agent, { home, dryRun, command: flagStr(parsed, 'command') }));
+        const snippet = JSON.stringify({ mcpServers: { 'r-memory': { command: 'r-memory-mcp', args: [] } } }, null, 2);
+        out(
+          { results, manualSnippet: snippet },
+          results.length > 0
+            ? results.map((r) => `${r.dryRun ? '[dry-run] ' : ''}wired ${r.agent} -> ${r.path} (changed=${r.changed})`).join('\n')
+            : `No agent config detected. Add this MCP snippet to your agent:\n${snippet}`,
+        );
+        return 0;
+      }
+      case 'upgrade': {
+        const info = await checkForUpgrade(packageVersion());
+        if (!info.updateAvailable) {
+          out(info, `r-memory ${info.currentVersion} is up to date (latest ${info.latestVersion}).`);
+          return 0;
+        }
+        if (!flagBool(parsed, 'apply')) {
+          out(info, `Update available: ${info.currentVersion} -> ${info.latestVersion}. Re-run with --apply to install via your package manager.\n${info.releaseUrl}`);
+          return 0;
+        }
+        await applyUpgrade();
+        out(info, `upgraded: ${info.currentVersion} -> ${info.latestVersion} (restart your agents to pick it up).`);
+        return 0;
+      }
       default:
         throw new Error(`Unknown command '${command}'. Run with --help for usage.`);
     }
   } finally {
     mem.close();
+  }
+}
+
+function packageVersion(): string {
+  try {
+    const raw = readFileSync(new URL('../package.json', import.meta.url), 'utf8');
+    const parsedPkg = JSON.parse(raw) as { version?: unknown };
+    return typeof parsedPkg.version === 'string' ? parsedPkg.version : '0.0.0';
+  } catch {
+    return '0.0.0';
   }
 }
 

@@ -11,6 +11,9 @@ import { createMemoryServer } from '../src/server.js';
 import { RMemory } from '../src/index.js';
 import type { EmbeddingProvider } from '../src/index.js';
 import { hashProvider, makeEngine, unitVector } from './helpers.js';
+import { createViewerServer } from '../src/viewer.js';
+import { connectAgent, detectAgents, disconnectAgent } from '../src/surfaces/agent-config.js';
+import { applyUpgrade, checkForUpgrade, compareVersions } from '../src/surfaces/upgrade.js';
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -232,5 +235,112 @@ describe('file permission hardening', () => {
     cleanups.push(() => store.close());
     store.insertMemory({ id: 'p1', content: 'perm fact', embedding: [1, 0, 0, 0], metadata: {} });
     expect(statSync(dbPath).mode & 0o777).toBe(0o600);
+  });
+});
+
+describe('viewer', () => {
+  it('serves the token-guarded read-only page and APIs', async () => {
+    const mem = engine({ provider: hashProvider(32) });
+    await mem.remember({ content: 'viewer visible fact' });
+    const server = createViewerServer(mem, { token: 'view-token' });
+    cleanups.push(() => server.close());
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as AddressInfo).port;
+    const base = `http://127.0.0.1:${port}`;
+
+    expect((await fetch(`${base}/`)).status).toBe(401);
+    const page = await fetch(`${base}/?token=view-token`);
+    expect(page.status).toBe(200);
+    expect(await page.text()).toContain('r-memory viewer');
+
+    const stats = await fetch(`${base}/api/stats`, { headers: { 'x-rmem-token': 'view-token' } });
+    expect(stats.status).toBe(200);
+    const statsBody = (await stats.json()) as { memories?: number };
+    expect(statsBody.memories).toBe(1);
+
+    expect((await fetch(`${base}/api/stats`)).status).toBe(401);
+  });
+});
+
+describe('agent connect/disconnect', () => {
+  function tmpHome(): string {
+    const home = mkdtempSync(join(tmpdir(), 'rmemory-home-'));
+    cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+    return home;
+  }
+
+  it('wires claude-code JSON config with backup and removes only our entry', async () => {
+    const home = tmpHome();
+    const cfgPath = join(home, '.claude.json');
+    writeFileSync(cfgPath, JSON.stringify({ theme: 'dark' }), 'utf8');
+    const res = connectAgent('claude-code', { home });
+    expect(res.changed).toBe(true);
+    expect(res.backup).toBe(`${cfgPath}.bak`);
+    const written = JSON.parse(await Bun.file(cfgPath).text()) as Record<string, unknown>;
+    expect(written.theme).toBe('dark');
+    expect((written.mcpServers as Record<string, unknown>)['r-memory']).toMatchObject({ command: 'r-memory-mcp' });
+
+    const again = connectAgent('claude-code', { home });
+    expect(again.changed).toBe(false);
+
+    disconnectAgent('claude-code', { home });
+    const after = JSON.parse(await Bun.file(cfgPath).text()) as Record<string, unknown>;
+    expect(after.theme).toBe('dark');
+    expect((after.mcpServers as Record<string, unknown>)['r-memory']).toBeUndefined();
+  });
+
+  it('creates cursor config and manages the codex TOML block idempotently', async () => {
+    const home = tmpHome();
+    connectAgent('cursor', { home });
+    const cursor = JSON.parse(await Bun.file(join(home, '.cursor', 'mcp.json')).text()) as Record<string, unknown>;
+    expect((cursor.mcpServers as Record<string, unknown>)['r-memory']).toMatchObject({ command: 'r-memory-mcp' });
+
+    const { mkdirSync } = await import('node:fs');
+    mkdirSync(join(home, '.codex'), { recursive: true });
+    const tomlPath = join(home, '.codex', 'config.toml');
+    writeFileSync(tomlPath, 'model = "gpt-test"\n', 'utf8');
+    connectAgent('codex', { home });
+    const withBlock = await Bun.file(tomlPath).text();
+    expect(withBlock).toContain('model = "gpt-test"');
+    expect(withBlock).toContain('[mcp_servers.r-memory]');
+    expect(connectAgent('codex', { home }).changed).toBe(false);
+    disconnectAgent('codex', { home });
+    const stripped = await Bun.file(tomlPath).text();
+    expect(stripped).toContain('model = "gpt-test"');
+    expect(stripped).not.toContain('mcp_servers.r-memory');
+
+    const detected = detectAgents(home);
+    expect(detected.find((d) => d.agent === 'codex')?.configExists).toBe(true);
+  });
+});
+
+describe('upgrade check', () => {
+  it('compares versions and reads the latest release', async () => {
+    expect(compareVersions('3.9.0', '3.8.0')).toBeGreaterThan(0);
+    expect(compareVersions('v3.8.0', '3.8.0')).toBe(0);
+    expect(compareVersions('3.7.9', '3.8.0')).toBeLessThan(0);
+    const fakeFetch = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ tag_name: 'v3.9.1', html_url: 'https://example.test/release' }),
+    });
+    const info = await checkForUpgrade('3.8.0', fakeFetch as never);
+    expect(info.latestVersion).toBe('3.9.1');
+    expect(info.updateAvailable).toBe(true);
+    const same = await checkForUpgrade('3.9.1', fakeFetch as never);
+    expect(same.updateAvailable).toBe(false);
+  });
+
+  it('applyUpgrade shells out to the right package manager', async () => {
+    const calls: Array<[string, string[]]> = [];
+    const exec = async (file: string, args: string[]) => {
+      calls.push([file, args]);
+    };
+    await applyUpgrade(exec, true);
+    await applyUpgrade(exec, false);
+    expect(calls).toEqual([
+      ['bun', ['add', '-g', 'r-memory@latest']],
+      ['npm', ['install', '-g', 'r-memory@latest']],
+    ]);
   });
 });
