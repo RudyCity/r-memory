@@ -241,6 +241,10 @@ const results = await memory.query({
 
 ---
 
+## 🛠️ Development
+
+This repository vendors the [`r-rewrite`](https://github.com/RudyCity/r-rewrite) agent skill (v3.11.0) at `.agents/skills/r-rewrite/` for agents working in this project. It applies to rewrite-scale tasks only (structural problems, repeated failed patches, rebuild-from-scratch requests); localized fixes stay surgical. To update it, re-clone the upstream repository and replace the directory contents — the nested `.git` is stripped so this repo tracks the vendored snapshot.
+
 ## 📝 License
 
 ISC

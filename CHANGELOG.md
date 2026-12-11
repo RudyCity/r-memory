@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file. The format 
 
 ---
 
+## [2.0.1] - 2026-12-11
+
+### Added
+* Project-local `r-rewrite` agent skill v3.11.0 (upstream `RudyCity/r-rewrite` at `969d3645f58ec6018c7c1b0b1a2fe03cede70d7d`) vendored at `.agents/skills/r-rewrite/` — `SKILL.md`, `references/`, `scripts/baseline.ps1`, and `evals/`. The nested `.git` is stripped so this repo tracks the snapshot. No library source or public API changes.
+
 ## [2.0.0] - 2026-12-11
 
 Internal rewrite of the storage and provider layers. Public API is

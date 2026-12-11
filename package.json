@@ -1,6 +1,6 @@
 {
   "name": "r-memory",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "TypeScript library for agent memory using vector SQLite and local/remote embeddings",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
