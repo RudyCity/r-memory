@@ -1,0 +1,163 @@
+/**
+ * Personal skill library: indexes a skill directory (a folder with text
+ * files such as SKILL.md) into the document engine under
+ * content_type='skill', so skill files are searchable without ever
+ * surfacing in ordinary document search (and vice versa).
+ *
+ * Version identity is a SHA-256 over every indexed file's relative path,
+ * byte length, and content, recomputed on each index run.
+ */
+
+import { createHash } from 'node:crypto';
+import { readdir, readFile, stat } from 'node:fs/promises';
+import { basename, join, relative, resolve } from 'node:path';
+import type { DocumentSearchResult, EmbeddingProvider, SkillDetail, SkillIndexResult, SkillRecord } from './types.js';
+import type { SQLiteStore } from './store.js';
+import { chunkTextDetailed } from './documents.js';
+import { searchDocumentChunks } from './engine-documents.js';
+
+export interface SkillDeps {
+  store: SQLiteStore;
+  provider: EmbeddingProvider;
+}
+
+const TEXT_EXTENSIONS = new Set([
+  '.md', '.txt', '.mdx', '.rst', '.json', '.yaml', '.yml', '.toml', '.ts', '.tsx', '.js', '.jsx', '.mts', '.mjs',
+  '.py', '.rb', '.go', '.rs', '.sh', '.ps1', '.html', '.css', '.csv', '.xml',
+]);
+const MAX_FILE_BYTES = 256 * 1024;
+const SKIP_DIRS = new Set(['node_modules', '.git', '.cache', 'dist', 'build']);
+
+export function skillSlugFromName(name: string): string {
+  const slug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return slug || 'skill';
+}
+
+async function collectFiles(root: string, dir: string, out: string[]): Promise<void> {
+  const entries = await readdir(dir, { withFileTypes: true });
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    if (entry.isDirectory()) {
+      if (SKIP_DIRS.has(entry.name) || entry.name.startsWith('.')) continue;
+      await collectFiles(root, join(dir, entry.name), out);
+    } else if (entry.isFile()) {
+      const ext = entry.name.slice(entry.name.lastIndexOf('.')).toLowerCase();
+      if (!TEXT_EXTENSIONS.has(ext)) continue;
+      out.push(join(dir, entry.name));
+    }
+  }
+}
+
+/**
+ * Indexes (or re-indexes) a skill directory. Existing documents under the
+ * skill's id prefix are replaced atomically per file; the registry row
+ * records the new content hash.
+ */
+export async function indexSkillDirectoryOf(deps: SkillDeps, dirPath: string): Promise<SkillIndexResult> {
+  let info;
+  try {
+    info = await stat(dirPath);
+  } catch (error) {
+    throw new Error(`Skill directory not found: ${dirPath}`, { cause: error });
+  }
+  if (!info.isDirectory()) {
+    throw new Error(`Skill path is not a directory: ${dirPath}`);
+  }
+
+  const absRoot = resolve(dirPath);
+  const slug = skillSlugFromName(basename(absRoot));
+  const absoluteFiles: string[] = [];
+  await collectFiles(absRoot, absRoot, absoluteFiles);
+  absoluteFiles.sort();
+
+  const hash = createHash('sha256');
+  const files: Array<{ rel: string; content: string; bytes: number }> = [];
+  let totalBytes = 0;
+  for (const absPath of absoluteFiles) {
+    const fileStat = await stat(absPath);
+    if (fileStat.size > MAX_FILE_BYTES) continue;
+    const content = await readFile(absPath, 'utf8');
+    const bytes = Buffer.byteLength(content, 'utf8');
+    const rel = relative(absRoot, absPath).split('\\').join('/');
+    hash.update(rel);
+    hash.update('\u0000');
+    hash.update(String(bytes));
+    hash.update('\u0000');
+    hash.update(content);
+    hash.update('\u0000');
+    files.push({ rel, content, bytes });
+    totalBytes += bytes;
+  }
+  const contentHash = `sha256:${hash.digest('hex')}`;
+
+  // Replace previously indexed documents for this skill.
+  for (const docId of deps.store.documentIdsWithPrefix(`skill/${slug}/`)) {
+    deps.store.deleteDocument(docId);
+  }
+
+  const now = Date.now();
+  for (const file of files) {
+    const docId = `skill/${slug}/${file.rel}`;
+    const detailed = chunkTextDetailed(file.content, 800, 100);
+    const embeddings = detailed.length > 0 ? await deps.provider.embedTexts(detailed.map((c) => c.text), 'passage') : [];
+    deps.store.insertDocumentWithChunks(
+      {
+        id: docId,
+        title: file.rel,
+        content: file.content,
+        metadata: { skill: slug, path: file.rel },
+        contentType: 'skill',
+        createdAt: now,
+        updatedAt: now,
+      },
+      detailed.map((chunk, i) => ({
+        id: `${docId}-chunk-${i}`,
+        chunkIndex: i,
+        heading: chunk.heading,
+        content: chunk.text,
+        charStart: chunk.start,
+        charEnd: chunk.end,
+        embedding: embeddings[i],
+        isParent: false,
+        parentId: null,
+      })),
+    );
+  }
+
+  const existing = deps.store.getSkillRecord(slug);
+  deps.store.upsertSkill({
+    slug,
+    name: basename(absRoot),
+    sourcePath: absRoot,
+    contentHash,
+    fileCount: files.length,
+    totalBytes,
+    indexedAt: existing?.indexedAt ?? now,
+    updatedAt: now,
+  });
+
+  return { slug, fileCount: files.length, totalBytes, contentHash, files: files.map((f) => f.rel) };
+}
+
+export function listSkillsOf(store: SQLiteStore): SkillRecord[] {
+  return store.listSkillRecords();
+}
+
+export function getSkillOf(store: SQLiteStore, slugInput: string): SkillDetail | null {
+  const slug = skillSlugFromName(slugInput);
+  const skill = store.getSkillRecord(slug);
+  if (!skill) return null;
+  const files = store
+    .documentIdsWithPrefix(`skill/${slug}/`)
+    .map((id) => store.getDocument(id))
+    .filter((doc): doc is NonNullable<typeof doc> => doc !== null);
+  return { skill, files };
+}
+
+/** Semantic + keyword search restricted to indexed skill files. */
+export async function searchSkillsOf(deps: SkillDeps, query: string, options: { limit?: number } = {}): Promise<DocumentSearchResult[]> {
+  return searchDocumentChunks(deps.store, deps.provider, query, { limit: options.limit, contentType: 'skill' });
+}

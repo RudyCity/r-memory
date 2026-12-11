@@ -50,6 +50,22 @@ describe('OpenAIEmbeddingProvider', () => {
     await expect(provider.embedText('x')).rejects.toThrow(/timed out/);
   });
 
+  it('surfaces non-2xx responses with status and body', async () => {
+    const provider = new OpenAIEmbeddingProvider({
+      dimensions: 2,
+      fetchFn: async () => new Response('rate limited, slow down', { status: 429 }),
+    });
+    await expect(provider.embedText('x')).rejects.toThrow(/OpenAI API Error \(429\): rate limited/);
+  });
+
+  it('rejects malformed success payloads', async () => {
+    const provider = new OpenAIEmbeddingProvider({
+      dimensions: 2,
+      fetchFn: async () => new Response(JSON.stringify({ data: [] }), { status: 200 }),
+    });
+    await expect(provider.embedText('x')).rejects.toThrow(/expected 1 embedding/);
+  });
+
   it('rejects image embedding with a pointer to the multimodal provider', async () => {
     const provider = new OpenAIEmbeddingProvider({ dimensions: 2 });
     await expect(provider.embedImage('x.png')).rejects.toThrow(/LocalSiglipEmbeddingProvider/);

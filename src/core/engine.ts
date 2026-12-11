@@ -13,14 +13,19 @@ import type {
   AgingCleanupResult,
   AgingOptions,
   AgingPreview,
+  CaptureStatus,
+  CaptureTurnInput,
   ConsolidateOptions,
   ConsolidateResult,
+  DoctorReport,
   DocumentIngestOptions,
   DocumentSearchResult,
   DreamOptions,
   DreamReport,
   EdgeRelation,
   EmbeddingProvider,
+  ExtractQueueOptions,
+  ExtractQueueResult,
   ForgetOptions,
   FullExport,
   ImportResult,
@@ -37,14 +42,21 @@ import type {
   QueryResult,
   RecallCacheStats,
   RecallOptions,
+  RepairOptions,
+  RepairReport,
   RMemoryConfig,
   Room,
+  RoomSummary,
+  SkillDetail,
+  SkillIndexResult,
+  SkillRecord,
   SearchOptions,
   SourceType,
   StoreStats,
   TimelineEvent,
   Tombstone,
   UpdateInput,
+  VerifyReport,
 } from './types.js';
 import type { AuthorType, MemoryType } from './types.js';
 import { SQLiteStore, contentValueHash, type MemoryPatch } from './store.js';
@@ -75,14 +87,19 @@ import { ingestDocument, searchDocumentChunks } from './engine-documents.js';
 import {
   agingCleanupOf,
   agingPreviewOf,
+  buildRoomSummary,
   consolidateMemories,
   lifecycleCycleOf,
   orphansOf,
   pruneDeprecated,
   recomputeImportanceOf,
+  repairStore,
   runDream,
+  saveRoomSummaryDocument,
   type EngineDeps,
 } from './maintenance.js';
+import { captureStatusOf, captureTurnOf, extractQueueRunOf } from './capture.js';
+import { getSkillOf, indexSkillDirectoryOf, listSkillsOf, searchSkillsOf } from './skills.js';
 import {
   applyFullImport,
   buildFullExport,
@@ -721,6 +738,88 @@ export class RMemory {
     const result = lifecycleCycleOf(this.store, options);
     if (result.deprecatedIds.length > 0 || result.prunedIds.length > 0) this.invalidateRecallCache();
     return result;
+  }
+
+  /** Health report: schema, index sync, FTS, integrity, cache - each check ok/warn/error. */
+  doctor(): DoctorReport {
+    return this.store.doctorReport();
+  }
+
+  /** Strict verification: integrity_check plus vec/FTS drift counts. */
+  verify(): VerifyReport {
+    return this.store.verifyReport();
+  }
+
+  /**
+   * Rebuilds derivative indexes (vec0 + FTS) from the stored embedding
+   * BLOBs and reaps expired cache rows. With `reembedMissing`, active
+   * memories that have no stored embedding are embedded and backfilled.
+   */
+  async repair(options: RepairOptions = {}): Promise<RepairReport> {
+    const result = await repairStore(this.engineDeps(), options);
+    if (result.reembedded > 0 || result.vecRowsAdded > 0 || result.chunkVecRowsAdded > 0) {
+      this.invalidateRecallCache();
+    }
+    return result;
+  }
+
+  /** Deterministic text summary of a room's memories, grouped by type (no LLM). */
+  roomSummary(slug: string): RoomSummary {
+    return buildRoomSummary(this.store, validateRoomSlug(slug));
+  }
+
+  /** Builds the room summary and stores it as a searchable document. Returns the document id. */
+  async saveRoomSummaryDocument(slug: string): Promise<string> {
+    return saveRoomSummaryDocument(this.engineDeps(), validateRoomSlug(slug));
+  }
+
+  /**
+   * Queues a raw conversation turn for deferred extraction (no embedding,
+   * no LLM). Identical content in the same session returns the existing
+   * observation id. Process later with `extractQueueRun()`.
+   */
+  capture(input: CaptureTurnInput): string {
+    return captureTurnOf(this.store, input);
+  }
+
+  /** Capture-queue counters by status. */
+  captureStatus(): CaptureStatus {
+    return captureStatusOf(this.store);
+  }
+
+  /**
+   * Extracts queued turns into memories under a budget. Default extractor
+   * is offline sentence splitting; pass `extractor` to customize (e.g. an
+   * LLM-backed fact extractor). Failures retry until `maxAttempts`.
+   */
+  async extractQueueRun(options: ExtractQueueOptions = {}): Promise<ExtractQueueResult> {
+    const result = await extractQueueRunOf(this.engineDeps(), options);
+    if (result.memoriesCreated > 0) this.invalidateRecallCache();
+    return result;
+  }
+
+  /**
+   * Indexes a skill directory (text files such as SKILL.md) into the
+   * document engine under content_type='skill'. Re-indexing replaces the
+   * skill's previous documents and records a new content hash.
+   */
+  async indexSkillDirectory(dirPath: string): Promise<SkillIndexResult> {
+    return indexSkillDirectoryOf({ store: this.store, provider: this.provider }, dirPath);
+  }
+
+  /** All indexed skills. */
+  listSkills(): SkillRecord[] {
+    return listSkillsOf(this.store);
+  }
+
+  /** One indexed skill with its file documents, or null when unknown. */
+  getSkill(slug: string): SkillDetail | null {
+    return getSkillOf(this.store, slug);
+  }
+
+  /** Semantic + keyword search restricted to indexed skill files. */
+  async searchSkills(query: string, options: { limit?: number } = {}): Promise<DocumentSearchResult[]> {
+    return searchSkillsOf({ store: this.store, provider: this.provider }, query, options);
   }
 
   // ------------------------------------------------------------- export/import

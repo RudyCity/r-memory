@@ -155,7 +155,7 @@ export async function searchDocumentChunks(
   store: SQLiteStore,
   provider: EmbeddingProvider,
   query: string,
-  options: { limit?: number } = {},
+  options: { limit?: number; contentType?: string } = {},
 ): Promise<DocumentSearchResult[]> {
   if (typeof query !== 'string' || query.trim().length === 0) {
     throw new TypeError('Document search query must be a non-empty string');
@@ -165,8 +165,8 @@ export async function searchDocumentChunks(
   const candidateLimit = limit * 4 + 16;
 
   const queryEmbedding = await provider.embedText(query, 'query');
-  const vecRanked = store.queryChunksVector(queryEmbedding, candidateLimit);
-  const lexHits = store.queryChunksLexical(query, candidateLimit, 'and');
+  const vecRanked = store.queryChunksVector(queryEmbedding, candidateLimit, options.contentType);
+  const lexHits = store.queryChunksLexical(query, candidateLimit, 'and', options.contentType);
 
   interface DocCandidate {
     chunkId: string;

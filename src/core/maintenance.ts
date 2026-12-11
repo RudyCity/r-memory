@@ -21,6 +21,9 @@ import type {
   PruneOptions,
   PruneResult,
   RememberInput,
+  RepairOptions,
+  RepairReport,
+  RoomSummary,
 } from './types.js';
 import { randomUUID } from 'node:crypto';
 import type { SQLiteStore } from './store.js';
@@ -33,6 +36,7 @@ import {
   tokenSet,
 } from './scoring.js';
 import { normalizeVector } from '../embeddings/shared.js';
+import { chunkTextDetailed } from './documents.js';
 
 /** The engine services the extracted operations need. */
 export interface EngineDeps {
@@ -398,7 +402,102 @@ function assertLimit(limit: number): void {
   }
 
   /**
-   * One lifecycle cycle: phase 1 soft-deprecates agedcold memories under
+   * Rebuilds derivative indexes from the embedding BLOBs (source of
+   * truth), and optionally re-embeds active memories that have no stored
+   * embedding. Returns counts of what was fixed.
+   */
+  export async function repairStore(deps: EngineDeps, options: RepairOptions = {}): Promise<RepairReport> {
+    const repaired = deps.store.repairIndexes();
+    let reembedded = 0;
+    if (options.reembedMissing === true) {
+      const missing = deps.store.getAllWithEmbeddings().filter((m) => m.embedding === undefined);
+      for (const memory of missing) {
+        const embedding = await deps.provider.embedText(memory.content, 'passage');
+        deps.store.updateMemory(memory.id, { embedding });
+        reembedded++;
+      }
+    }
+    return { ...repaired, reembedded };
+  }
+
+  const ROOM_TYPE_ORDER = ['decision', 'fact', 'procedure', 'preference', 'insight', 'event', 'reference', 'context', 'note'] as const;
+
+  /** Deterministic room summary: counts plus a type-grouped text digest (no LLM). */
+  export function buildRoomSummary(store: SQLiteStore, slug: string): RoomSummary {
+    const room = store.getRoom(slug);
+    if (!room) throw new Error(`Room not found: ${slug}`);
+    const memories = store.listMemories({ room: slug, limit: MAX_LIMIT });
+
+    const tagCountsMap = new Map<string, number>();
+    const typeCounts: Record<string, number> = {};
+    const authors = new Set<string>();
+    for (const memory of memories) {
+      for (const tag of memory.tags) tagCountsMap.set(tag, (tagCountsMap.get(tag) ?? 0) + 1);
+      typeCounts[memory.memoryType] = (typeCounts[memory.memoryType] ?? 0) + 1;
+      if (memory.author) authors.add(memory.author);
+    }
+    const tagCounts = [...tagCountsMap.entries()]
+      .map(([tag, count]) => ({ tag, count }))
+      .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag))
+      .slice(0, 10);
+
+    const lines: string[] = [`Room ${room.slug} - ${room.title}`, `${memories.length} active memories`];
+    if (tagCounts.length > 0) lines.push(`Top tags: ${tagCounts.map((t) => `${t.tag} (${t.count})`).join(', ')}`);
+    for (const type of ROOM_TYPE_ORDER) {
+      const group = memories.filter((m) => m.memoryType === type);
+      if (group.length === 0) continue;
+      lines.push('', `${type[0].toUpperCase()}${type.slice(1)} (${group.length}):`);
+      for (const memory of group.slice(0, 20)) {
+        const date = new Date(memory.createdAt).toISOString().slice(0, 10);
+        const preview = memory.content.length > 200 ? `${memory.content.slice(0, 197)}...` : memory.content;
+        lines.push(`- [${date}] ${preview}`);
+      }
+      if (group.length > 20) lines.push(`- ... and ${group.length - 20} more`);
+    }
+    return {
+      room,
+      memoryCount: memories.length,
+      tagCounts,
+      typeCounts,
+      authors: [...authors].sort(),
+      text: lines.join('\n'),
+    };
+  }
+
+  /** Builds the room summary and stores it as a searchable document. Returns the document id. */
+  export async function saveRoomSummaryDocument(deps: EngineDeps, slug: string): Promise<string> {
+    const summary = buildRoomSummary(deps.store, slug);
+    const docId = `room-summary-${slug}`;
+    const now = Date.now();
+    const detailed = chunkTextDetailed(summary.text, 800, 100);
+    const embeddings = detailed.length > 0 ? await deps.provider.embedTexts(detailed.map((c) => c.text), 'passage') : [];
+    deps.store.insertDocumentWithChunks(
+      {
+        id: docId,
+        title: `Room summary: ${slug}`,
+        content: summary.text,
+        metadata: { room: slug, kind: 'room-summary' },
+        contentType: 'room-summary',
+        createdAt: now,
+        updatedAt: now,
+      },
+      detailed.map((chunk, i) => ({
+        id: `${docId}-chunk-${i}`,
+        chunkIndex: i,
+        heading: chunk.heading,
+        content: chunk.text,
+        charStart: chunk.start,
+        charEnd: chunk.end,
+        embedding: embeddings[i],
+        isParent: false,
+        parentId: null,
+      })),
+    );
+    return docId;
+  }
+
+  /**
+   * One lifecycle cycle: phase 1 soft-deprecates aged cold memories under
    * the per-cycle cap, phase 2 hard-prunes deprecated memories past TTL.
    */
   export function lifecycleCycleOf(store: SQLiteStore, options: LifecycleOptions = {}): LifecycleResult {

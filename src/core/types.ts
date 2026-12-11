@@ -554,3 +554,132 @@ export interface StoreStats {
   cacheEntries: number;
   vectorExtensionLoaded: boolean;
 }
+
+export interface DoctorCheck {
+  name: string;
+  status: 'ok' | 'warn' | 'error';
+  detail: string;
+}
+
+export interface DoctorReport {
+  status: 'ok' | 'warn' | 'error';
+  checks: DoctorCheck[];
+  schemaVersion: number;
+  vectorExtensionLoaded: boolean;
+  generatedAt: number;
+}
+
+export interface VerifyReport {
+  ok: boolean;
+  issues: string[];
+  integrityCheck: string[];
+  activeMemories: number;
+  memoriesWithEmbeddings: number;
+  vectorRows: number | null;
+  chunkVectorRows: number | null;
+  orphanVectorRows: number | null;
+  orphanChunkVectorRows: number | null;
+  missingVectorRows: number | null;
+  missingChunkVectorRows: number | null;
+  ftsMatches: boolean;
+}
+
+export interface RepairOptions {
+  /** Re-embed active memories that have no stored embedding (default: false). */
+  reembedMissing?: boolean;
+}
+
+export interface RepairReport {
+  vecRowsAdded: number;
+  chunkVecRowsAdded: number;
+  orphanVectorRowsRemoved: number;
+  orphanChunkVectorRowsRemoved: number;
+  ftsRebuilt: boolean;
+  expiredCacheRemoved: number;
+  reembedded: number;
+}
+
+export interface RoomSummary {
+  room: Room;
+  memoryCount: number;
+  tagCounts: Array<{ tag: string; count: number }>;
+  typeCounts: Record<string, number>;
+  authors: string[];
+  /** Deterministic text summary grouped by memory type (no LLM). */
+  text: string;
+}
+
+export type ObservationStatus = 'pending' | 'extracting' | 'done' | 'failed';
+
+export interface Observation {
+  id: string;
+  sessionId: string;
+  role: string;
+  content: string;
+  source: string | null;
+  status: ObservationStatus;
+  attempts: number;
+  capturedAt: number;
+  finishedAt: number | null;
+  memoryIds: string[];
+  error: string | null;
+}
+
+export interface CaptureTurnInput {
+  sessionId: string;
+  role?: string;
+  content: string;
+  source?: string;
+}
+
+export interface CaptureStatus {
+  pending: number;
+  extracting: number;
+  done: number;
+  failed: number;
+  total: number;
+}
+
+export type CaptureExtractor = (content: string) => Promise<string[]> | string[];
+
+export interface ExtractQueueOptions {
+  /** Max observations processed in this run (default: 10). */
+  budget?: number;
+  /** Fact extractor; defaults to offline sentence splitting. */
+  extractor?: CaptureExtractor;
+  /** Failures per observation before it is marked failed (default: 3). */
+  maxAttempts?: number;
+  onError?: (error: unknown, observation: Observation) => void;
+}
+
+export interface ExtractQueueResult {
+  processed: number;
+  memoriesCreated: number;
+  failed: number;
+  memoryIds: string[];
+}
+
+export interface SkillRecord {
+  slug: string;
+  name: string;
+  sourcePath: string;
+  /** sha256 over every indexed file's relative path, length, and content. */
+  contentHash: string;
+  fileCount: number;
+  totalBytes: number;
+  indexedAt: number;
+  updatedAt: number;
+}
+
+export interface SkillIndexResult {
+  slug: string;
+  fileCount: number;
+  totalBytes: number;
+  contentHash: string;
+  files: string[];
+}
+
+export interface SkillDetail {
+  skill: SkillRecord;
+  files: DocumentRecord[];
+}

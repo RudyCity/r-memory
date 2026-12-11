@@ -28,6 +28,8 @@ export interface StoreTables {
   documents: string;
   chunks: string;
   chunksFts: string;
+  observations: string;
+  skills: string;
 }
 
 /** Raw memories-table row as read back from SQLite. */
@@ -76,6 +78,8 @@ export function buildStoreTables(collectionName: string): StoreTables {
     documents: `documents_${collectionName}`,
     chunks: `document_chunks_${collectionName}`,
     chunksFts: `documents_fts_${collectionName}`,
+    observations: `observations_${collectionName}`,
+    skills: `skills_${collectionName}`,
   };
 }
   export function schemaVersionOf(db: SqliteDriver, collection: string): number {
@@ -152,6 +156,18 @@ export function buildStoreTables(collectionName: string): StoreTables {
         char_start INTEGER, char_end INTEGER,
         created_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS ${t.observations} (
+        id TEXT PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL,
+        content TEXT NOT NULL, content_hash TEXT UNIQUE NOT NULL, source TEXT,
+        status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+        claimed_at INTEGER, finished_at INTEGER, memory_ids TEXT NOT NULL DEFAULT '[]',
+        error TEXT, captured_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS ${t.skills} (
+        slug TEXT PRIMARY KEY, name TEXT NOT NULL, source_path TEXT NOT NULL,
+        content_hash TEXT NOT NULL, file_count INTEGER NOT NULL, total_bytes INTEGER NOT NULL,
+        indexed_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
     `);
   }
 
@@ -184,6 +200,15 @@ export function buildStoreTables(collectionName: string): StoreTables {
         INSERT INTO ${t.chunksFts}(rowid, content) VALUES (new.rowid, coalesce(new.heading, '') || ' ' || new.content);
       END;
     `);
+  }
+
+  /**
+   * v4 -> v5: capture-queue (`observations`) and skill-registry (`skills`)
+   * tables. Both are created idempotently here (and by the every-open
+   * auxiliary DDL), so existing databases gain them without data movement.
+   */
+  export function migrateToV5(db: SqliteDriver, t: StoreTables): void {
+    createAuxiliaryTables(db, t);
   }
 
   /**

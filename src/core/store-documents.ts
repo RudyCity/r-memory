@@ -6,7 +6,7 @@
  * table is kept in sync by triggers. `SQLiteStore` delegates here.
  */
 
-import type { DocumentChunk, DocumentRecord } from './types.js';
+import type { DocumentChunk, DocumentRecord, SkillRecord } from './types.js';
 import type { PreparedStatement, SqliteDriver } from '../database/driver.js';
 import { assertEmbeddingDimensions, buildFtsMatch, decodeVector, encodeVector, toRowid, type FtsMatchMode } from './store-support.js';
 import { cosineDistance } from './scoring.js';
@@ -197,26 +197,32 @@ export class DocumentStore {
     return out;
   }
 
-  queryChunksLexical(text: string, limit: number, mode: FtsMatchMode = 'and'): Array<{ chunk: DocumentChunk; document: DocumentRecord; score: number }> {
+  queryChunksLexical(
+    text: string,
+    limit: number,
+    mode: FtsMatchMode = 'and',
+    contentType?: string,
+  ): Array<{ chunk: DocumentChunk; document: DocumentRecord; score: number }> {
     this.requireLimit(limit);
     const match = buildFtsMatch(text, mode);
     if (match === null) return [];
     const t = this.t;
+    const typeClause = contentType !== undefined ? ' AND d.content_type = ?' : ` AND d.content_type != 'skill'`;
     const rows = this.stmt(`
-      SELECT c.id, c.document_id, c.chunk_index, c.heading, c.content, c.is_parent, c.parent_id, c.created_at,
+      SELECT c.id, c.document_id, c.chunk_index, c.heading, c.content, c.is_parent, c.parent_id, c.char_start, c.char_end, c.created_at,
              d.title, d.content AS doc_content, d.metadata, d.content_type, d.created_at AS doc_created, d.updated_at AS doc_updated,
              bm25(${t.chunksFts}) AS score
       FROM ${t.chunksFts} f
       JOIN ${t.chunks} c ON c.rowid = f.rowid
       JOIN ${t.documents} d ON d.id = c.document_id
-      WHERE f.content MATCH ? AND c.is_parent = 0
+      WHERE f.content MATCH ? AND c.is_parent = 0${typeClause}
       ORDER BY score ASC LIMIT ?
     `).all<{
       id: string; document_id: string; chunk_index: number; heading: string | null; content: string;
-      is_parent: number; parent_id: string | null; created_at: number;
+      is_parent: number; parent_id: string | null; char_start: number | null; char_end: number | null; created_at: number;
       title: string; doc_content: string; metadata: string; content_type: string; doc_created: number; doc_updated: number;
       score: number;
-    }>(match, limit);
+    }>(match, ...(contentType !== undefined ? [contentType] : []), limit);
     return rows.map((row) => ({
       chunk: this.toChunk(row),
       document: this.toDocumentRecord({
@@ -240,12 +246,21 @@ export class DocumentStore {
   queryChunksVector(
     queryEmbedding: number[],
     limit: number,
+    contentType?: string,
   ): Array<{ chunk: DocumentChunk; document: DocumentRecord; distance: number; similarity: number }> {
     assertEmbeddingDimensions(this.dimensions, queryEmbedding);
     this.requireLimit(limit);
     const t = this.t;
 
     if (this.vecLoaded()) {
+      // With a content-type filter, vec0's k applies before the filter, so
+      // scan the whole index and slice after sorting (exact results).
+      // The fast k=limit path is only exact when no skill documents exist
+      // to be crowded out by the implicit skill exclusion.
+      const vecTotal = this.countVecChunks();
+      const hasSkills = contentType === undefined && this.countSkillDocuments() > 0;
+      const k = contentType !== undefined || hasSkills ? vecTotal : limit;
+      const typeClause = contentType !== undefined ? ' AND d.content_type = ?' : ` AND d.content_type != 'skill'`;
       const rows = this.stmt(`
         SELECT c.id, c.document_id, c.chunk_index, c.heading, c.content, c.is_parent, c.parent_id, c.char_start, c.char_end, c.created_at,
                d.title, d.content AS doc_content, d.metadata, d.content_type, d.created_at AS doc_created, d.updated_at AS doc_updated,
@@ -253,15 +268,15 @@ export class DocumentStore {
         FROM ${t.vecChunks} v
         JOIN ${t.chunks} c ON c.rowid = v.rowid
         JOIN ${t.documents} d ON d.id = c.document_id
-        WHERE v.embedding MATCH ? AND k = ? AND c.is_parent = 0
+        WHERE v.embedding MATCH ? AND k = ? AND c.is_parent = 0${typeClause}
         ORDER BY v.distance ASC
       `).all<{
         id: string; document_id: string; chunk_index: number; heading: string | null; content: string;
         is_parent: number; parent_id: string | null; char_start: number | null; char_end: number | null; created_at: number;
         title: string; doc_content: string; metadata: string; content_type: string; doc_created: number; doc_updated: number;
         distance: number;
-      }>(encodeVector(queryEmbedding), limit);
-      return rows.map((row) => ({
+      }>(encodeVector(queryEmbedding), k, ...(contentType !== undefined ? [contentType] : []));
+      return rows.slice(0, limit).map((row) => ({
         chunk: this.toChunk(row),
         document: this.toDocumentRecord({
           id: row.document_id,
@@ -279,10 +294,8 @@ export class DocumentStore {
 
     const queryArr = new Float32Array(queryEmbedding);
     const documents = new Map<string, DocumentRecord>();
-    return this.listSearchableChunks()
+    const scored = this.listSearchableChunks()
       .map((entry) => ({ ...entry, distance: cosineDistance(entry.embedding, queryArr) }))
-      .sort((a, b) => a.distance - b.distance)
-      .slice(0, limit)
       .flatMap((entry) => {
         let document = documents.get(entry.chunk.documentId);
         if (!document) {
@@ -291,8 +304,75 @@ export class DocumentStore {
           document = fetched;
           documents.set(entry.chunk.documentId, fetched);
         }
+        if (contentType !== undefined ? document.contentType !== contentType : document.contentType === 'skill') return [];
         return [{ chunk: entry.chunk, document, distance: entry.distance, similarity: 1 - entry.distance }];
-      });
+      })
+      .sort((a, b) => a.distance - b.distance);
+    return scored.slice(0, limit);
+  }
+
+  private countVecChunks(): number {
+    return this.stmt(`SELECT COUNT(*) AS c FROM ${this.t.vecChunks}`).get<{ c: number }>()?.c ?? 0;
+  }
+
+  private countSkillDocuments(): number {
+    return this.stmt(`SELECT COUNT(*) AS c FROM ${this.t.documents} WHERE content_type = 'skill'`).get<{ c: number }>()?.c ?? 0;
+  }
+
+  // -------------------------------------------------------------------- skills
+
+  upsertSkill(record: SkillRecord): void {
+    this.stmt(`
+      INSERT INTO ${this.t.skills} (slug, name, source_path, content_hash, file_count, total_bytes, indexed_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(slug) DO UPDATE SET name = excluded.name, source_path = excluded.source_path,
+        content_hash = excluded.content_hash, file_count = excluded.file_count,
+        total_bytes = excluded.total_bytes, updated_at = excluded.updated_at
+    `).run(
+      record.slug,
+      record.name,
+      record.sourcePath,
+      record.contentHash,
+      record.fileCount,
+      record.totalBytes,
+      record.indexedAt,
+      record.updatedAt,
+    );
+  }
+
+  private toSkillRecord(row: { slug: string; name: string; source_path: string; content_hash: string; file_count: number; total_bytes: number; indexed_at: number; updated_at: number }): SkillRecord {
+    return {
+      slug: row.slug,
+      name: row.name,
+      sourcePath: row.source_path,
+      contentHash: row.content_hash,
+      fileCount: row.file_count,
+      totalBytes: row.total_bytes,
+      indexedAt: row.indexed_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  getSkillRecord(slug: string): SkillRecord | null {
+    const row = this.stmt(
+      `SELECT slug, name, source_path, content_hash, file_count, total_bytes, indexed_at, updated_at FROM ${this.t.skills} WHERE slug = ?`,
+    ).get<{ slug: string; name: string; source_path: string; content_hash: string; file_count: number; total_bytes: number; indexed_at: number; updated_at: number }>(slug);
+    return row ? this.toSkillRecord(row) : null;
+  }
+
+  listSkillRecords(): SkillRecord[] {
+    return this.stmt(
+      `SELECT slug, name, source_path, content_hash, file_count, total_bytes, indexed_at, updated_at FROM ${this.t.skills} ORDER BY slug ASC`,
+    )
+      .all<{ slug: string; name: string; source_path: string; content_hash: string; file_count: number; total_bytes: number; indexed_at: number; updated_at: number }>()
+      .map((row) => this.toSkillRecord(row));
+  }
+
+  documentIdsWithPrefix(prefix: string): string[] {
+    const escaped = prefix.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+    return this.stmt(`SELECT id FROM ${this.t.documents} WHERE id LIKE ? ESCAPE '\\' ORDER BY id ASC`)
+      .all<{ id: string }>(`${escaped}%`)
+      .map((r) => r.id);
   }
 
   listDocumentChunks(documentId: string): DocumentChunk[] {

@@ -16,6 +16,8 @@
 
 import * as sqliteVec from 'sqlite-vec';
 import type {
+  CaptureStatus,
+  DoctorReport,
   DocumentChunk,
   DocumentRecord,
   EdgeRelation,
@@ -24,12 +26,17 @@ import type {
   MemoryEdge,
   MemoryInsert,
   MemoryType,
+  Observation,
+  ObservationStatus,
   QueryResult,
+  RepairReport,
   Room,
+  SkillRecord,
   SourceType,
   StoreStats,
   TimelineEvent,
   Tombstone,
+  VerifyReport,
 } from './types.js';
 import type { AuthorType } from './types.js';
 import { cosineDistance } from './scoring.js';
@@ -60,6 +67,7 @@ import {
   MEMORY_COLUMNS,
   migrateToV3,
   migrateToV4,
+  migrateToV5,
   schemaVersionOf,
   setSchemaVersionOf,
   type MemoryRow,
@@ -67,14 +75,17 @@ import {
 } from './store-schema.js';
 
 import { DocumentStore, type ChunkInsert, type DocumentRecordInsert } from './store-documents.js';
+import { HealthStore } from './store-health.js';
+import { CaptureStore, type ObservationInsert } from './store-capture.js';
 import { CacheStore } from './store-cache.js';
 import { GraphStore } from './store-graph.js';
 import { QueryStore } from './store-query.js';
 import { AuditStore } from './store-audit.js';
 
 export type { ChunkInsert };
+export type { ObservationInsert };
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 /** Query scope shared by vector, lexical, list, and count reads. */
 export interface MemoryScope {
@@ -124,6 +135,8 @@ export class SQLiteStore {
   private graph: GraphStore;
   private query: QueryStore;
   private audit: AuditStore;
+  private health: HealthStore;
+  private capture: CaptureStore;
 
   constructor(dbPath: string, collectionName = 'memories', dimensions: number, options: { disableNativeVector?: boolean } = {}) {
     validateIdentifier(collectionName, 'collection name');
@@ -137,8 +150,10 @@ export class SQLiteStore {
     this.documents = new DocumentStore(this.db, this.t, this.dimensions, () => this.isVectorExtensionLoaded);
     this.cache = new CacheStore(this.db, this.t, this.dimensions, () => this.isVectorExtensionLoaded);
     this.graph = new GraphStore(this.db, this.t);
-    this.query = new QueryStore(this.db, this.t);
+    this.query = new QueryStore(this.db, this.t, () => this.isVectorExtensionLoaded);
     this.audit = new AuditStore(this.db, this.t);
+    this.health = new HealthStore(this.db, this.t, this.collection, SCHEMA_VERSION, () => this.isVectorExtensionLoaded);
+    this.capture = new CaptureStore(this.db, this.t);
     try {
       this.initialize(options.disableNativeVector === true);
     } catch (error) {
@@ -288,8 +303,13 @@ export class SQLiteStore {
       version = 3;
       setSchemaVersionOf(this.db, this.collection, 3);
     }
-    if (version < SCHEMA_VERSION) {
+    if (version < 4) {
       migrateToV4(this.db, this.t, this.isVectorExtensionLoaded, this.dimensions);
+      version = 4;
+      setSchemaVersionOf(this.db, this.collection, 4);
+    }
+    if (version < SCHEMA_VERSION) {
+      migrateToV5(this.db, this.t);
       setSchemaVersionOf(this.db, this.collection, SCHEMA_VERSION);
     }
 
@@ -304,6 +324,8 @@ export class SQLiteStore {
       CREATE INDEX IF NOT EXISTS idx_${t.roomMemories}_mem ON ${t.roomMemories}(memory_id);
       CREATE INDEX IF NOT EXISTS idx_${t.timeline}_mem ON ${t.timeline}(memory_id);
       CREATE INDEX IF NOT EXISTS idx_${t.chunks}_doc ON ${t.chunks}(document_id, chunk_index);
+      CREATE INDEX IF NOT EXISTS idx_${t.observations}_status ON ${t.observations}(status, captured_at);
+      CREATE INDEX IF NOT EXISTS idx_${t.documents}_type ON ${t.documents}(content_type);
       CREATE INDEX IF NOT EXISTS idx_${t.memories}_meta_session ON ${t.memories}(json_extract(metadata, '$.session'));
     `);
   }
@@ -836,15 +858,33 @@ export class SQLiteStore {
     text: string,
     limit: number,
     mode: FtsMatchMode = 'and',
+    contentType?: string,
   ): Array<{ chunk: DocumentChunk; document: DocumentRecord; score: number }> {
-    return this.documents.queryChunksLexical(text, limit, mode);
+    return this.documents.queryChunksLexical(text, limit, mode, contentType);
   }
 
   queryChunksVector(
     queryEmbedding: number[],
     limit: number,
+    contentType?: string,
   ): Array<{ chunk: DocumentChunk; document: DocumentRecord; distance: number; similarity: number }> {
-    return this.documents.queryChunksVector(queryEmbedding, limit);
+    return this.documents.queryChunksVector(queryEmbedding, limit, contentType);
+  }
+
+  upsertSkill(record: SkillRecord): void {
+    this.documents.upsertSkill(record);
+  }
+
+  getSkillRecord(slug: string): SkillRecord | null {
+    return this.documents.getSkillRecord(slug);
+  }
+
+  listSkillRecords(): SkillRecord[] {
+    return this.documents.listSkillRecords();
+  }
+
+  documentIdsWithPrefix(prefix: string): string[] {
+    return this.documents.documentIdsWithPrefix(prefix);
   }
 
   listDocumentChunks(documentId: string): DocumentChunk[] {
@@ -872,75 +912,55 @@ export class SQLiteStore {
   // -------------------------------------------------------------- export/stats
 
   exportRows(options: { withEmbeddings?: boolean } = {}): ExportEntry[] {
-    const t = this.t;
-    const embeddingCol = options.withEmbeddings ? ', m.embedding' : '';
-    const rows = this.stmt(
-      `SELECT ${MEMORY_COLUMNS.split(', ').map((c) => `m.${c}`).join(', ')}${embeddingCol} FROM ${t.memories} m WHERE m.deprecated_at IS NULL ORDER BY m.created_at ASC`,
-    ).all<MemoryRow>();
-    const memories = this.attachTags(rows);
-    const roomRows = this.db.prepare(`SELECT memory_id, room_slug FROM ${t.roomMemories} ORDER BY rowid ASC`).all<{ memory_id: string; room_slug: string }>();
-    const firstRoom = new Map<string, string>();
-    for (const row of roomRows) {
-      if (!firstRoom.has(row.memory_id)) firstRoom.set(row.memory_id, row.room_slug);
-    }
-    return memories.map((memory, i) => {
-      const entry: ExportEntry = {
-        id: memory.id,
-        content: memory.content,
-        tags: memory.tags,
-        metadata: memory.metadata,
-        memoryType: memory.memoryType,
-        importance: memory.importance,
-        pinned: memory.pinned,
-        author: memory.author,
-        authorType: memory.authorType,
-        source: memory.source,
-        sourceType: memory.sourceType,
-        slug: memory.slug,
-        room: firstRoom.get(memory.id) ?? null,
-        validFrom: memory.validFrom,
-        validUntil: memory.validUntil,
-        createdAt: memory.createdAt,
-        updatedAt: memory.updatedAt,
-      };
-      if (options.withEmbeddings && rows[i].embedding) {
-        try {
-          entry.embedding = Array.from(decodeVector(rows[i].embedding));
-        } catch {
-          /* omit corrupt vectors from exports */
-        }
-      }
-      return entry;
-    });
+    return this.query.exportRows(options);
   }
 
   stats(): StoreStats {
-    const t = this.t;
-    const count = (sql: string): number => (this.stmt(sql).get<{ c: number }>()?.c ?? 0) as number;
-    return {
-      memories: count(`SELECT COUNT(*) AS c FROM ${t.memories} WHERE deprecated_at IS NULL`),
-      deprecated: count(`SELECT COUNT(*) AS c FROM ${t.memories} WHERE deprecated_at IS NOT NULL`),
-      tags: count(`SELECT COUNT(DISTINCT tag) AS c FROM ${t.tags}`),
-      edges: count(`SELECT COUNT(*) AS c FROM ${t.edges}`),
-      rooms: count(`SELECT COUNT(*) AS c FROM ${t.rooms}`),
-      documents: count(`SELECT COUNT(*) AS c FROM ${t.documents}`),
-      chunks: count(`SELECT COUNT(*) AS c FROM ${t.chunks}`),
-      tombstones: count(`SELECT COUNT(*) AS c FROM ${t.tombstones}`),
-      cacheEntries: count(`SELECT COUNT(*) AS c FROM ${t.cache}`),
-      vectorExtensionLoaded: this.isVectorExtensionLoaded,
-    };
+    return this.query.stats();
   }
 
-  /** Integrity snapshot for the dream `verify` phase. */
   verifyCounts(): { activeMemories: number; vectorRows: number | null; chunkVectorRows: number | null } {
-    const active = this.countMemories({});
-    let vectorRows: number | null = null;
-    let chunkVectorRows: number | null = null;
-    if (this.isVectorExtensionLoaded) {
-      vectorRows = this.stmt(`SELECT COUNT(*) AS c FROM ${this.t.vec}`).get<{ c: number }>()?.c ?? 0;
-      chunkVectorRows = this.stmt(`SELECT COUNT(*) AS c FROM ${this.t.vecChunks}`).get<{ c: number }>()?.c ?? 0;
-    }
-    return { activeMemories: active, vectorRows, chunkVectorRows };
+    return this.query.verifyCounts();
+  }
+
+  // ------------------------------------------------------------ health/capture
+
+  doctorReport(): DoctorReport {
+    return this.health.doctor();
+  }
+
+  verifyReport(): VerifyReport {
+    return this.health.verify();
+  }
+
+  repairIndexes(): Omit<RepairReport, 'reembedded'> {
+    const repaired = this.health.repairIndexes();
+    const expiredCacheRemoved = this.cache.deleteExpiredCache();
+    return { ...repaired, expiredCacheRemoved };
+  }
+
+  insertObservation(row: ObservationInsert): { id: string; duplicate: boolean } {
+    return this.capture.insertObservation(row);
+  }
+
+  listObservations(status?: ObservationStatus, limit = 100): Observation[] {
+    return this.capture.listObservations(status, limit);
+  }
+
+  claimObservations(limit: number): Observation[] {
+    return this.capture.claimObservations(limit);
+  }
+
+  finishObservation(id: string, status: 'done' | 'failed', memoryIds: string[], error: string | null): void {
+    this.capture.finishObservation(id, status, memoryIds, error);
+  }
+
+  releaseObservation(id: string, error: string | null): void {
+    this.capture.releaseObservation(id, error);
+  }
+
+  observationCounts(): CaptureStatus {
+    return this.capture.statusCounts();
   }
 
   /** Clears memories, vectors, tags, edges, room links, and the semantic cache (rooms/documents/timeline/tombstones are kept). */
