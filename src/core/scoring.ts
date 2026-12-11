@@ -1,0 +1,179 @@
+/**
+ * Ranking mathematics: Reciprocal Rank Fusion, weighted fusion, the
+ * dual-axis salience + recency boosts, per-type boosts, and pattern-based
+ * memory-type inference. Everything here is pure and LLM-free - every
+ * score component is explainable from stored fields.
+ */
+
+import type { Memory, MemoryType } from './types.js';
+
+export const RRF_K = 60;
+/** Fusion weight of the pure-vector ranking (benchmark-tuned plateau [1.7, 1.9]). */
+export const FUSION_WEIGHT_VECTOR = 1.7;
+/** Fusion weight of the hybrid ranking. */
+export const FUSION_WEIGHT_HYBRID = 1.0;
+/** Cosine at/above which auto-linking writes a `similar_to` edge. */
+export const SIMILAR_THRESHOLD = 0.8;
+/** Cosine at/above which auto-linking writes a `possible_duplicate` edge. */
+export const DUPLICATE_THRESHOLD = 0.92;
+/** Weight of one recall hit relative to one explicit get in access signals. */
+export const RECALL_ACCESS_WEIGHT = 0.5;
+
+export const MEMORY_TYPES: readonly MemoryType[] = [
+  'fact',
+  'procedure',
+  'preference',
+  'decision',
+  'context',
+  'note',
+  'insight',
+  'reference',
+  'event',
+];
+
+export function isMemoryType(value: unknown): value is MemoryType {
+  return typeof value === 'string' && (MEMORY_TYPES as readonly string[]).includes(value);
+}
+
+/** Correct cosine distance regardless of whether vectors are normalized. */
+export function cosineDistance(a: ArrayLike<number>, b: ArrayLike<number>): number {
+  if (!a.length || a.length !== b.length) return 1;
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return 1;
+    dot += x * y;
+    normA += x * x;
+    normB += y * y;
+  }
+  if (normA <= 0 || normB <= 0) return 1;
+  return Math.max(0, Math.min(2, 1 - dot / Math.sqrt(normA * normB)));
+}
+
+/** Access signal combining explicit gets with lighter-weighted recall hits. */
+export function accessSignal(accessCount: number, recallCount: number): number {
+  return accessCount + RECALL_ACCESS_WEIGHT * recallCount;
+}
+
+/**
+ * Salience in [0, 1]: importance dominates (user-tuned signal), access
+ * frequency is log-normalized secondary, pinned adds a flat +0.2 lift.
+ */
+export function salienceScore(memory: Pick<Memory, 'importance' | 'pinned' | 'accessCount' | 'recallCount'>): number {
+  const accessFreq = Math.min(1, Math.max(0, Math.log10(Math.max(1, accessSignal(memory.accessCount, memory.recallCount))) / 3));
+  const blended = memory.importance * 0.5 + accessFreq * 0.3 + (memory.pinned ? 0.2 : 0);
+  return Math.min(1, Math.max(0, blended));
+}
+
+/** Per-type exponential-decay time constant tau, in days. */
+export function typeTauDays(memoryType: MemoryType): number {
+  switch (memoryType) {
+    case 'decision':
+    case 'preference':
+      return 365;
+    case 'insight':
+      return 240;
+    case 'fact':
+    case 'reference':
+      return 180;
+    case 'event':
+      return 30;
+    default:
+      return 90;
+  }
+}
+
+/** Recency in [0, 1]: `exp(-ageDays / tau)` with the per-type tau. */
+export function recencyScore(createdAt: number, memoryType: MemoryType, now: number = Date.now()): number {
+  const ageDays = Math.max(0, (now - createdAt) / 86_400_000);
+  return Math.exp(-ageDays / typeTauDays(memoryType));
+}
+
+export interface BoostConfig {
+  salienceWeight: number;
+  recencyWeight: number;
+}
+
+/** Sanitizes boost weights into [0, 1]; non-finite input falls back to the default 0.1. */
+export function sanitizeBoostConfig(config: Partial<BoostConfig> | undefined): BoostConfig {
+  const clean = (value: unknown): number =>
+    typeof value === 'number' && Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 0.1;
+  return {
+    salienceWeight: clean(config?.salienceWeight),
+    recencyWeight: clean(config?.recencyWeight),
+  };
+}
+
+/** Applies salience + recency additive boosts to a base ranking score. */
+export function applyBoosts(
+  baseScore: number,
+  memory: Pick<Memory, 'importance' | 'pinned' | 'accessCount' | 'recallCount' | 'createdAt' | 'memoryType'>,
+  config: BoostConfig,
+  now: number = Date.now(),
+): number {
+  if (config.salienceWeight === 0 && config.recencyWeight === 0) return baseScore;
+  let score = baseScore;
+  if (config.salienceWeight > 0) score += salienceScore(memory) * config.salienceWeight;
+  if (config.recencyWeight > 0) score += recencyScore(memory.createdAt, memory.memoryType, now) * config.recencyWeight;
+  return Math.max(0, score);
+}
+
+/** Graph rerank boost: log-scaled in/out degree so hubs saturate instead of dominating. */
+export function graphBoost(incoming: number, outgoing: number, densityWeight = 0.1, authorityWeight = 0.1): number {
+  return Math.log1p(Math.max(0, outgoing)) * densityWeight + Math.log1p(Math.max(0, incoming)) * authorityWeight;
+}
+
+function containsAny(haystack: string, needles: readonly string[]): boolean {
+  return needles.some((needle) => haystack.includes(needle));
+}
+
+/**
+ * Pattern-based memory-type inference (zero LLM). First match wins:
+ * reference prefix -> decision -> insight -> procedure -> preference ->
+ * event -> note. Ambiguous content stays `note` rather than guessing.
+ */
+export function inferMemoryType(content: string): MemoryType {
+  const trimmed = content.trimStart();
+  const firstLine = (trimmed.split('\n')[0] ?? '').trim().toLowerCase();
+  const lower = content.toLowerCase();
+
+  if (
+    firstLine.startsWith('http://') ||
+    firstLine.startsWith('https://') ||
+    firstLine.startsWith('ref:') ||
+    firstLine.startsWith('see:') ||
+    firstLine.startsWith('docs:')
+  ) {
+    return 'reference';
+  }
+  if (
+    containsAny(lower, ['decided to', 'chose ', 'will use', 'going with', 'we decided', 'decision:'])
+  ) {
+    return 'decision';
+  }
+  if (containsAny(lower, ['realized', 'learned', 'discovered', 'turns out', 'insight:', 'aha:'])) {
+    return 'insight';
+  }
+  if (containsAny(lower, ['how to', 'step 1', 'steps:']) || /^\s*\d+[.)]\s/m.test(content)) {
+    return 'procedure';
+  }
+  if (containsAny(lower, ['always ', 'never ', 'prefer', 'hate', 'i like', 'i dislike'])) {
+    return 'preference';
+  }
+  if (
+    /\d{4}-\d{2}-\d{2}/.test(lower) &&
+    containsAny(lower, ['at ', ' on ', 'meeting', 'deadline', 'standup', 'stand-up', 'scheduled'])
+  ) {
+    return 'event';
+  }
+  return 'note';
+}
+
+/** The type name stored when a write gives none: inferred, with ambiguous `note` stored as `fact`. */
+export function inferStoredMemoryType(content: string): MemoryType {
+  const inferred = inferMemoryType(content);
+  return inferred === 'note' ? 'fact' : inferred;
+}

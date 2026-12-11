@@ -1,7 +1,7 @@
 {
   "name": "r-memory",
-  "version": "2.0.1",
-  "description": "TypeScript library for agent memory using vector SQLite and local/remote embeddings",
+  "version": "3.0.0",
+  "description": "TypeScript long-term memory for AI agents: hybrid vector + full-text recall in one SQLite store, with rooms, a relationship graph, and a document engine",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "type": "module",
@@ -26,7 +26,7 @@
     "vector",
     "sqlite",
     "embeddings",
-    "clip"
+    "siglip"
   ],
   "author": "Rudy H. <hrudy715@gmail.com>",
   "license": "ISC",

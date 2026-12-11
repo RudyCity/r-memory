@@ -1,4 +1,4 @@
-import type { EmbeddingProvider } from '../types.js';
+import type { EmbeddingProvider } from '../core/types.js';
 import { normalizeVector, assertFiniteVector } from './shared.js';
 
 interface EmbeddingItem {
@@ -46,17 +46,17 @@ export class OpenAIEmbeddingProvider implements EmbeddingProvider {
     this.fetchFn = config.fetchFn || fetch;
   }
 
-  async embedText(text: string, context?: 'query' | 'passage'): Promise<number[]> {
+  async embedText(text: string, _context?: 'query' | 'passage'): Promise<number[]> {
     const [embedding] = await this.requestEmbeddings([text]);
     return embedding;
   }
 
-  async embedTexts(texts: string[], context?: 'query' | 'passage'): Promise<number[][]> {
+  async embedTexts(texts: string[], _context?: 'query' | 'passage'): Promise<number[][]> {
     if (texts.length === 0) return [];
     return this.requestEmbeddings(texts);
   }
 
-  async embedImage(image: string | Buffer | Uint8Array): Promise<number[]> {
+  async embedImage(_image: string | Buffer | Uint8Array): Promise<number[]> {
     throw new Error('OpenAIEmbeddingProvider does not support image embeddings natively. Please use LocalSiglipEmbeddingProvider or a custom multimodal provider for image data.');
   }
 

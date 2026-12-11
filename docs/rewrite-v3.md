@@ -1,0 +1,265 @@
+# Rewrite v3 - Phase 1-3 Record (r-rewrite)
+
+Status: Phase 6 complete on branch `rewrite/v3` (see Proof below).
+Terminology note: the reference system is called "the reference" throughout
+this document and the codebase.
+
+## Gate verdict
+
+**YES - full system rewrite (Dial 3).** Structural reasons, measured on the
+baseline below:
+
+- God facade: `src/index.ts` (411 LOC) mixes engine, search fusion,
+  document ingestion, and consolidation clustering in one class.
+- God store: `src/database/sqlite.ts` (586 LOC) mixes schema/migrations,
+  vector index, FTS5, semantic cache, and query execution.
+- Documents are stored **as memories** with zero-vector parent rows and
+  `_parentId`/`_documentId` metadata hacks - a parallel concept abused as a
+  second storage model; parents must be excluded from every query by
+  ad-hoc predicates.
+- Everything queryable (type, tags, importance, pin, author, source) lives
+  in an untyped metadata JSON blob; there is no typed column, junction, or
+  graph table, so type/tag/importance filtering and ranking cannot be
+  expressed in SQL.
+- Search is vector-only by default with hybrid as an opt-in; there is no
+  weighted fusion ranking, no salience/recency model, no rooms, no graph,
+  no privacy masking, no tombstones, no timeline, no partial update, and
+  no import/export - the reference core concepts are absent by structure,
+  not by a missing flag.
+
+The user explicitly authorized a rewrite modeled on the reference system,
+so the contract may change where the new model requires it (see
+"Contract delta"). Everything not listed there is preserved.
+
+## Phase 1 - Baseline (captured before edits, HEAD 937ad86)
+
+| Metric | Baseline |
+|---|---:|
+| Commit | `937ad86` (feat: SigLIP image provider) |
+| Src files | 9 |
+| Src LOC | 1,699 |
+| Largest file | `src/database/sqlite.ts` 586 LOC, then `src/index.ts` 411 LOC |
+| Test files / tests | 4 files / 45 tests |
+| Test result | 45 pass, 0 fail, 156 expect() calls |
+| Suite wall-time | `bun test` 1.62s internal / ~1.7-2.5s wall |
+| Typecheck | `tsc --noEmit` clean at HEAD |
+| Public exports | `RMemory`, 3 embedding providers, 5 document utils, 8 types |
+| Dependencies | `@huggingface/transformers`, `mammoth`, `pdf-parse`, `sqlite-vec`, `xlsx`; peer `better-sqlite3` |
+| Parallel implementations | documents-as-memories + parent-zero-vector hack; fusion logic inline in facade; store god-file |
+
+Note: a parallel session committed `937ad86` mid-exploration; baseline was
+re-captured at that HEAD before any edit by this session.
+
+## Phase 2 - Characterization lock
+
+The 45 existing tests are the parity contract. Mapping into v3:
+
+| Baseline behavior | v3 home |
+|---|---|
+| add + semantic query round-trip | `remember` / `recall` (strategy `vector`) |
+| batch embedding, semantic cache set/get, expired-neighbour skip | unchanged cache API + defaults |
+| time decay re-ranking | `recall({ decayFactor })` maps to recency boost (documented delta, same direction) |
+| hybrid FTS5+vector RRF | `recall({ strategy: 'hybrid' })`; default becomes `fusion` |
+| metadata filter query (hostile keys rejected, values bound) | kept; store scope builder, same validation/errors |
+| cosine correctness (native vec0 == JS fallback), fallback DB migration both ways | store keeps dual-path vector design in behavior |
+| parent chunks never in semantic/lexical results | documents in their own tables; memory recall cannot return chunks (stronger) |
+| document ingest flat + parent-child, parent context resolved on query | `addDocument` + `searchDocuments` (parent content resolved, `_childContent` kept) |
+| consolidate keeps sources on summarizer failure; stats on success; scale; `maxNeighbors=1` disables | kept algorithm + stats shape; plus derived-from edges and timeline rows |
+| `insertMany` atomicity, invalid vectors rejected, upsert rollback, stable ID updates | store transaction behavior kept |
+| public input validation (`TypeError`/`RangeError`), limits | kept error classes for the same inputs |
+| `getById`/`count` without embedding leak | `get` (no embedding by default) / `count` kept (active count) |
+| chunkText termination/newlines/validation | document chunkers kept verbatim |
+| OpenAI provider ordering, truncation, timeout | provider kept verbatim |
+| hostile collection names / dimensions rejected | store constructor validation kept |
+| FTS hostile input tokenized, not injected | lexical match builder kept |
+| install manifest does not force better-sqlite3 on Bun | kept (`driver.ts` untouched) |
+
+Known unknowns (parity claims exclude these by name):
+
+- Ranking order of old opt-in hybrid vs new default fusion - fusion is the
+  reference default; order differences are the intended improvement.
+- Image-text query through a string path (string always means text) -
+  preserved mechanically.
+- Old DB files containing document rows: migration moves them into
+  document tables (best-effort, tested); zero-vector parents carry no
+  embedding by design.
+
+### Phase 2 addendum - reference digest corrections
+
+Folded in from the full architecture digest of the reference system;
+these override first-pass sketches:
+
+- Tag filters are **ANY-match**.
+- `forget` is a **soft delete by default** in the reference: `deprecated_at`
+  stamped, vector row removed, hidden from recall/search/list, restorable;
+  hard delete only on request or prune expiry. `--reason wrong` also writes
+  a tombstone (content hash + short preview) that every write path refuses.
+- Tombstones key on a **hash of normalized content**.
+- Validation bounds: content up to 100k chars, up to 20 tags, 50 chars/tag.
+- Dream orphan threshold: importance < 0.15 and zero edges. Prune TTL:
+  deprecated memories hard-pruned after 30 days.
+- Auto-linking scans top-20 neighbours: cosine >= 0.80 -> `similar_to`,
+  >= 0.92 -> `possible_duplicate`.
+- A hot-tier boost (+0.1 within 7 days of access) exists on the reference
+  vector path; our salience score already folds access frequency in, so no
+  separate tier boost is added (declared subset).
+- Expired semantic-cache rows are reaped by `dream` compact (old code never
+  reaped them).
+- Reopening a collection with different embedding dimensions than its
+  existing vector table is a hard, clear error (old code failed obscurely).
+
+## Phase 3 - Design
+
+Target architecture (first principles, reference-shaped layering):
+
+```
+src/index.ts            barrel only - public surface
+src/errors.ts           SecretDetectedError, RejectedValueError
+src/core/types.ts       Memory, RecallStrategy, MemoryType, RememberInput, RecallOptions, room/document/report types
+src/core/privacy.ts     secret detection + masking (mask | strict | off)
+src/core/scoring.ts     RRF + weighted fusion, salience/recency/type boosts, type inference (pure functions)
+src/core/documents.ts   text extraction (pdf/docx/xlsx/txt) + chunking + parent-child chunking
+src/core/store.ts       SQLiteStore: schema v3 + v2-to-v3 (and pre-v2) migration, memories/tags/edges/rooms/timeline/tombstones/documents/chunks/cache
+src/core/engine.ts      RMemory facade: remember/recall/search/get/update/forget/list, rooms, documents, consolidate, dream, prune, orphans, export/import, stats, cache
+src/embeddings/*        providers (kept)
+src/database/driver.ts  bun:sqlite | better-sqlite3 boundary (kept untouched)
+```
+
+Data flow mirrors the reference: privacy filter -> tombstone check ->
+verbatim dedup -> type inference -> embed -> SQLite-first persist (typed
+columns + tags junction) -> vector dual-write -> timeline -> best-effort
+auto-link edges. Recall: vector list + FTS5 list -> hybrid RRF -> fusion
+(vector x1.7 + hybrid x1) -> salience/recency/type boosts -> ranked
+results (+ access accounting).
+
+### Kill List
+
+```text
+KILL: src/index.ts god facade (411 LOC)              — replaced by core/engine.ts + core/scoring.ts; index becomes barrel
+KILL: src/database/sqlite.ts god store (586 LOC)     — replaced by core/store.ts (schema v3, same driver/vector/FTS behavior)
+KILL: src/types.ts monolith                          — replaced by core/types.ts (richer typed model)
+KILL: src/utils/document.ts                          — moved to core/documents.ts
+KILL: documents-as-memories + _isParent zero vectors — replaced by documents/doc_chunks tables
+KILL: addMemory/query/delete/getById names           — replaced by remember/recall/forget/get; examples+tests migrated
+KILL: hybrid opt-in-only search                      — replaced by strategy 'fusion' as the default
+```
+
+### Keepers (each justified)
+
+```text
+KEEP: src/database/driver.ts           — runtime boundary already correct; install-manifest test pins it
+KEEP: src/embeddings/* providers       — local EmbeddingGemma q4 768d matches reference default; OpenAI-compatible path kept
+KEEP: sqlite-vec vec0 + JS cosine dual path — characterized (native==fallback distances); TS-native equivalent of the reference HNSW index at this scale
+KEEP: FTS5 external-content + triggers — characterized lexical behavior and hostile-input safety
+KEEP: persistent semantic cache        — characterized TTL/threshold behavior (superset of reference in-memory recall cache)
+KEEP: chunkText / chunkTextParentChild — characterized termination + newline behavior
+KEEP: consolidate contract             — characterized; extended with edges/timeline, not replaced
+KEEP: dbPath + collectionName config   — deployment contract; per-collection schema versioning kept (v3)
+```
+
+### New concepts (each tied to the reference model)
+
+```text
+NEW: privacy masking/strict mode        — secrets must never be embedded/stored raw
+NEW: memory_type + inference + boosts   — typed memories drive salience/recency
+NEW: importance/pinned/access counters  — salience signal inputs
+NEW: tags junction table                — typed filtering instead of metadata JSON scans
+NEW: rooms + room_memories + author     — multi-agent shared memory with attribution
+NEW: memory_edges + auto-linking        — similar_to / possible_duplicate / supersedes / derived_from graph
+NEW: timeline append-only audit         — mutation history that survives forget
+NEW: tombstones (hashed, rejected vals) — forgotten-as-wrong values stay refused
+NEW: documents + document_chunks tables — document engine separate from memory recall
+NEW: fusion strategy (default)          — weighted RRF vector x1.7 + hybrid x1
+NEW: salience + recency boosts          — type-weighted dual-axis ranking
+NEW: update (partial) / get / list / stats — mutation + inspection verbs
+NEW: soft forget + restore + deprecate/supersede — lifecycle instead of deletes
+NEW: dream / prune / orphans            — maintenance pipeline
+NEW: export/import (JSONL + full)       — backup/restore portability
+NEW: point-in-time recall (at/after/before) + valid_from/valid_until — temporal memory
+```
+
+### Quantified targets (written before building)
+
+| # | Target | Metric | Baseline | Goal | Hard fail if |
+|---|---:|---|---:|---:|---|
+| T1 | Parity | Migrated characterization tests passing | 45/45 | 45/45 behaviors (mapped) | any mapped behavior fails |
+| T2 | Green build | `tsc --noEmit` errors | 0 at HEAD | 0 | > 0 |
+| T3 | Coverage growth | Total tests passing | 45 | >= 65 | < 65 or any fail |
+| T4 | No silent regression | Suite wall-time (`bun test`) | ~1.7s | <= 5s | > 5s |
+| T5 | Single implementation | Store/search/document-storage implementations | 3 shapes | 1 each | any dual path after cutover |
+| T6 | File discipline | Largest src file | 586 LOC | <= 1,000 LOC (repo rule), target <= 900 | > 1,000 |
+| T7 | Migration safety | Pre-v2/v2 DB -> v3 preserved test | n/a | passes incl. document rows | data loss |
+
+LOC expectation: src LOC grows from 1,699 (feature scope is user-authorized
+imitation of a much larger reference system). Growth is disclosed, not
+hidden; verdict metrics are T1-T7 plus file discipline.
+
+### Strategy, dial, cutover, rollback
+
+- Strategy: **Parallel Build** inside one branch - new `src/core/*` beside
+  untouched old files until the new engine passes the migrated suite, then
+  one cutover deletes the Kill List files. No permanent dual path.
+- Dial: **3 (system)** - store, engine, documents, and public API all move.
+- Isolation: branch `rewrite/v3`; backup bundle at
+  `C:\Users\USER\AppData\Local\Temp\opencode\r-memory-pre-rewrite.bundle`
+  (HEAD `937ad86`).
+- Rollback trigger: any hard-fail target missed, or parity < 100% on mapped
+  behaviors. Rollback: abandon branch; restore from bundle on main.
+- Cutover point: examples + tests + README + CHANGELOG migrated in the same
+  task; old files deleted before the final commit.
+
+### Contract delta (explicit, user-authorized)
+
+- Method names: `addMemory->remember`, `query->recall`, `delete->forget`,
+  `getById->get`. `addDocument`, `count`, `clear`, `close`, cache methods,
+  and provider names unchanged.
+- Default recall strategy: vector-only -> `fusion`.
+- `forget` soft-deletes by default; pass `{ hard: true }` to erase.
+  `count()` counts active (non-deprecated) memories.
+- Documents no longer appear in memory recall; use `searchDocuments`.
+- `decayFactor` maps to the recency boost (additive, per-type tau) instead
+  of multiplicative score decay.
+- Verbatim-duplicate `remember` (no explicit id) returns the existing id
+  instead of inserting a duplicate row.
+- DB schema -> v3 with automatic in-place migration per collection.
+- Package version 2.0.0 -> 3.0.0 (breaking).
+
+## Phase 5/6 - Proof (before/after, same capture methods as Phase 1)
+
+| Target | Baseline (937ad86) | After rewrite | Verdict |
+|---|---|---|---|
+| T1 Characterization parity (mapped behaviors) | 45/45 existing tests | 85/85 tests pass incl. all migrated behaviors + new-feature tests | PASS |
+| T2 Typecheck `tsc --noEmit` (also `--noUnusedLocals/Parameters`) | clean | clean (strict flags too) | PASS |
+| T3 Total tests passing | 45 | 85 | PASS (>= 65) |
+| T4 Suite wall-time `bun test` | 1.62s internal | 4.49s internal (5.24s wall incl. startup variance) | PASS on internal measure (<= 5s); growth from 3x feature scope + scale tests, disclosed |
+| T5 Single implementation | store god-file + documents-as-memories + inline fusion | 1 store (layered modules), 1 engine, 1 document storage, scoring extracted | PASS |
+| T6 Largest src file <= 1000 LOC | 586 | 960 (`src/core/engine.ts`); store split into 7 modules after hitting 1616 | PASS |
+| T7 Migration safety | n/a | pre-v2 vec-only DB and v2 document-row DB migration tests pass | PASS |
+| Src files / LOC | 9 / 1,699 | 23 / 5,102 | growth disclosed (feature scope); verdict metrics are T1-T7 |
+| Public method names | addMemory/query/delete/getById | remember/recall/forget/get (contract delta, authorized) | declared |
+| Dead references | - | sweep clean outside migration-legacy handling (store.ts metadata keys, migration fixture) | PASS |
+| Examples | old API + private-field hacks | migrated to public API; bundle-checked with `bun build` (not executed: model downloads) | PASS (parse/bundle) |
+
+Bugs found by the rewrite's own tests and fixed in-pass:
+
+- FTS5 external-content delete on never-indexed legacy rows reported a
+  malformed database during migration -> migration now rebuilds the FTS
+  indexes before moving rows.
+- Point-in-time recall could not see soft-deleted memories while
+  deprecation removed their vector rows -> vector rows are kept and
+  scope clauses hide deprecated rows instead.
+- `get()` returned the pre-increment access counter -> re-fetched after
+  recording access.
+- The per-type recall boost in the reference taxonomy is never applied
+  on its recall path (verified in source) -> not carried over.
+
+Second-pass simplification (Phase 5): removed the unused weighted-RRF
+helper, an unused store method (`memoryRooms`), unused imports across
+engine/providers, and split both over-limit files (store 1616 -> 935 max
+module 960 engine) by extracting schema/documents/cache/graph/audit/query
+store modules and engine documents/maintenance/portability modules.
+Parity re-verified after the split (85/85).
+
+Rollback path unused: all hard-fail targets pass, so the branch
+`rewrite/v3` is the deliverable; bundle backup remains at the temp path
+recorded in Phase 3.

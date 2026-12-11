@@ -1,0 +1,317 @@
+﻿/**
+ * Schema creation and migration for the SQLite store (schema v3).
+ *
+ * Owns every DDL statement: table creation, per-collection schema
+ * versioning, column backfills for legacy databases, the v2 -> v3 data
+ * migration (including moving legacy document-as-memory rows into the
+ * document tables), and vec-index backfills. `SQLiteStore` in store.ts
+ * orchestrates when each piece runs.
+ */
+
+import type { SqliteDriver } from '../database/driver.js';
+import { contentValueHash, toRowid } from './store-support.js';
+
+/** Per-collection table names (legacy naming kept for on-disk compatibility). */
+export interface StoreTables {
+  memories: string;
+  vec: string;
+  fts: string;
+  cache: string;
+  vecCache: string;
+  tags: string;
+  edges: string;
+  rooms: string;
+  roomMemories: string;
+  timeline: string;
+  tombstones: string;
+  documents: string;
+  chunks: string;
+  chunksFts: string;
+}
+
+/** Raw memories-table row as read back from SQLite. */
+export interface MemoryRow {
+  rowid: number | bigint;
+  id: string;
+  content: string;
+  metadata: string;
+  embedding?: Uint8Array | null;
+  created_at: number;
+  updated_at: number;
+  memory_type: string;
+  importance: number;
+  pinned: number;
+  author: string | null;
+  author_type: string;
+  source: string | null;
+  source_type: string;
+  slug: string | null;
+  access_count: number;
+  recall_count: number;
+  last_accessed_at: number | null;
+  deprecated_at: number | null;
+  valid_from: number | null;
+  valid_until: number | null;
+  content_hash: string | null;
+}
+
+export const MEMORY_COLUMNS =
+  'id, content, metadata, created_at, updated_at, memory_type, importance, pinned, author, author_type, source, source_type, slug, access_count, recall_count, last_accessed_at, deprecated_at, valid_from, valid_until, content_hash';
+
+export function buildStoreTables(collectionName: string): StoreTables {
+  return {
+    memories: `memories_${collectionName}`,
+    vec: `vec_memories_${collectionName}`,
+    fts: `fts_${collectionName}`,
+    cache: `cache_memories_${collectionName}`,
+    vecCache: `vec_cache_memories_${collectionName}`,
+    tags: `memory_tags_${collectionName}`,
+    edges: `memory_edges_${collectionName}`,
+    rooms: `rooms_${collectionName}`,
+    roomMemories: `room_memories_${collectionName}`,
+    timeline: `timeline_${collectionName}`,
+    tombstones: `rejected_values_${collectionName}`,
+    documents: `documents_${collectionName}`,
+    chunks: `document_chunks_${collectionName}`,
+    chunksFts: `documents_fts_${collectionName}`,
+  };
+}
+  export function schemaVersionOf(db: SqliteDriver, collection: string): number {
+    db.exec('CREATE TABLE IF NOT EXISTS rmemory_schema_versions (collection TEXT PRIMARY KEY, version INTEGER NOT NULL)');
+    const row = db.prepare('SELECT version FROM rmemory_schema_versions WHERE collection = ?').get<{ version: number }>(collection);
+    return row?.version ?? 0;
+  }
+
+  export function setSchemaVersionOf(db: SqliteDriver, collection: string, version: number): void {
+    db.exec('CREATE TABLE IF NOT EXISTS rmemory_schema_versions (collection TEXT PRIMARY KEY, version INTEGER NOT NULL)');
+    db.prepare(
+      'INSERT INTO rmemory_schema_versions (collection, version) VALUES (?, ?) ON CONFLICT(collection) DO UPDATE SET version = excluded.version',
+    ).run(collection, version);
+  }
+
+  export function ensureColumn(db: SqliteDriver, table: string, column: string, ddlType: string): void {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all<{ name: string }>();
+    if (!cols.some((c) => c.name === column)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddlType}`);
+    }
+  }
+
+  export function assertVectorDimensions(db: SqliteDriver, vecTable: string, dimensions: number, collection: string): void {
+    const row = db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?")
+      .get<{ sql: string | null }>(vecTable);
+    const match = row?.sql?.match(/float\[(\d+)\]/);
+    if (match && Number(match[1]) !== dimensions) {
+      throw new RangeError(
+        `Collection "${collection}" was created with ${match[1]}-dimension vectors; refusing to reopen with ${dimensions} dimensions`,
+      );
+    }
+  }
+
+  export function createAuxiliaryTables(db: SqliteDriver, t: StoreTables): void {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS ${t.tags} (
+        memory_id TEXT NOT NULL, tag TEXT NOT NULL,
+        PRIMARY KEY (memory_id, tag)
+      );
+      CREATE TABLE IF NOT EXISTS ${t.edges} (
+        source_id TEXT NOT NULL, target_id TEXT NOT NULL, relation TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (source_id, target_id, relation)
+      );
+      CREATE TABLE IF NOT EXISTS ${t.rooms} (
+        slug TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS ${t.roomMemories} (
+        room_slug TEXT NOT NULL, memory_id TEXT NOT NULL, author TEXT,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (room_slug, memory_id)
+      );
+      CREATE TABLE IF NOT EXISTS ${t.timeline} (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        memory_id TEXT NOT NULL, type TEXT NOT NULL, metadata TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS ${t.tombstones} (
+        hash TEXT PRIMARY KEY, preview TEXT NOT NULL, reason TEXT,
+        memory_id TEXT, created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS ${t.documents} (
+        id TEXT PRIMARY KEY, title TEXT NOT NULL, content TEXT NOT NULL,
+        metadata TEXT NOT NULL, content_type TEXT NOT NULL,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS ${t.chunks} (
+        rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT UNIQUE NOT NULL, document_id TEXT NOT NULL, chunk_index INTEGER NOT NULL,
+        heading TEXT, content TEXT NOT NULL, embedding BLOB,
+        is_parent INTEGER NOT NULL DEFAULT 0, parent_id TEXT,
+        created_at INTEGER NOT NULL
+      );
+    `);
+  }
+
+  export function createFtsTables(db: SqliteDriver, t: StoreTables): void {
+    db.exec(`
+      CREATE VIRTUAL TABLE IF NOT EXISTS ${t.fts} USING fts5(
+        content, content='${t.memories}', content_rowid='rowid'
+      );
+      CREATE TRIGGER IF NOT EXISTS trg_${t.memories}_ai AFTER INSERT ON ${t.memories} BEGIN
+        INSERT INTO ${t.fts}(rowid, content) VALUES (new.rowid, new.content);
+      END;
+      CREATE TRIGGER IF NOT EXISTS trg_${t.memories}_ad AFTER DELETE ON ${t.memories} BEGIN
+        INSERT INTO ${t.fts}(${t.fts}, rowid, content) VALUES('delete', old.rowid, old.content);
+      END;
+      CREATE TRIGGER IF NOT EXISTS trg_${t.memories}_au AFTER UPDATE OF content ON ${t.memories} BEGIN
+        INSERT INTO ${t.fts}(${t.fts}, rowid, content) VALUES('delete', old.rowid, old.content);
+        INSERT INTO ${t.fts}(rowid, content) VALUES (new.rowid, new.content);
+      END;
+      CREATE VIRTUAL TABLE IF NOT EXISTS ${t.chunksFts} USING fts5(
+        content, content='${t.chunks}', content_rowid='rowid'
+      );
+      CREATE TRIGGER IF NOT EXISTS trg_${t.chunks}_ai AFTER INSERT ON ${t.chunks} BEGIN
+        INSERT INTO ${t.chunksFts}(rowid, content) VALUES (new.rowid, coalesce(new.heading, '') || ' ' || new.content);
+      END;
+      CREATE TRIGGER IF NOT EXISTS trg_${t.chunks}_ad AFTER DELETE ON ${t.chunks} BEGIN
+        INSERT INTO ${t.chunksFts}(${t.chunksFts}, rowid, content) VALUES('delete', old.rowid, coalesce(old.heading, '') || ' ' || old.content);
+      END;
+      CREATE TRIGGER IF NOT EXISTS trg_${t.chunks}_au AFTER UPDATE OF content, heading ON ${t.chunks} BEGIN
+        INSERT INTO ${t.chunksFts}(${t.chunksFts}, rowid, content) VALUES('delete', old.rowid, coalesce(old.heading, '') || ' ' || old.content);
+        INSERT INTO ${t.chunksFts}(rowid, content) VALUES (new.rowid, coalesce(new.heading, '') || ' ' || new.content);
+      END;
+    `);
+  }
+
+  /**
+   * v2 -> v3: stamp updated_at/content_hash, backfill type and tags from
+   * metadata, and move legacy document rows (stored as memories with
+   * `_documentId`) into the documents/chunks tables, preserving ids.
+   */
+  export function migrateToV3(db: SqliteDriver, t: StoreTables, vecLoaded: boolean): void {
+    const run = db.transaction(() => {
+      // The FTS tables were just created over populated legacy tables, so
+      // their indexes are empty while the content rows exist. Rebuild
+      // first: a later trigger 'delete' for a never-indexed rowid makes
+      // FTS5 report a malformed database.
+      db.exec(`INSERT INTO ${t.fts}(${t.fts}) VALUES('rebuild')`);
+      db.exec(`INSERT INTO ${t.chunksFts}(${t.chunksFts}) VALUES('rebuild')`);
+      db.exec(`UPDATE ${t.memories} SET updated_at = created_at WHERE updated_at = 0`);
+
+      const hashRows = db.prepare(`SELECT id, content FROM ${t.memories} WHERE content_hash IS NULL`).all<{ id: string; content: string }>();
+      const setHash = db.prepare(`UPDATE ${t.memories} SET content_hash = ? WHERE id = ?`);
+      for (const row of hashRows) setHash.run(contentValueHash(row.content), row.id);
+
+      const typeList = ['fact', 'procedure', 'preference', 'decision', 'context', 'note', 'insight', 'reference', 'event']
+        .map((v) => `'${v}'`)
+        .join(', ');
+      db.exec(
+        `UPDATE ${t.memories} SET memory_type = json_extract(metadata, '$.memoryType') WHERE json_extract(metadata, '$.memoryType') IN (${typeList})`,
+      );
+      db.exec(
+        `UPDATE ${t.memories} SET memory_type = json_extract(metadata, '$.type') WHERE json_extract(metadata, '$.type') IN (${typeList}) AND json_extract(metadata, '$.memoryType') IS NULL`,
+      );
+
+      try {
+        db.exec(`
+          INSERT OR IGNORE INTO ${t.tags} (memory_id, tag)
+          SELECT m.id, je.value FROM ${t.memories} m, json_each(m.metadata, '$.tags') je
+          WHERE json_type(m.metadata, '$.tags') = 'array' AND je.type = 'text'
+        `);
+      } catch {
+        /* metadata without a tags array simply yields no junction rows */
+      }
+
+      moveLegacyDocumentRows(db, t, vecLoaded);
+    });
+    run();
+  }
+
+  function moveLegacyDocumentRows(db: SqliteDriver, t: StoreTables, vecLoaded: boolean): void {
+    interface LegacyRow extends Omit<MemoryRow, 'embedding'> {
+      embedding: Uint8Array | null;
+    }
+    const rows = db
+      .prepare(
+        `SELECT rowid, ${MEMORY_COLUMNS}, embedding FROM ${t.memories} WHERE json_extract(metadata, '$._documentId') IS NOT NULL ORDER BY rowid`,
+      )
+      .all<LegacyRow>();
+    if (rows.length === 0) return;
+
+    const byDoc = new Map<string, LegacyRow[]>();
+    for (const row of rows) {
+      const docId = String((JSON.parse(row.metadata) as Record<string, unknown>)._documentId);
+      const group = byDoc.get(docId) ?? [];
+      group.push(row);
+      byDoc.set(docId, group);
+    }
+
+    const insertDoc = db.prepare(
+      `INSERT OR IGNORE INTO ${t.documents} (id, title, content, metadata, content_type, created_at, updated_at) VALUES (?, ?, ?, ?, 'text', ?, ?)`,
+    );
+    const insertChunk = db.prepare(
+      `INSERT OR IGNORE INTO ${t.chunks} (id, document_id, chunk_index, heading, content, embedding, is_parent, parent_id, created_at)
+       VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
+    );
+    const deleteMemory = db.prepare(`DELETE FROM ${t.memories} WHERE id = ?`);
+    const deleteVec = vecLoaded
+      ? db.prepare(`DELETE FROM ${t.vec} WHERE rowid = ?`)
+      : null;
+
+    for (const [docId, group] of byDoc) {
+      const metas = group.map((r) => JSON.parse(r.metadata) as Record<string, unknown>);
+      const first = metas[0] ?? {};
+      const title = typeof first.title === 'string' && first.title ? first.title : docId;
+      const parents = group.filter((_, i) => metas[i]?._isParent === true || metas[i]?._isParent === 1);
+      const fullContent = (parents.length > 0 ? parents : group).map((r) => r.content).join('\n\n');
+      const createdAt = Math.min(...group.map((r) => r.created_at));
+      const updatedAt = Math.max(...group.map((r) => r.updated_at || r.created_at));
+      const { _parentId: _p, _isParent: _ip, _documentId: _d, _chunkIndex: _ci, _chunkCount: _cc, title: _t, ...rest } = first;
+      insertDoc.run(docId, title, fullContent, JSON.stringify(rest), createdAt, updatedAt);
+
+      group.forEach((row, i) => {
+        const meta = metas[i] ?? {};
+        const isParent = meta._isParent === true || meta._isParent === 1;
+        insertChunk.run(
+          row.id,
+          docId,
+          i,
+          row.content,
+          row.embedding ?? null,
+          isParent ? 1 : 0,
+          typeof meta._parentId === 'string' ? meta._parentId : null,
+          row.created_at,
+        );
+        if (deleteVec) deleteVec.run(toRowid(row.rowid));
+        deleteMemory.run(row.id);
+      });
+    }
+  }
+
+  export function backfillVecIndex(db: SqliteDriver, table: string, vecTable: string): void {
+    const missing = db.prepare(
+      `SELECT m.rowid AS rowid FROM ${table} m LEFT JOIN ${vecTable} v ON v.rowid = m.rowid WHERE v.rowid IS NULL AND m.embedding IS NOT NULL`,
+    ).all<{ rowid: number | bigint }>();
+    const insertVec = db.prepare(`INSERT INTO ${vecTable} (rowid, embedding) VALUES (?, ?)`);
+    const selectEmbedding = db.prepare(`SELECT embedding FROM ${table} WHERE rowid = ?`);
+    for (const row of missing) {
+      const source = selectEmbedding.get<{ embedding: Uint8Array }>(toRowid(row.rowid));
+      if (source?.embedding) insertVec.run(toRowid(row.rowid), source.embedding);
+    }
+  }
+
+  export function backfillBlobsFromVec(db: SqliteDriver, table: string, vecTable: string): void {
+    try {
+      const missing = db.prepare(`SELECT rowid FROM ${table} WHERE embedding IS NULL`).all<{ rowid: number | bigint }>();
+      if (missing.length === 0) return;
+      const selectVec = db.prepare(`SELECT embedding FROM ${vecTable} WHERE rowid = ?`);
+      const update = db.prepare(`UPDATE ${table} SET embedding = ? WHERE rowid = ?`);
+      for (const row of missing) {
+        const source = selectVec.get<{ embedding: Uint8Array }>(toRowid(row.rowid));
+        if (source?.embedding) update.run(source.embedding, toRowid(row.rowid));
+      }
+    } catch {
+      /* No readable vec index; rows without embeddings simply never rank. */
+    }
+  }
+

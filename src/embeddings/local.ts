@@ -1,4 +1,4 @@
-import type { EmbeddingProvider, LocalEmbeddingConfig } from '../types.js';
+import type { EmbeddingProvider, LocalEmbeddingConfig } from '../core/types.js';
 import { normalizeVector, splitBatchEmbeddings, assertFiniteVector } from './shared.js';
 
 /** Minimal structural view of the transformers.js surface used below. */
@@ -102,7 +102,7 @@ export class LocalTextEmbeddingProvider implements EmbeddingProvider {
     return results;
   }
 
-  async embedImage(image: string | Buffer | Uint8Array): Promise<number[]> {
+  async embedImage(_image: string | Buffer | Uint8Array): Promise<number[]> {
     throw new Error('LocalTextEmbeddingProvider does not support image embeddings. Use LocalSiglipEmbeddingProvider for multimodal memories.');
   }
 }
@@ -162,7 +162,7 @@ export class LocalSiglipEmbeddingProvider implements EmbeddingProvider {
     return embeddings[0];
   }
 
-  async embedTexts(texts: string[], context?: 'query' | 'passage'): Promise<number[][]> {
+  async embedTexts(texts: string[], _context?: 'query' | 'passage'): Promise<number[][]> {
     if (texts.length === 0) return [];
     const { tokenizer, model, dummyPixelValues } = await this.init();
     const inputs = tokenizer(texts, { padding: 'max_length', truncation: true });
@@ -171,8 +171,10 @@ export class LocalSiglipEmbeddingProvider implements EmbeddingProvider {
       attention_mask: inputs.attention_mask,
       pixel_values: dummyPixelValues,
     });
-    return splitBatchEmbeddings(out.text_embeds.data, this.dimensions, texts.length)
+    const results = splitBatchEmbeddings(out.text_embeds.data, this.dimensions, texts.length)
       .map((vector) => normalizeVector(vector));
+    results.forEach((r) => assertFiniteVector(r, 'local image-provider text embedding'));
+    return results;
   }
 
   async embedImage(imageInput: string | Buffer | Uint8Array): Promise<number[]> {
@@ -189,6 +191,7 @@ export class LocalSiglipEmbeddingProvider implements EmbeddingProvider {
       attention_mask: dummyTextInputs.attention_mask,
       pixel_values,
     });
+    assertFiniteVector(out.image_embeds.data, 'local image embedding');
     return normalizeVector(out.image_embeds.data);
   }
 }

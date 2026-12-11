@@ -5,6 +5,8 @@
  * each extractor so consumers that only use text memories never load them.
  */
 
+export type DocumentTextType = 'pdf' | 'docx' | 'xlsx' | 'txt';
+
 export async function extractTextFromPDF(buffer: Buffer): Promise<string> {
   const { default: pdf } = await import('pdf-parse');
   const data = await pdf(buffer);
@@ -29,6 +31,22 @@ export async function extractTextFromXlsx(buffer: Buffer): Promise<string> {
     }
   }
   return text;
+}
+
+/** Extracts plain text from a document buffer by declared type. */
+export async function extractTextFromBuffer(buffer: Buffer, type: DocumentTextType): Promise<string> {
+  switch (type) {
+    case 'pdf':
+      return extractTextFromPDF(buffer);
+    case 'docx':
+      return extractTextFromDocx(buffer);
+    case 'xlsx':
+      return extractTextFromXlsx(buffer);
+    case 'txt':
+      return buffer.toString('utf-8');
+    default:
+      throw new Error(`Unsupported document type: ${type satisfies never}`);
+  }
 }
 
 function assertChunkParams(chunkSize: number, chunkOverlap: number): void {

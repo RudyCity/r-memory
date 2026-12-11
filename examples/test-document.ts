@@ -45,10 +45,12 @@ async function runDemo() {
     embeddingProvider: provider
   });
 
+  // Dokumen tidak ikut terhapus oleh clear(); bersihkan dokumen demo lama secara eksplisit.
+  for (const doc of memory.listDocuments()) memory.deleteDocument(doc.id);
   memory.clear();
 
   // 1. Ingest TXT Document
-  console.log('\nMengimpor dokumen TXT ke memory...');
+  console.log('\nMengimpor dokumen TXT ke document engine...');
   const txtChunks = await memory.addDocument({
     pathOrBuffer: txtPath,
     type: 'txt',
@@ -59,7 +61,7 @@ async function runDemo() {
   console.log(`Dokumen TXT berhasil diimpor menjadi ${txtChunks.length} chunks.`);
 
   // 2. Ingest Excel Document
-  console.log('\nMengimpor dokumen Excel (.xlsx) ke memory...');
+  console.log('\nMengimpor dokumen Excel (.xlsx) ke document engine...');
   const xlsxChunks = await memory.addDocument({
     pathOrBuffer: xlsxPath,
     type: 'xlsx',
@@ -69,32 +71,20 @@ async function runDemo() {
   });
   console.log(`Dokumen Excel berhasil diimpor menjadi ${xlsxChunks.length} chunks.`);
 
-  // Verify by Querying
-  console.log('\n--- 🔎 MENJALANKAN PENCARIAN SEMANTIK ---');
+  // Dokumen dicari lewat searchDocuments(); recall() hanya mencari memori.
+  console.log('\n--- 🔎 MENJALANKAN PENCARIAN DOKUMEN ---');
 
-  // Query 1: Tanya tentang fitur R-Memory (dari TXT)
-  const q1 = 'Fitur utama r-memory apa saja?';
-  console.log(`\nQuery: "${q1}"`);
-  let results = await memory.query({ query: q1, limit: 1 });
-  results.forEach((res, i) => {
-    console.log(`  [${i+1}] Jarak: ${res.distance.toFixed(4)} | Isi: "${res.memory.content}" | Source: ${res.memory.metadata.source}`);
-  });
+  const showHits = async (query: string) => {
+    console.log(`\nQuery: "${query}"`);
+    const hits = await memory.searchDocuments(query, { limit: 1 });
+    hits.forEach((res, i) => {
+      console.log(`  [${i+1}] Skor: ${res.score.toFixed(4)} | Jarak: ${res.distance.toFixed(4)} | Dokumen: "${res.document.title}" | Isi chunk: "${res.chunk.content}"`);
+    });
+  };
 
-  // Query 2: Tanya tentang Agen di Surabaya (dari Excel)
-  const q2 = 'Agen yang di Surabaya tugasnya apa?';
-  console.log(`\nQuery: "${q2}"`);
-  results = await memory.query({ query: q2, limit: 1 });
-  results.forEach((res, i) => {
-    console.log(`  [${i+1}] Jarak: ${res.distance.toFixed(4)} | Isi: "${res.memory.content}" | Source: ${res.memory.metadata.source}`);
-  });
-
-  // Query 3: Tanya tentang Echo-5 (dari Excel)
-  const q3 = 'Tampilkan status Echo-5';
-  console.log(`\nQuery: "${q3}"`);
-  results = await memory.query({ query: q3, limit: 1 });
-  results.forEach((res, i) => {
-    console.log(`  [${i+1}] Jarak: ${res.distance.toFixed(4)} | Isi: "${res.memory.content}" | Source: ${res.memory.metadata.source}`);
-  });
+  await showHits('Fitur utama r-memory apa saja?');
+  await showHits('Agen yang di Surabaya tugasnya apa?');
+  await showHits('Tampilkan status Echo-5');
 
   // Clean up
   memory.close();

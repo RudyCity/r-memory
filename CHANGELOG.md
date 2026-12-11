@@ -4,6 +4,42 @@ All notable changes to this project will be documented in this file. The format 
 
 ---
 
+## [3.0.0] - 2026-12-11
+
+System rewrite of the engine around a layered core (store / scoring /
+privacy / documents) modeled on a reference long-term-memory architecture.
+Schema v3 migrates existing databases in place.
+
+### Breaking changes
+* Method names: `addMemory` → `remember`, `query` → `recall`, `delete` → `forget`, `getById` → `get`. `addDocument`, `count`, `clear`, `close`, cache methods, and provider names are unchanged.
+* Default recall strategy is now `fusion` (vector ranking weighted ×1.7 fused with the hybrid vector+FTS ranking ×1, Reciprocal Rank Fusion); the old opt-in hybrid is `strategy: 'hybrid'`. Strategies: `fusion | vector | fts5 | hybrid | graph`.
+* `forget` soft-deletes by default (`deprecated_at` stamped, hidden from recall/search/list/`count`, restorable via `restore`); pass `{ hard: true }` to erase. `count()` counts active memories only (`stats()` reports deprecated too).
+* Documents no longer live in the memories table: they are stored in dedicated `documents`/`document_chunks` tables and searched via `searchDocuments()` (parent-child hits carry `parentContent`). `clear()` no longer deletes documents.
+* `decayFactor` now maps onto the recency boost weight (additive, per-type decay) instead of multiplying scores.
+* Verbatim-duplicate `remember` calls without an explicit id return the existing memory id instead of inserting a duplicate row.
+* DB schema v2 → v3 (automatic in-place migration per collection, including legacy document rows).
+
+### Added
+* Typed memory model: `memoryType` with pattern-based inference (fact/procedure/preference/decision/context/note/insight/reference/event), `tags` junction filtering (ANY-match), `importance`, `pinned`, `author`/`authorType`, `source`/`sourceType`, `slug`, `validFrom`/`validUntil`, access/recall counters.
+* Dual-axis ranking: salience boost (importance/access-frequency/pinned) and per-type recency decay, on by default at weight 0.1, overridable per call or at construction.
+* Rooms with author attribution (`createRoom`, `remember({ room, author })`, room-scoped recall/list).
+* Relationship graph: typed `memory_edges`, cosine auto-linking on write (`similar_to` ≥ 0.80, `possible_duplicate` ≥ 0.92), `link`/`edgesFor`/`neighbors`, `supersede`.
+* Lifecycle: soft forget/restore/deprecate, append-only `timeline` audit (survives hard deletion), hashed tombstones for values forgotten as wrong (refused on every write path until removed).
+* Privacy filter: secret detection/masking before embedding and storage (`mask` default, `strict` refuses with `SecretDetectedError`, `off` passes through).
+* Partial `update`, `pin`/`setImportance`, `list` with ordering/pagination, `stats`.
+* Maintenance: `dream()` pipeline (lint → backlinks → dedup → contradict → orphans → compact → verify), `orphans()`, `prune()` with TTL + dry run. Expired semantic-cache rows are now reaped.
+* Portability: `exportJSONL`/`importJSONL` (duplicate/tombstone/secret skips counted) and full structural `exportAll`/`importAll` (memories, rooms, edges, documents; vectors rebuilt on import).
+* Point-in-time recall (`at`/`after`/`before`) over creation and deprecation timestamps.
+
+### Fixed
+* FTS5 external-content indexes are rebuilt during migration over populated legacy tables; previously, trigger deletes for never-indexed legacy rows surfaced as a malformed-database error.
+* Reopening a collection with a different embedding width than its existing vector table now fails with a clear error instead of obscure insert failures.
+* SigLIP provider validates output vectors for finiteness like the other providers.
+
+### Removed
+* `src/database/sqlite.ts` god-store, the `src/index.ts` god-facade, `src/types.ts` monolith, and `src/utils/document.ts` (replaced by `src/core/{store,engine,types,documents,scoring,privacy}.ts`); documents-as-memories with zero-vector parent rows.
+* Old method names listed above; examples and tests migrated to the new verbs.
+
 ## [2.0.1] - 2026-12-11
 
 ### Added
