@@ -232,6 +232,17 @@ export class QueryStore {
   stats(): StoreStats {
     const t = this.t;
     const count = (sql: string): number => (this.stmt(sql).get<{ c: number }>()?.c ?? 0) as number;
+    const pageCount = (this.db.prepare('PRAGMA page_count').get<{ page_count: number }>()?.page_count ?? 0) as number;
+    const pageSize = (this.db.prepare('PRAGMA page_size').get<{ page_size: number }>()?.page_size ?? 0) as number;
+    let indexBytes: number | null = null;
+    try {
+      const row = this.db
+        .prepare("SELECT COALESCE(SUM(pgsize), 0) AS b FROM dbstat WHERE name IN (SELECT name FROM sqlite_master WHERE type = 'index')")
+        .get<{ b: number }>();
+      indexBytes = row ? Number(row.b) : null;
+    } catch {
+      /* dbstat not compiled into this driver build */
+    }
     return {
       memories: count(`SELECT COUNT(*) AS c FROM ${t.memories} WHERE deprecated_at IS NULL`),
       deprecated: count(`SELECT COUNT(*) AS c FROM ${t.memories} WHERE deprecated_at IS NOT NULL`),
@@ -242,6 +253,8 @@ export class QueryStore {
       chunks: count(`SELECT COUNT(*) AS c FROM ${t.chunks}`),
       tombstones: count(`SELECT COUNT(*) AS c FROM ${t.tombstones}`),
       cacheEntries: count(`SELECT COUNT(*) AS c FROM ${t.cache}`),
+      databaseBytes: pageCount * pageSize,
+      indexBytes,
       vectorExtensionLoaded: this.vecLoaded(),
     };
   }

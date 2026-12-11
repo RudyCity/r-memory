@@ -767,6 +767,10 @@ export interface StoreStats {
   chunks: number;
   tombstones: number;
   cacheEntries: number;
+  /** Total database file size in bytes (page_count × page_size). */
+  databaseBytes: number;
+  /** Sum of index sizes in bytes via dbstat, or null when unavailable on this driver build. */
+  indexBytes: number | null;
   vectorExtensionLoaded: boolean;
   /** True when the HNSW ANN index is active (opt-in via `ann: true`). */
   annEnabled?: boolean;
