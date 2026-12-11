@@ -87,6 +87,12 @@ export class CaptureStore {
     };
   }
 
+  /** Id of the observation with this content hash, or null (capture dedup probe). */
+  findObservationIdByHash(hash: string): string | null {
+    const existing = this.stmt(`SELECT id FROM ${this.t.observations} WHERE content_hash = ?`).get<{ id: string }>(hash);
+    return existing?.id ?? null;
+  }
+
   /** Inserts a turn, returning the existing id when the content hash was already captured. */
   insertObservation(row: ObservationInsert): { id: string; duplicate: boolean } {
     const insert = this.stmt(

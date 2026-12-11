@@ -168,6 +168,7 @@ export class RMemory {
   private recallCache: RecallCache;
   private embeddingCache: CachedEmbeddingProvider | null = null;
   private readOnlyFlag = false;
+  private captureMaxPending?: number;
 
   constructor(config: RMemoryConfig) {
     if (!config || !config.embeddingProvider) throw new TypeError('RMemory requires an embeddingProvider');
@@ -181,6 +182,10 @@ export class RMemory {
       this.provider = this.embeddingCache;
     }
     this.readOnlyFlag = config.readOnly === true;
+    if (config.captureMaxPending !== undefined && (!Number.isSafeInteger(config.captureMaxPending) || config.captureMaxPending < 0)) {
+      throw new RangeError('captureMaxPending must be a non-negative integer');
+    }
+    this.captureMaxPending = config.captureMaxPending;
     this.store = new SQLiteStore(config.dbPath, this.collectionName, this.provider.dimensions, {
       readOnly: this.readOnlyFlag,
       ann: config.ann ?? 'auto',
@@ -842,7 +847,7 @@ export class RMemory {
    */
   capture(input: CaptureTurnInput): string {
     this.assertWritable('capture a turn');
-    return captureTurnOf(this.store, input, this.privacyMode);
+    return captureTurnOf(this.store, input, this.privacyMode, this.captureMaxPending);
   }
 
   /** Capture-queue counters by status. */

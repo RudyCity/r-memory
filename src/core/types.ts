@@ -190,6 +190,12 @@ export interface RMemoryConfig {
   ann?: boolean | 'auto';
   /** Row threshold for `ann: 'auto'` (default: 20000 embedded memories). */
   annAutoThreshold?: number;
+  /**
+   * Capture-queue backpressure: when set, `capture()` throws once
+   * pending+extracting observations reach this cap (duplicate turns are
+   * exempt — they do not grow the queue). Undefined = unlimited.
+   */
+  captureMaxPending?: number;
 }
 
 /** Input for `remember()`. Omitted fields get typed defaults (type is inferred). */
@@ -859,6 +865,19 @@ export interface ExtractQueueOptions {
   /** Max observations processed in this run (default: 10). */
   budget?: number;
   /**
+   * Parallel extraction workers over the claimed batch (default: 1 =
+   * sequential). Embedder/LLM latency overlaps across workers; store
+   * writes stay synchronous. `memoryIds` order is completion order when
+   * > 1. One failing observation never stops the batch.
+   */
+  concurrency?: number;
+  /**
+   * Claim gate: skip claiming entirely while the number of observations
+   * already in `extracting` (e.g. other workers/processes) is at or
+   * above this cap. Undefined = no gate.
+   */
+  maxPendingExtracting?: number;
+  /**
    * Lease for claimed observations: rows stuck in `extracting` longer
    * than this are reaped back to pending (or failed at maxAttempts)
    * before claiming. Default 900000 (15 minutes).
@@ -876,6 +895,10 @@ export interface ExtractQueueResult {
   memoriesCreated: number;
   failed: number;
   memoryIds: string[];
+  /** Pending observations remaining after this run (queue depth). */
+  remainingPending: number;
+  /** Wall-clock duration of the run in ms. */
+  durationMs: number;
 }
 
 export interface SkillRecord {

@@ -1269,6 +1269,10 @@ export class SQLiteStore {
     return this.capture.insertObservation(row);
   }
 
+  findObservationIdByHash(hash: string): string | null {
+    return this.capture.findObservationIdByHash(hash);
+  }
+
   listObservations(status?: ObservationStatus, limit = 100): Observation[] {
     return this.capture.listObservations(status, limit);
   }

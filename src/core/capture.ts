@@ -47,7 +47,7 @@ function validateCaptureInput(input: CaptureTurnInput): { sessionId: string; rol
  * capture time: secrets are masked before storage (strict mode refuses),
  * so raw secrets never sit in the queue.
  */
-export function captureTurnOf(store: SQLiteStore, input: CaptureTurnInput, privacyMode: PrivacyMode): string {
+export function captureTurnOf(store: SQLiteStore, input: CaptureTurnInput, privacyMode: PrivacyMode, maxPending?: number): string {
   const validated = validateCaptureInput(input);
   let content = validated.content;
   let redactedKinds: string[] = [];
@@ -61,6 +61,19 @@ export function captureTurnOf(store: SQLiteStore, input: CaptureTurnInput, priva
     }
   }
   const hash = contentValueHash(`${validated.sessionId}\u0000${content}`);
+  if (maxPending !== undefined) {
+    if (!Number.isSafeInteger(maxPending) || maxPending < 0) {
+      throw new RangeError('captureMaxPending must be a non-negative integer');
+    }
+    // Duplicates do not grow the queue: exempt them from the gate.
+    const existingId = store.findObservationIdByHash(hash);
+    if (existingId) return existingId;
+    const counts = store.observationCounts();
+    const queued = counts.pending + counts.extracting;
+    if (queued >= maxPending) {
+      throw new RangeError(`capture queue full: ${queued} pending/extracting reaches cap ${maxPending}`);
+    }
+  }
   const result = store.insertObservation({
     id: randomUUID(),
     sessionId: validated.sessionId,
@@ -93,6 +106,7 @@ export function offlineExtract(content: string): string[] {
  * returns to pending until `maxAttempts`, then is marked failed.
  */
 export async function extractQueueRunOf(deps: CaptureDeps, options: ExtractQueueOptions = {}): Promise<ExtractQueueResult> {
+  const startedAt = Date.now();
   const budget = options.budget ?? 10;
   if (!Number.isSafeInteger(budget) || budget < 1 || budget > 10000) {
     throw new RangeError('budget must be an integer between 1 and 10000');
@@ -101,6 +115,14 @@ export async function extractQueueRunOf(deps: CaptureDeps, options: ExtractQueue
   if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1) {
     throw new RangeError('maxAttempts must be a positive integer');
   }
+  const concurrency = options.concurrency ?? 1;
+  if (!Number.isSafeInteger(concurrency) || concurrency < 1) {
+    throw new RangeError('concurrency must be a positive integer');
+  }
+  const maxPendingExtracting = options.maxPendingExtracting;
+  if (maxPendingExtracting !== undefined && (!Number.isSafeInteger(maxPendingExtracting) || maxPendingExtracting < 0)) {
+    throw new RangeError('maxPendingExtracting must be a non-negative integer');
+  }
   const extractor = options.extractor ?? offlineExtract;
   const leaseMs = options.leaseMs ?? 900_000;
   if (!Number.isFinite(leaseMs) || leaseMs < 0) throw new RangeError('leaseMs must be a finite number >= 0');
@@ -108,10 +130,23 @@ export async function extractQueueRunOf(deps: CaptureDeps, options: ExtractQueue
   // Reap rows stuck in `extracting` from a dead extraction process first.
   deps.store.reapStaleExtracting(leaseMs, maxAttempts);
 
-  const claimed = deps.store.claimObservations(budget);
-  const result: ExtractQueueResult = { processed: 0, memoriesCreated: 0, failed: 0, memoryIds: [] };
+  const finish = (result: Omit<ExtractQueueResult, 'remainingPending' | 'durationMs'>): ExtractQueueResult => ({
+    ...result,
+    remainingPending: deps.store.observationCounts().pending,
+    durationMs: Date.now() - startedAt,
+  });
 
-  for (const observation of claimed) {
+  // Claim gate: other workers/processes already hold enough in-flight
+  // observations; claiming more would overshoot the caller's budget.
+  if (maxPendingExtracting !== undefined && deps.store.observationCounts().extracting >= maxPendingExtracting) {
+    return finish({ processed: 0, memoriesCreated: 0, failed: 0, memoryIds: [] });
+  }
+
+  const claimed = deps.store.claimObservations(budget);
+  const result: Omit<ExtractQueueResult, 'remainingPending' | 'durationMs'> = { processed: 0, memoriesCreated: 0, failed: 0, memoryIds: [] };
+  if (claimed.length === 0) return finish(result);
+
+  const processOne = async (observation: Observation): Promise<void> => {
     result.processed += 1;
     try {
       const facts = await extractor(observation.content);
@@ -139,8 +174,23 @@ export async function extractQueueRunOf(deps: CaptureDeps, options: ExtractQueue
         deps.store.releaseObservation(observation.id, message);
       }
     }
+  };
+
+  const workerCount = Math.min(concurrency, claimed.length);
+  if (workerCount === 1) {
+    for (const observation of claimed) await processOne(observation);
+  } else {
+    let next = 0;
+    const workers = Array.from({ length: workerCount }, async () => {
+      for (;;) {
+        const index = next++;
+        if (index >= claimed.length) return;
+        await processOne(claimed[index]);
+      }
+    });
+    await Promise.all(workers);
   }
-  return result;
+  return finish(result);
 }
 
 export type { Observation };
