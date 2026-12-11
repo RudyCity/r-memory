@@ -369,6 +369,14 @@ export class SQLiteStore {
     ensureColumn(this.db, t.memories, 'valid_until', 'INTEGER');
     ensureColumn(this.db, t.memories, 'content_hash', 'TEXT');
     ensureColumn(this.db, t.memories, 'tags_text', "TEXT NOT NULL DEFAULT ''");
+    // v9 columns guaranteed early: MEMORY_COLUMNS includes them and
+    // pre-v9 migration steps (moveLegacyDocumentRows in migrateToV3)
+    // SELECT MEMORY_COLUMNS before migrateToV9 runs. The v9 migration
+    // still backfills values and creates the room-alias table.
+    ensureColumn(this.db, t.memories, 'entities', "TEXT NOT NULL DEFAULT '[]'");
+    ensureColumn(this.db, t.memories, 'category', 'TEXT');
+    ensureColumn(this.db, t.memories, 'source_hash', 'TEXT');
+    ensureColumn(this.db, t.memories, 'trust_score', 'REAL NOT NULL DEFAULT 0.5');
     ensureColumn(this.db, t.cache, 'embedding', 'BLOB');
 
     createAuxiliaryTables(this.db, this.t);
