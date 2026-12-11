@@ -1,0 +1,77 @@
+{
+  "config": {
+    "strategy": "fusion",
+    "granularity": "session",
+    "provider": "local",
+    "offset": 250,
+    "limit": 5,
+    "selected": 5,
+    "num_shards": 1,
+    "shard_index": 0,
+    "ks": [
+      5,
+      10,
+      50
+    ],
+    "data_sha256": "d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442",
+    "data_bytes": 277383467,
+    "passage_embeds_approx": 254,
+    "elapsed_s": 1039
+  },
+  "bases": {
+    "full": {
+      "n": 5,
+      "recall_any@5": 0.8,
+      "recall_all@5": 0.6,
+      "coverage@5": 0.7666666666666667,
+      "recall_any@10": 0.8,
+      "recall_all@10": 0.6,
+      "coverage@10": 0.7666666666666667,
+      "recall_any@50": 1,
+      "recall_all@50": 1,
+      "coverage@50": 1,
+      "miss@50": 0
+    },
+    "answerable": {
+      "n": 5,
+      "recall_any@5": 0.8,
+      "recall_all@5": 0.6,
+      "coverage@5": 0.7666666666666667,
+      "recall_any@10": 0.8,
+      "recall_all@10": 0.6,
+      "coverage@10": 0.7666666666666667,
+      "recall_any@50": 1,
+      "recall_all@50": 1,
+      "coverage@50": 1,
+      "miss@50": 0
+    },
+    "abstention": {
+      "n": 0,
+      "recall_any@5": 0,
+      "recall_all@5": 0,
+      "coverage@5": 0,
+      "recall_any@10": 0,
+      "recall_all@10": 0,
+      "coverage@10": 0,
+      "recall_any@50": 0,
+      "recall_all@50": 0,
+      "coverage@50": 0,
+      "miss@50": 0
+    }
+  },
+  "by_type": {
+    "temporal-reasoning": {
+      "n": 5,
+      "recall_any@5": 0.8,
+      "recall_all@5": 0.6,
+      "coverage@5": 0.7666666666666667,
+      "recall_any@10": 0.8,
+      "recall_all@10": 0.6,
+      "coverage@10": 0.7666666666666667,
+      "recall_any@50": 1,
+      "recall_all@50": 1,
+      "coverage@50": 1,
+      "miss@50": 0
+    }
+  }
+}

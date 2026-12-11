@@ -509,11 +509,13 @@ and a few engine specifics. This pass closes:
   mirrors the published session-as-one-memory methodology (fresh
   store per question, fusion limit 50, boosts off, zero LLM calls),
   resumable raw JSONL + summary (recall_any/recall_all/coverage @5/@10,
-  miss@50, per-type). Pilot (offset 0, n=5, all single-session-user,
-  local EmbeddingGemma Q4): recall_any@5 80.0%, recall_any@10 100%,
-  strict@5 80.0%, miss@50 0 (~200 s/question serial; raw committed in
-  `benchmarks/longmemeval/results/pilot-5/`). Full-500 figures are not
-  claimed from this subset pilot.
+  miss@50, per-type). Pilots (local EmbeddingGemma Q4, ~200 s/question
+  serial): offset 0 (n=5, single-session-user) any@5 80.0%, any@10
+  100%, strict@5 80.0%; offset 250 (n=5, temporal-reasoning) any@5
+  80.0%, strict@5 60.0%, coverage@5 76.7%; combined n=10 any@5 80.0%,
+  any@10 90.0%, strict@5 70.0%, miss@50 0 (raw committed in
+  `benchmarks/longmemeval/results/pilot-5/` and `pilot-250/`).
+  Full-500 figures are not claimed from these subset pilots.
 
 Suite: 227 tests pass (15 new in `tests/parity-v38.test.ts` covering
 the above, including HTTP Streamable MCP, read-only token, host

@@ -54,5 +54,13 @@ EmbeddingGemma Q4, 2026-12-12)** — `results/pilot-5/`:
 
 All five pilot questions are `single-session-user` (the dataset's
 first slice). ~200 s/question serial on this machine (long-session
-embedding dominates). A second offset-250 slice is in
-`results/pilot-250/` when complete.
+embedding dominates).
+
+**Pilot 2 (offset 250, limit 5)** — `results/pilot-250/`, all
+`temporal-reasoning`: recall_any@5 80.0%, recall_any@10 80.0%,
+strict@5 60.0%, coverage@5 76.7%, miss@50 0.
+
+**Combined pilots (n=10, rescored from raw with `--score-only`)**:
+recall_any@5 80.0%, recall_any@10 90.0%, strict@5 70.0%,
+strict@10 80.0%, coverage@5 78.3%, miss@50 0. These are subset
+pilots (10 of 500), not full-500 figures.
