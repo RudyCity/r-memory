@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file. The format 
 
 ---
 
+## [3.7.0] - 2026-12-11
+
+Scaling release: cursor pagination, quantized recall, streaming maintenance, and scale indexes land on main alongside the HNSW ANN backend. Schema v8 migrates in place.
+
+### Added
+* **Cursor pagination**: keyset `listPage`/`listPageMemories` (recent/oldest/importance orders with rowid tie-breaking), `iterateMemories`, and batched `iterateWithEmbeddings` streaming iterators; legacy offset `list()` unchanged.
+* **Quantized recall**: int8 shadow index (schema v8) with exact rescoring — `recall({ quantized: true, quantizedCandidates })` picks candidates from the shadow index; degrades to exact search when unavailable (including builds that reject the int8 query vector).
+* **Streaming maintenance**: consolidation and export/import paths that stream instead of materializing whole corpora.
+* **Scale indexes** (schema v7): composite indexes for recent/oldest walks, type-filtered pages/counts, and importance order, plus a 64MB default page cache (measured insert collapse at the SQLite ~2MB default is gone).
+
+### Precedence
+* When ANN (`ann: true`) and `quantized: true` are both configured, ANN wins for recall candidate generation; quantized remains a store-level opt-in (`queryVectorQuantized`).
+
 ## [3.6.0] - 2026-12-11
 
 ANN backend for large corpora. Small additive change; exact search remains the default.

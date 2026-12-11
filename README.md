@@ -344,16 +344,22 @@ of the same normalized value is refused with `RejectedValueError` until
   `memories`) get their own prefixed tables inside it.
 - WAL mode with `synchronous = NORMAL`: commits are atomic without an
   fsync per transaction.
-- Schema v6 migrates earlier databases in place on open: a denormalized
+- Schema v8 migrates earlier databases in place on open: a denormalized
   `tags_text` column joins the FTS index (content + tags + type become
   keyword-searchable), chunks gain char offsets and a vec0 chunk index,
   typed columns/tags/types are backfilled from metadata, legacy
-  document-as-memory rows are moved into the document tables, and the
-  capture-queue/skill-registry/document-hierarchy columns are added. No
-  data loss by design. Point-in-time recall (`at`) also intersects each
-  memory's `validFrom`/`validUntil` interval. Full export bundles (v4)
-  carry tombstones, timeline, capture queue, and the skill registry
-  alongside memories/documents; v3 bundles still import.
+  document-as-memory rows are moved into the document tables, the
+  capture-queue/skill-registry/document-hierarchy columns are added,
+  composite scale indexes serve list/count walks without sorting, and an
+  int8-quantized shadow index backs quantized recall. No data loss by
+  design. Point-in-time recall (`at`) also intersects each memory's
+  `validFrom`/`validUntil` interval. Full export bundles (v4) carry
+  tombstones, timeline, capture queue, and the skill registry alongside
+  memories/documents; v3 bundles still import.
+- List walks can keyset-paginate (`listPage` with an opaque cursor) or
+  stream (`iterateMemories`, `iterateWithEmbeddings`); deep-offset pages
+  no longer scan-and-discard. When both ANN and quantized recall are
+  configured, ANN wins for candidate generation.
 - Vector tables are a rebuildable index over the embedding BLOBs; the BLOBs
   are the source of truth, so fallback↔native mode switches lose nothing.
 - `readOnly: true` opens an existing database without write access: reads
@@ -365,7 +371,7 @@ of the same normalized value is refused with `RejectedValueError` until
 
 ```bash
 bun run build           # tsc → dist/
-bun test                # 171 tests (bun:test, no model downloads)
+bun test                # 205 tests (bun:test, no model downloads)
 bun run test:node       # Node + better-sqlite3 smoke over dist/
 bun run bench           # latency/throughput harness (fake embedder, counts 100,1000,10000)
 bun run eval:quality    # paraphrase recall@1/@5 with the real local model (16 planted pairs)

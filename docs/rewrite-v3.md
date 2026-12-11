@@ -429,3 +429,26 @@ store boundary so exact behaviour is unchanged when disabled:
 - usearch validated under both Bun and Node on Windows in this
   environment (add/search/remove/save/load); CI exercises it via the
   ann test suite's runtime-availability guard.
+
+## v3.7 scaling integration
+
+The parallel scaling workstream (`feat/scaling-pagination-indexes`:
+cursor pagination + streaming iterators WS1, composite scale indexes +
+planner-proof vec joins WS2, int8 quantized recall schema v8 + streaming
+maintenance WS3/WS5, 64MB page-cache default WS6) merged into main after
+v3.6. Merge resolution decisions:
+
+- Single content conflict in `store.ts` resolved by combining both sides:
+  read-only opens set the page-cache pragma AND load the ANN index;
+  hard deletes remove vec0 + quantized shadow rows AND the ANN entry.
+- Candidate-generation precedence: ANN (when enabled) > quantized
+  (`quantized: true`) > exact. `queryVectorQuantized` remains a
+  store-level opt-in API regardless.
+- Quantized MATCH is wrapped in an exact fallback: Linux sqlite-vec
+  builds reject the int8 subquery vector while Windows accepts it
+  (found via CI, fixed on the scaling branch before merge).
+
+Suite on merged main: **205 tests pass, 0 fail**; strict tsc clean;
+Node smoke PASS. Known remaining scale item: ANN/quantized/exact choice
+is still per-corpus manual configuration; the bench harness
+(`scripts/bench.mjs`, incl. `RMEM_BENCH_ANN=1`) is the measuring tool.
