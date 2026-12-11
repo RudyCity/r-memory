@@ -1,0 +1,946 @@
+﻿/**
+ * SQLite persistence layer (single implementation).
+ *
+ * SQLite is the source of truth: typed memory columns, a tags junction,
+ * typed edges, rooms, an append-only timeline, hashed tombstones, and a
+ * separate document engine (documents + chunks). The optional sqlite-vec
+ * `vec0` tables are a rebuildable index over the embedding BLOBs in the
+ * main tables; without the extension every vector query falls back to an
+ * exact JS cosine scan with identical distances.
+ *
+ * Schema version 4 (per collection, in `rmemory_schema_versions`):
+ * migrates pre-v2, v2, and v3 databases in place - embeddings are
+ * recovered from old vec-only tables before the index is recreated with
+ * cosine, tags/type join the FTS index, and chunks gain a vec0 index.
+ */
+
+import * as sqliteVec from 'sqlite-vec';
+import type {
+  CaptureStatus,
+  DoctorReport,
+  DocumentChunk,
+  DocumentRecord,
+  EdgeRelation,
+  ExportEntry,
+  Memory,
+  MemoryEdge,
+  MemoryInsert,
+  MemoryType,
+  Observation,
+  ObservationStatus,
+  QueryResult,
+  RepairReport,
+  Room,
+  SkillRecord,
+  SourceType,
+  StoreStats,
+  TimelineEvent,
+  Tombstone,
+  VerifyReport,
+} from './types.js';
+import type { AuthorType } from './types.js';
+import { cosineDistance } from './scoring.js';
+import { openDatabase, type PreparedStatement, type SqlParam, type SqliteDriver } from '../database/driver.js';
+import {
+  buildFilter,
+  buildFtsMatch,
+  contentValueHash,
+  decodeVector,
+  encodeVector,
+  normalizeContentValue,
+  toRowid,
+  validateIdentifier,
+  type FtsMatchMode,
+} from './store-support.js';
+
+export { contentValueHash, normalizeContentValue };
+export type { FtsMatchMode };
+
+import {
+  assertVectorDimensions,
+  backfillBlobsFromVec,
+  backfillVecIndex,
+  buildStoreTables,
+  createAuxiliaryTables,
+  createFtsTables,
+  ensureColumn,
+  MEMORY_COLUMNS,
+  migrateToV3,
+  migrateToV4,
+  migrateToV5,
+  migrateToV6,
+  schemaVersionOf,
+  setSchemaVersionOf,
+  type MemoryRow,
+  type StoreTables,
+} from './store-schema.js';
+
+import { DocumentStore, type ChunkInsert, type DocumentRecordInsert } from './store-documents.js';
+import { HealthStore } from './store-health.js';
+import { CaptureStore, type ObservationInsert } from './store-capture.js';
+import { CacheStore } from './store-cache.js';
+import { GraphStore } from './store-graph.js';
+import { QueryStore } from './store-query.js';
+import { AuditStore } from './store-audit.js';
+import { MemoryWriteStore } from './store-write.js';
+
+export type { ChunkInsert };
+export type { ObservationInsert };
+
+export const SCHEMA_VERSION = 6;
+
+/** Query scope shared by vector, lexical, list, and count reads. */
+export interface MemoryScope {
+  filter?: Record<string, unknown>;
+  room?: string;
+  /** ANY-match: a memory needs at least one listed tag. */
+  tags?: string[];
+  type?: MemoryType;
+  includeDeprecated?: boolean;
+  at?: number;
+  after?: number;
+  before?: number;
+  excludeIds?: string[];
+}
+
+/** Partial memory update persisted by `updateMemory` (created_at is never touched here). */
+export interface MemoryPatch {
+  content?: string;
+  embedding?: number[];
+  metadata?: Record<string, unknown>;
+  tags?: string[];
+  memoryType?: MemoryType;
+  importance?: number;
+  pinned?: boolean;
+  author?: string | null;
+  authorType?: AuthorType;
+  source?: string | null;
+  sourceType?: SourceType;
+  slug?: string | null;
+  validFrom?: number | null;
+  validUntil?: number | null;
+}
+
+
+
+
+export class SQLiteStore {
+  private db: SqliteDriver;
+  private stmts = new Map<string, PreparedStatement>();
+  private closed = false;
+  private isVectorExtensionLoaded = false;
+  readonly collection: string;
+  readonly dimensions: number;
+  readonly readOnly: boolean;
+  private t: StoreTables;
+  private documents: DocumentStore;
+  private cache: CacheStore;
+  private graph: GraphStore;
+  private query: QueryStore;
+  private audit: AuditStore;
+  private health: HealthStore;
+  private capture: CaptureStore;
+  private write: MemoryWriteStore;
+
+  constructor(dbPath: string, collectionName = 'memories', dimensions: number, options: { disableNativeVector?: boolean; readOnly?: boolean } = {}) {
+    validateIdentifier(collectionName, 'collection name');
+    if (!Number.isSafeInteger(dimensions) || dimensions < 1 || dimensions > 8192) {
+      throw new RangeError('Embedding dimensions must be an integer between 1 and 8192');
+    }
+    this.collection = collectionName;
+    this.dimensions = dimensions;
+    this.readOnly = options.readOnly === true;
+    this.t = buildStoreTables(collectionName);
+    try {
+      this.db = openDatabase(dbPath, { readOnly: this.readOnly });
+    } catch (error) {
+      if (this.readOnly) {
+        throw new Error('Database does not exist (read-only open requires an existing database file)', { cause: error });
+      }
+      throw error;
+    }
+    this.documents = new DocumentStore(this.db, this.t, this.dimensions, () => this.isVectorExtensionLoaded);
+    this.cache = new CacheStore(this.db, this.t, this.dimensions, () => this.isVectorExtensionLoaded, this.readOnly);
+    this.graph = new GraphStore(this.db, this.t);
+    this.query = new QueryStore(this.db, this.t, () => this.isVectorExtensionLoaded);
+    this.audit = new AuditStore(this.db, this.t);
+    this.health = new HealthStore(this.db, this.t, this.collection, SCHEMA_VERSION, () => this.isVectorExtensionLoaded);
+    this.capture = new CaptureStore(this.db, this.t);
+    this.write = new MemoryWriteStore(this.db, this.t, this.dimensions, () => this.isVectorExtensionLoaded, (sql) => this.stmt(sql));
+    try {
+      this.initialize(options.disableNativeVector === true);
+    } catch (error) {
+      try {
+        this.db.close();
+      } catch {
+        /* already closed */
+      }
+      throw error;
+    }
+  }
+
+  private stmt(sql: string): PreparedStatement {
+    if (this.closed) throw new Error('SQLiteStore is closed');
+    let statement = this.stmts.get(sql);
+    if (!statement) {
+      statement = this.db.prepare(sql);
+      this.stmts.set(sql, statement);
+    }
+    return statement;
+  }
+
+  private initialize(disableNativeVector = false): void {
+    const t = this.t;
+    if (this.readOnly) {
+      if (!disableNativeVector) {
+        try {
+          this.db.loadExtension(sqliteVec.getLoadablePath());
+          const version = this.db.prepare('SELECT vec_version() AS v').get<{ v: string }>();
+          this.isVectorExtensionLoaded = Boolean(version?.v);
+        } catch {
+          this.isVectorExtensionLoaded = false;
+        }
+      }
+      const exists = this.db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
+        .get<{ name: string }>(t.memories);
+      if (!exists) {
+        throw new Error('Database does not exist (read-only open requires an existing database file)');
+      }
+      const existingVersion = schemaVersionOf(this.db, this.collection);
+      if (existingVersion > SCHEMA_VERSION) {
+        throw new Error(
+          `Database schema v${existingVersion} is newer than the supported v${SCHEMA_VERSION}; upgrade r-memory to open it`,
+        );
+      }
+      return;
+    }
+    this.db.exec('PRAGMA journal_mode = WAL');
+    // WAL + NORMAL keeps commits atomic without an fsync per transaction;
+    // a crash can lose the last transaction but never corrupts the database.
+    this.db.exec('PRAGMA synchronous = NORMAL');
+    this.db.exec('PRAGMA busy_timeout = 5000');
+
+    if (!disableNativeVector) {
+      try {
+        this.db.loadExtension(sqliteVec.getLoadablePath());
+        const version = this.db.prepare('SELECT vec_version() AS v').get<{ v: string }>();
+        this.isVectorExtensionLoaded = Boolean(version?.v);
+      } catch {
+        this.isVectorExtensionLoaded = false;
+      }
+    }
+
+    let version = schemaVersionOf(this.db, this.collection);
+    if (version > SCHEMA_VERSION) {
+      throw new Error(
+        `Database schema v${version} is newer than the supported v${SCHEMA_VERSION}; upgrade r-memory to open it`,
+      );
+    }
+
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS ${t.memories} (
+        rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT UNIQUE NOT NULL,
+        content TEXT NOT NULL,
+        metadata TEXT NOT NULL,
+        embedding BLOB,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL DEFAULT 0,
+        memory_type TEXT NOT NULL DEFAULT 'fact',
+        importance REAL NOT NULL DEFAULT 0.5,
+        pinned INTEGER NOT NULL DEFAULT 0,
+        author TEXT,
+        author_type TEXT NOT NULL DEFAULT 'agent',
+        source TEXT,
+        source_type TEXT NOT NULL DEFAULT 'user',
+        slug TEXT,
+        access_count INTEGER NOT NULL DEFAULT 0,
+        recall_count INTEGER NOT NULL DEFAULT 0,
+        last_accessed_at INTEGER,
+        deprecated_at INTEGER,
+        valid_from INTEGER,
+        valid_until INTEGER,
+        content_hash TEXT,
+        tags_text TEXT NOT NULL DEFAULT ''
+      );
+      CREATE TABLE IF NOT EXISTS ${t.cache} (
+        rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+        query_text TEXT UNIQUE NOT NULL,
+        response_text TEXT NOT NULL,
+        embedding BLOB,
+        created_at INTEGER NOT NULL,
+        ttl_seconds INTEGER NOT NULL
+      );
+    `);
+    // Legacy column guarantees (pre-unification databases).
+    ensureColumn(this.db, t.memories, 'embedding', 'BLOB');
+    ensureColumn(this.db, t.memories, 'updated_at', 'INTEGER NOT NULL DEFAULT 0');
+    ensureColumn(this.db, t.memories, 'memory_type', "TEXT NOT NULL DEFAULT 'fact'");
+    ensureColumn(this.db, t.memories, 'importance', 'REAL NOT NULL DEFAULT 0.5');
+    ensureColumn(this.db, t.memories, 'pinned', 'INTEGER NOT NULL DEFAULT 0');
+    ensureColumn(this.db, t.memories, 'author', 'TEXT');
+    ensureColumn(this.db, t.memories, 'author_type', "TEXT NOT NULL DEFAULT 'agent'");
+    ensureColumn(this.db, t.memories, 'source', 'TEXT');
+    ensureColumn(this.db, t.memories, 'source_type', "TEXT NOT NULL DEFAULT 'user'");
+    ensureColumn(this.db, t.memories, 'slug', 'TEXT');
+    ensureColumn(this.db, t.memories, 'access_count', 'INTEGER NOT NULL DEFAULT 0');
+    ensureColumn(this.db, t.memories, 'recall_count', 'INTEGER NOT NULL DEFAULT 0');
+    ensureColumn(this.db, t.memories, 'last_accessed_at', 'INTEGER');
+    ensureColumn(this.db, t.memories, 'deprecated_at', 'INTEGER');
+    ensureColumn(this.db, t.memories, 'valid_from', 'INTEGER');
+    ensureColumn(this.db, t.memories, 'valid_until', 'INTEGER');
+    ensureColumn(this.db, t.memories, 'content_hash', 'TEXT');
+    ensureColumn(this.db, t.memories, 'tags_text', "TEXT NOT NULL DEFAULT ''");
+    ensureColumn(this.db, t.cache, 'embedding', 'BLOB');
+
+    createAuxiliaryTables(this.db, this.t);
+    ensureColumn(this.db, t.chunks, 'char_start', 'INTEGER');
+    ensureColumn(this.db, t.chunks, 'char_end', 'INTEGER');
+    ensureColumn(this.db, t.observations, 'redacted_kinds', "TEXT NOT NULL DEFAULT '[]'");
+    ensureColumn(this.db, t.documents, 'parent_id', 'TEXT');
+    ensureColumn(this.db, t.documents, 'sort_order', 'INTEGER NOT NULL DEFAULT 0');
+    ensureColumn(this.db, t.skills, 'usage_count', 'INTEGER NOT NULL DEFAULT 0');
+    ensureColumn(this.db, t.skills, 'approved', 'INTEGER NOT NULL DEFAULT 0');
+
+    if (this.isVectorExtensionLoaded) {
+      // Recover vec-only embeddings into the main table first; from here
+      // on the BLOB columns are the source of truth.
+      backfillBlobsFromVec(this.db, t.memories, t.vec);
+      backfillBlobsFromVec(this.db, t.cache, t.vecCache);
+
+      if (version < 2) {
+        // Pre-v2 vec tables use vec0's default L2 metric; recreate them
+        // with cosine so native distances match the fallback exactly.
+        this.db.exec(`DROP TABLE IF EXISTS ${t.vec}`);
+        this.db.exec(`DROP TABLE IF EXISTS ${t.vecCache}`);
+        version = 2;
+        setSchemaVersionOf(this.db, this.collection, 2);
+      }
+      assertVectorDimensions(this.db, this.t.vec, this.dimensions, this.collection);
+      assertVectorDimensions(this.db, this.t.vecChunks, this.dimensions, this.collection);
+      this.db.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS ${t.vec} USING vec0(
+          rowid INTEGER PRIMARY KEY,
+          embedding float[${this.dimensions}] distance_metric=cosine
+        );
+        CREATE VIRTUAL TABLE IF NOT EXISTS ${t.vecCache} USING vec0(
+          rowid INTEGER PRIMARY KEY,
+          embedding float[${this.dimensions}] distance_metric=cosine
+        );
+        CREATE VIRTUAL TABLE IF NOT EXISTS ${t.vecChunks} USING vec0(
+          rowid INTEGER PRIMARY KEY,
+          embedding float[${this.dimensions}] distance_metric=cosine
+        );
+      `);
+      backfillVecIndex(this.db, t.memories, t.vec);
+      backfillVecIndex(this.db, t.cache, t.vecCache);
+      backfillVecIndex(this.db, t.chunks, t.vecChunks);
+    } else {
+      backfillBlobsFromVec(this.db, t.memories, t.vec);
+      backfillBlobsFromVec(this.db, t.cache, t.vecCache);
+    }
+
+    createFtsTables(this.db, this.t);
+
+    if (version < 3) {
+      migrateToV3(this.db, this.t, this.isVectorExtensionLoaded);
+      // Legacy document rows just moved into chunks need vec index rows too.
+      if (this.isVectorExtensionLoaded) backfillVecIndex(this.db, t.chunks, t.vecChunks);
+      version = 3;
+      setSchemaVersionOf(this.db, this.collection, 3);
+    }
+    if (version < 4) {
+      migrateToV4(this.db, this.t, this.isVectorExtensionLoaded, this.dimensions);
+      version = 4;
+      setSchemaVersionOf(this.db, this.collection, 4);
+    }
+    if (version < 5) {
+      migrateToV5(this.db, this.t);
+      version = 5;
+      setSchemaVersionOf(this.db, this.collection, 5);
+    }
+    if (version < SCHEMA_VERSION) {
+      migrateToV6(this.db, this.t);
+      setSchemaVersionOf(this.db, this.collection, SCHEMA_VERSION);
+    }
+
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_${t.memories}_created ON ${t.memories}(created_at);
+      CREATE INDEX IF NOT EXISTS idx_${t.memories}_type ON ${t.memories}(memory_type);
+      CREATE INDEX IF NOT EXISTS idx_${t.memories}_deprecated ON ${t.memories}(deprecated_at);
+      CREATE INDEX IF NOT EXISTS idx_${t.memories}_hash ON ${t.memories}(content_hash);
+      CREATE INDEX IF NOT EXISTS idx_${t.tags}_tag ON ${t.tags}(tag);
+      CREATE INDEX IF NOT EXISTS idx_${t.edges}_src ON ${t.edges}(source_id);
+      CREATE INDEX IF NOT EXISTS idx_${t.edges}_tgt ON ${t.edges}(target_id);
+      CREATE INDEX IF NOT EXISTS idx_${t.roomMemories}_mem ON ${t.roomMemories}(memory_id);
+      CREATE INDEX IF NOT EXISTS idx_${t.timeline}_mem ON ${t.timeline}(memory_id);
+      CREATE INDEX IF NOT EXISTS idx_${t.chunks}_doc ON ${t.chunks}(document_id, chunk_index);
+      CREATE INDEX IF NOT EXISTS idx_${t.observations}_status ON ${t.observations}(status, captured_at);
+      CREATE INDEX IF NOT EXISTS idx_${t.documents}_type ON ${t.documents}(content_type);
+      CREATE INDEX IF NOT EXISTS idx_${t.memories}_meta_session ON ${t.memories}(json_extract(metadata, '$.session'));
+    `);
+  }
+
+  /** Dimension guard: reopening with a different width than the stored vec table fails clearly. */
+  private requireEmbedding(embedding: number[]): void {
+    if (
+      !Array.isArray(embedding) ||
+      embedding.length !== this.dimensions ||
+      !embedding.every((value) => Number.isFinite(value))
+    ) {
+      throw new RangeError('Expected a finite embedding of ' + this.dimensions + ' dimensions');
+    }
+  }
+
+  private requireLimit(limit: number): void {
+    if (!Number.isSafeInteger(limit) || limit < 1) {
+      throw new RangeError('limit must be a positive integer');
+    }
+  }
+
+  private changesOf(result: unknown): number {
+    if (result && typeof result === 'object' && 'changes' in result) {
+      const changes = (result as { changes: unknown }).changes;
+      return typeof changes === 'number' || typeof changes === 'bigint' ? Number(changes) : 0;
+    }
+    return 0;
+  }
+
+  private scopeWhere(scope: MemoryScope, alias: string): { clauses: string[]; params: SqlParam[] } {
+    return this.query.scopeWhere(scope, alias);
+  }
+
+  private toMemory(row: MemoryRow, tags: string[]): Memory {
+    return this.query.toMemory(row, tags);
+  }
+
+  private attachTags(rows: MemoryRow[]): Memory[] {
+    return this.query.attachTags(rows);
+  }
+
+  // ---------------------------------------------------------------- memories
+
+  insertMemory(row: MemoryInsert): void {
+    this.write.insertMemory(row);
+  }
+
+  /** Atomically upserts many rows in a single transaction (validate-all-first). */
+  insertMemories(rows: MemoryInsert[]): void {
+    this.write.insertMemories(rows);
+  }
+
+  /** Partial update; never touches created_at or access counters. Returns false when the id is unknown. */
+  updateMemory(id: string, patch: MemoryPatch): boolean {
+    return this.write.updateMemory(id, patch);
+  }
+
+  getMemory(id: string, options: { withEmbedding?: boolean } = {}): Memory | null {
+    const embeddingCol = options.withEmbedding ? ', embedding' : '';
+    const row = this.stmt(`SELECT ${MEMORY_COLUMNS}${embeddingCol} FROM ${this.t.memories} WHERE id = ?`).get<MemoryRow>(id);
+    if (!row) return null;
+    const [memory] = this.attachTags([row]);
+    if (options.withEmbedding && row.embedding) {
+      try {
+        memory.embedding = Array.from(decodeVector(row.embedding));
+      } catch {
+        /* leave embedding undefined on a corrupt blob */
+      }
+    }
+    return memory;
+  }
+
+  /** Id of the active memory whose normalized content hashes to `hash`, or null. */
+  findIdByContentHash(hash: string): string | null {
+    const row = this.stmt(
+      `SELECT id FROM ${this.t.memories} WHERE content_hash = ? AND deprecated_at IS NULL LIMIT 1`,
+    ).get<{ id: string }>(hash);
+    return row?.id ?? null;
+  }
+
+  listMemories(scope: MemoryScope & { order?: 'recent' | 'oldest' | 'importance'; limit?: number; offset?: number } = {}): Memory[] {
+    const { clauses, params } = this.scopeWhere(scope, 'm.');
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const order =
+      scope.order === 'oldest'
+        ? 'm.created_at ASC, m.rowid ASC'
+        : scope.order === 'importance'
+          ? 'm.pinned DESC, m.importance DESC, m.created_at DESC'
+          : 'm.created_at DESC, m.rowid DESC';
+    const limit = scope.limit ?? 100;
+    this.requireLimit(limit);
+    const offset = scope.offset ?? 0;
+    if (!Number.isSafeInteger(offset) || offset < 0) throw new RangeError('offset must be a non-negative integer');
+    const rows = this.stmt(
+      `SELECT ${MEMORY_COLUMNS.split(', ').map((c) => `m.${c}`).join(', ')} FROM ${this.t.memories} m ${where} ORDER BY ${order} LIMIT ? OFFSET ?`,
+    ).all<MemoryRow>(...params, limit, offset);
+    return this.attachTags(rows);
+  }
+
+  /** Active memories carrying embeddings (consolidation candidate pool). */
+  getAllWithEmbeddings(filter?: Record<string, unknown>): Memory[] {
+    const { clauses, params } = buildFilter(filter, 'm.');
+    const where = [`m.deprecated_at IS NULL`, ...clauses].join(' AND ');
+    const rows = this.stmt(
+      `SELECT ${MEMORY_COLUMNS.split(', ').map((c) => `m.${c}`).join(', ')}, m.embedding FROM ${this.t.memories} m WHERE ${where}`,
+    ).all<MemoryRow>(...params);
+    const memories = this.attachTags(rows);
+    rows.forEach((row, i) => {
+      if (row.embedding) {
+        try {
+          memories[i].embedding = Array.from(decodeVector(row.embedding));
+        } catch {
+          /* leave undefined */
+        }
+      }
+    });
+    return memories;
+  }
+
+  countMemories(scope: MemoryScope = {}): number {
+    const { clauses, params } = this.scopeWhere(scope, '');
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const row = this.stmt(`SELECT COUNT(*) AS c FROM ${this.t.memories} ${where}`).get<{ c: number }>(...params);
+    return row?.c ?? 0;
+  }
+
+  queryVector(queryEmbedding: number[], limit: number, scope: MemoryScope = {}): QueryResult[] {
+    this.requireEmbedding(queryEmbedding);
+    this.requireLimit(limit);
+    const t = this.t;
+    const { clauses, params } = this.scopeWhere(scope, 'm.');
+    const where = clauses.length > 0 ? clauses.join(' AND ') : '1=1';
+
+    const totalRow = this.stmt(`SELECT COUNT(*) AS c FROM ${t.memories}`).get<{ c: number }>();
+    const total = totalRow?.c ?? 0;
+    if (total === 0) return [];
+
+    if (this.isVectorExtensionLoaded) {
+      // vec0 applies MATCH + k before other WHERE clauses, so filtered
+      // queries over-fetch adaptively: start at k = limit (x3 steps),
+      // widening until enough rows survive the scope filters or the whole
+      // index was scanned. Results are exact either way.
+      const vecTotal = this.stmt(`SELECT COUNT(*) AS c FROM ${t.vec}`).get<{ c: number }>()?.c ?? total;
+      let k = clauses.length === 0 ? limit : Math.min(vecTotal, Math.max(limit, Math.min(vecTotal, limit * 3)));
+      let rows: Array<MemoryRow & { distance: number }> = [];
+      for (;;) {
+        rows = this.stmt(`
+          SELECT ${MEMORY_COLUMNS.split(', ').map((c) => `m.${c}`).join(', ')}, v.distance
+          FROM ${t.vec} v JOIN ${t.memories} m ON m.rowid = v.rowid
+          WHERE v.embedding MATCH ? AND k = ? AND ${where}
+        `).all<MemoryRow & { distance: number }>(encodeVector(queryEmbedding), k, ...params);
+        if (rows.length >= limit || k >= vecTotal) break;
+        k = Math.min(vecTotal, Math.max(k * 3, limit * 3));
+      }
+      rows.sort((a, b) => a.distance - b.distance);
+      return rows.slice(0, limit).map((row) => ({
+        memory: this.toMemory(row, []),
+        distance: row.distance,
+        similarity: 1 - row.distance,
+      }));
+    }
+
+    const rows = this.stmt(`SELECT ${MEMORY_COLUMNS.split(', ').map((c) => `m.${c}`).join(', ')}, m.embedding FROM ${t.memories} m WHERE ${where}`).all<MemoryRow>(
+      ...params,
+    );
+    const queryArr = new Float32Array(queryEmbedding);
+    const scored: Array<{ row: MemoryRow; distance: number }> = [];
+    for (const row of rows) {
+      if (!row.embedding) continue;
+      scored.push({ row, distance: cosineDistance(decodeVector(row.embedding), queryArr) });
+    }
+    scored.sort((a, b) => a.distance - b.distance);
+    const top = scored.slice(0, limit);
+    const memories = this.attachTags(top.map((s) => s.row));
+    return top.map((s, i) => ({ memory: memories[i], distance: s.distance, similarity: 1 - s.distance }));
+  }
+
+  queryLexical(queryText: string, limit: number, scope: MemoryScope = {}, mode: FtsMatchMode = 'and'): QueryResult[] {
+    this.requireLimit(limit);
+    const match = buildFtsMatch(queryText, mode);
+    if (match === null) return [];
+    const t = this.t;
+    const { clauses, params } = this.scopeWhere(scope, 'm.');
+
+    if (clauses.length === 0) {
+      const ranked = this.stmt(`
+        SELECT ${t.fts}.rowid AS rowid, bm25(${t.fts}) AS score
+        FROM ${t.fts} WHERE ${t.fts} MATCH ? ORDER BY score ASC LIMIT ?
+      `).all<{ rowid: number | bigint; score: number }>(match, limit);
+      const results: QueryResult[] = [];
+      for (const hit of ranked) {
+        const row = this.stmt(`SELECT ${MEMORY_COLUMNS} FROM ${t.memories} WHERE rowid = ?`).get<MemoryRow>(toRowid(hit.rowid));
+        if (row) results.push({ memory: this.toMemory(row, []), distance: hit.score });
+      }
+      return results;
+    }
+
+    const rows = this.stmt(`
+      SELECT ${MEMORY_COLUMNS.split(', ').map((c) => `m.${c}`).join(', ')}, bm25(${t.fts}) AS score
+      FROM ${t.fts} JOIN ${t.memories} m ON m.rowid = ${t.fts}.rowid
+      WHERE ${t.fts} MATCH ? AND ${clauses.join(' AND ')}
+      ORDER BY score ASC LIMIT ?
+    `).all<MemoryRow & { score: number }>(match, ...params, limit);
+    return rows.map((row) => ({ memory: this.toMemory(row, []), distance: row.score }));
+  }
+
+  /** Tags are attached lazily by callers that need them; vector/lexical hits get them here in the engine. */
+  attachTagsTo(results: QueryResult[]): void {
+    this.query.attachTagsTo(results);
+  }
+
+  recordAccess(ids: string[], kind: 'get' | 'recall'): void {
+    if (ids.length === 0 || this.readOnly) return;
+    const column = kind === 'get' ? 'access_count' : 'recall_count';
+    const now = Date.now();
+    const runTx = this.db.transaction(() => {
+      const update = this.db.prepare(`UPDATE ${this.t.memories} SET ${column} = ${column} + 1, last_accessed_at = ? WHERE id = ?`);
+      for (const id of ids) update.run(now, id);
+    });
+    runTx();
+  }
+
+  /**
+   * Soft-delete (stamp) or restore (clear) a memory. The vector row is
+   * deliberately kept: scope clauses exclude deprecated rows from every
+   * read path, while keeping the row indexed is what lets point-in-time
+   * recall (`at`) still find the memory as it existed then.
+   */
+  setDeprecated(id: string, at: number | null): boolean {
+    const existing = this.stmt(`SELECT rowid FROM ${this.t.memories} WHERE id = ?`).get<{ rowid: number | bigint }>(id);
+    if (!existing) return false;
+    this.stmt(`UPDATE ${this.t.memories} SET deprecated_at = ?, updated_at = ? WHERE id = ?`).run(at, Date.now(), id);
+    return true;
+  }
+
+  /** Hard delete: row, vector, tags, edges, room links. Timeline and tombstones survive by design. */
+  deleteMemory(id: string): boolean {
+    const runTx = this.db.transaction(() => {
+      let deleted = 0;
+      if (this.isVectorExtensionLoaded) {
+        const row = this.stmt(`SELECT rowid FROM ${this.t.memories} WHERE id = ?`).get<{ rowid: number | bigint }>(id);
+        if (row) this.stmt(`DELETE FROM ${this.t.vec} WHERE rowid = ?`).run(toRowid(row.rowid));
+      }
+      deleted = this.changesOf(this.stmt(`DELETE FROM ${this.t.memories} WHERE id = ?`).run(id));
+      this.stmt(`DELETE FROM ${this.t.tags} WHERE memory_id = ?`).run(id);
+      this.stmt(`DELETE FROM ${this.t.edges} WHERE source_id = ? OR target_id = ?`).run(id, id);
+      this.stmt(`DELETE FROM ${this.t.roomMemories} WHERE memory_id = ?`).run(id);
+      return deleted;
+    });
+    return runTx() > 0;
+  }
+
+  // --------------------------------------------------------------------- tags
+
+  listTags(): Array<{ name: string; count: number }> {
+    return this.audit.listTags();
+  }
+
+  renameTag(from: string, to: string): number {
+    return this.audit.renameTag(from, to);
+  }
+
+  deleteTag(tag: string): number {
+    return this.audit.deleteTag(tag);
+  }
+
+  // ------------------------------------------------------------------ timeline
+
+  appendTimeline(memoryId: string, type: string, metadata: Record<string, unknown> = {}): void {
+    this.audit.appendTimeline(memoryId, type, metadata);
+  }
+
+  listTimeline(memoryId: string, limit = 50): TimelineEvent[] {
+    return this.audit.listTimeline(memoryId, limit);
+  }
+
+  listAllTimeline(limit: number): TimelineEvent[] {
+    return this.audit.listAllTimeline(limit);
+  }
+
+  insertTimelineRow(memoryId: string, type: string, metadata: Record<string, unknown>, createdAt: number): void {
+    this.audit.insertTimelineRow(memoryId, type, metadata, createdAt);
+  }
+
+  insertTombstoneRow(tombstone: Tombstone): void {
+    this.audit.insertTombstoneRow(tombstone);
+  }
+
+  // ---------------------------------------------------------------- tombstones
+
+  addTombstone(tombstone: Omit<Tombstone, 'createdAt'>): void {
+    this.audit.addTombstone(tombstone);
+  }
+
+  hasTombstone(hash: string): boolean {
+    return this.audit.hasTombstone(hash);
+  }
+
+  listTombstones(): Tombstone[] {
+    return this.audit.listTombstones();
+  }
+
+  removeTombstone(hash: string): boolean {
+    return this.audit.removeTombstone(hash);
+  }
+
+  // -------------------------------------------------------------------- edges
+
+  addEdge(sourceId: string, targetId: string, relation: EdgeRelation): void {
+    this.graph.addEdge(sourceId, targetId, relation);
+  }
+
+  listEdgesFor(memoryId: string): MemoryEdge[] {
+    return this.graph.listEdgesFor(memoryId);
+  }
+
+  deleteEdge(sourceId: string, targetId: string, relation: EdgeRelation): boolean {
+    return this.graph.deleteEdge(sourceId, targetId, relation);
+  }
+
+  deleteEdgesBetween(aId: string, bId: string, relation: EdgeRelation): number {
+    return this.graph.deleteEdgesBetween(aId, bId, relation);
+  }
+
+  listAllEdges(limit = 10000): MemoryEdge[] {
+    return this.graph.listAllEdges(limit);
+  }
+
+  edgeCounts(ids: string[]): Map<string, { incoming: number; outgoing: number }> {
+    return this.graph.edgeCounts(ids);
+  }
+
+  // --------------------------------------------------------------------- rooms
+
+  createRoom(slug: string, title: string, description: string | null): Room {
+    return this.graph.createRoom(slug, title, description);
+  }
+
+  getRoom(slug: string): Room | null {
+    return this.graph.getRoom(slug);
+  }
+
+  listRooms(): Room[] {
+    return this.graph.listRooms();
+  }
+
+  updateRoom(slug: string, patch: { title?: string; description?: string | null }): boolean {
+    return this.graph.updateRoom(slug, patch);
+  }
+
+  deleteRoom(slug: string): boolean {
+    return this.graph.deleteRoom(slug);
+  }
+
+  linkMemoryToRoom(slug: string, memoryId: string, author: string | null): void {
+    this.graph.linkMemoryToRoom(slug, memoryId, author);
+  }
+
+  unlinkMemoryFromRoom(slug: string, memoryId: string): boolean {
+    return this.graph.unlinkMemoryFromRoom(slug, memoryId);
+  }
+
+  // ----------------------------------------------------------------- documents
+
+  insertDocumentWithChunks(record: DocumentRecordInsert, chunks: ChunkInsert[]): void {
+    this.documents.insertDocumentWithChunks(record, chunks);
+  }
+
+  getDocument(id: string): DocumentRecord | null {
+    return this.documents.getDocument(id);
+  }
+
+  listDocuments(limit = 100, offset = 0): DocumentRecord[] {
+    return this.documents.listDocuments(limit, offset);
+  }
+
+  deleteDocument(id: string): boolean {
+    return this.documents.deleteDocument(id);
+  }
+
+  getChunk(id: string): DocumentChunk | null {
+    return this.documents.getChunk(id);
+  }
+
+  listSearchableChunks(): Array<{ chunk: DocumentChunk; embedding: number[] }> {
+    return this.documents.listSearchableChunks();
+  }
+
+  queryChunksLexical(
+    text: string,
+    limit: number,
+    mode: FtsMatchMode = 'and',
+    contentType?: string,
+  ): Array<{ chunk: DocumentChunk; document: DocumentRecord; score: number }> {
+    return this.documents.queryChunksLexical(text, limit, mode, contentType);
+  }
+
+  queryChunksVector(
+    queryEmbedding: number[],
+    limit: number,
+    contentType?: string,
+  ): Array<{ chunk: DocumentChunk; document: DocumentRecord; distance: number; similarity: number }> {
+    return this.documents.queryChunksVector(queryEmbedding, limit, contentType);
+  }
+
+  upsertSkill(record: SkillRecord): void {
+    this.documents.upsertSkill(record);
+  }
+
+  getSkillRecord(slug: string): SkillRecord | null {
+    return this.documents.getSkillRecord(slug);
+  }
+
+  listSkillRecords(): SkillRecord[] {
+    return this.documents.listSkillRecords();
+  }
+
+  documentIdsWithPrefix(prefix: string): string[] {
+    return this.documents.documentIdsWithPrefix(prefix);
+  }
+
+  recordSkillUsage(slug: string): boolean {
+    return this.documents.recordSkillUsage(slug);
+  }
+
+  setSkillApproved(slug: string, approved: boolean): boolean {
+    return this.documents.setSkillApproved(slug, approved);
+  }
+
+  listDocumentChunks(documentId: string): DocumentChunk[] {
+    return this.documents.listDocumentChunks(documentId);
+  }
+
+  listDocumentChildren(parentId: string | null, limit = 100, offset = 0): DocumentRecord[] {
+    return this.documents.listDocumentChildren(parentId, limit, offset);
+  }
+
+  updateDocumentParent(id: string, parentId: string | null, sortOrder: number): boolean {
+    return this.documents.updateDocumentParent(id, parentId, sortOrder);
+  }
+
+  documentMeanVectors(): Array<{ documentId: string; vector: number[] }> {
+    return this.documents.documentMeanVectors();
+  }
+
+  // --------------------------------------------------------------------- cache
+
+  setCache(queryText: string, responseText: string, embedding: number[], ttlSeconds: number): void {
+    this.cache.setCache(queryText, responseText, embedding, ttlSeconds);
+  }
+
+  getCache(queryEmbedding: number[], threshold: number): string | null {
+    return this.cache.getCache(queryEmbedding, threshold);
+  }
+
+  deleteExpiredCache(): number {
+    return this.cache.deleteExpiredCache();
+  }
+
+  clearCache(): void {
+    this.cache.clearCache();
+  }
+
+  // -------------------------------------------------------------- export/stats
+
+  exportRows(options: { withEmbeddings?: boolean } = {}): ExportEntry[] {
+    return this.query.exportRows(options);
+  }
+
+  stats(): StoreStats {
+    return this.query.stats();
+  }
+
+  verifyCounts(): { activeMemories: number; vectorRows: number | null; chunkVectorRows: number | null } {
+    return this.query.verifyCounts();
+  }
+
+  // ------------------------------------------------------------ health/capture
+
+  doctorReport(): DoctorReport {
+    return this.health.doctor();
+  }
+
+  verifyReport(): VerifyReport {
+    return this.health.verify();
+  }
+
+  repairIndexes(): Omit<RepairReport, 'reembedded'> {
+    const repaired = this.health.repairIndexes();
+    const expiredCacheRemoved = this.cache.deleteExpiredCache();
+    return { ...repaired, expiredCacheRemoved };
+  }
+
+  insertObservation(row: ObservationInsert): { id: string; duplicate: boolean } {
+    return this.capture.insertObservation(row);
+  }
+
+  listObservations(status?: ObservationStatus, limit = 100): Observation[] {
+    return this.capture.listObservations(status, limit);
+  }
+
+  claimObservations(limit: number): Observation[] {
+    return this.capture.claimObservations(limit);
+  }
+
+  finishObservation(id: string, status: 'done' | 'failed', memoryIds: string[], error: string | null): void {
+    this.capture.finishObservation(id, status, memoryIds, error);
+  }
+
+  releaseObservation(id: string, error: string | null): void {
+    this.capture.releaseObservation(id, error);
+  }
+
+  reapStaleExtracting(leaseMs: number, maxAttempts: number): number {
+    return this.capture.reapStaleExtracting(leaseMs, maxAttempts);
+  }
+
+  insertObservationRow(row: ObservationInsert & { status: ObservationStatus; attempts: number; claimedAt: number | null; finishedAt: number | null; memoryIds: string[]; error: string | null }): void {
+    this.capture.insertObservationRow(row);
+  }
+
+  observationCounts(): CaptureStatus {
+    return this.capture.statusCounts();
+  }
+
+  /** Clears memories, vectors, tags, edges, room links, and the semantic cache (rooms/documents/timeline/tombstones are kept). */
+  clear(): void {
+    const t = this.t;
+    const runTx = this.db.transaction(() => {
+      this.db.exec(`DELETE FROM ${t.memories}`);
+      this.db.exec(`DELETE FROM ${t.tags}`);
+      this.db.exec(`DELETE FROM ${t.edges}`);
+      this.db.exec(`DELETE FROM ${t.roomMemories}`);
+      if (this.isVectorExtensionLoaded) {
+        this.db.exec(`DELETE FROM ${t.vec}`);
+        this.db.exec(`DELETE FROM ${t.vecCache}`);
+      }
+      this.db.exec(`DELETE FROM ${t.cache}`);
+      this.db.exec(`DELETE FROM sqlite_sequence WHERE name IN ('${t.memories}', '${t.cache}')`);
+    });
+    runTx();
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.stmts.clear();
+    this.db.close();
+  }
+
+  getIsVectorExtensionLoaded(): boolean {
+    return this.isVectorExtensionLoaded;
+  }
+
+  /**
+   * SQLite `data_version`: increments when another connection commits
+   * changes to this database. Used to invalidate per-instance caches
+   * (recall cache) when a different instance/process writes.
+   */
+  dataVersion(): number {
+    const row = this.stmt('PRAGMA data_version').get<{ data_version: number }>();
+    return row?.data_version ?? 0;
+  }
+}
+
+export type { AuthorType };

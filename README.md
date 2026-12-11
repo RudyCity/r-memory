@@ -1,250 +1,369 @@
-# R-Memory 🧠
+# r-memory
 
-A high-performance, light-weight TypeScript memory agent library. It equips AI agents with long-term and short-term memory capabilities using a vector-enabled SQLite database. R-Memory supports both local offline models and OpenAI-compatible APIs for text and multimodal (image) embeddings, alongside built-in document ingestion and semantic chunking.
+**Long-term memory for AI agents, in one TypeScript library.**
 
----
+Store memories once; recall them later by meaning *and* by keyword. SQLite
+is the only database: typed memory columns, a tags junction, typed
+relationship edges, rooms with author attribution, an append-only timeline,
+a document engine, and an optional sqlite-vec index with an exact JS cosine
+fallback. Embeddings run locally by default (EmbeddingGemma Q4, 768d, no API
+key) or through any OpenAI-compatible endpoint. No LLM is involved in the
+retrieval path.
 
-## ✨ Features
-
-*   **⚡ Dual-Mode SQLite Vector Database**:
-    *   *Native Mode*: Natively loads the `sqlite-vec` extension and utilizes high-performance virtual `vec0` tables.
-    *   *Portable Fallback Mode*: Automatically registers a custom JavaScript-based `vec_distance_cosine` function inside SQLite if the extension is not available. 100% portable across Windows, macOS, and Linux out-of-the-box.
-*   **🌐 Flexible Embeddings (Local & OpenAI-Compatible)**:
-    *   *Local Text*: Runs Google's `embeddinggemma-300m` model (ONNX port `onnx-community/embeddinggemma-300m-ONNX`, 768 dimensions) on ONNX Runtime for excellent Bahasa Indonesia & English support across 100+ languages. Defaults to 4-bit quantization (`dtype: 'q4'`); `fp32`/`fp16`/`q8` and **WebGPU hardware acceleration** are supported. Other local models (e.g. `Xenova/multilingual-e5-small`, 384 dimensions) can be selected via `modelName` + `dimensions`.
-    *   *Local Multimodal (CLIP)*: Runs the `Xenova/clip-vit-base-patch16` model (512 dimensions) to index images and text in the same vector space, enabling cross-modal searches. Supports **JPEG, PNG, WebP** formats. Defaults to `dtype: 'fp32'`; `q8`/`fp16` are available options (see CHANGELOG for measured trade-offs — q8 text embeddings diverge notably from fp32, q4 is not published for this model).
-    *   *OpenAI-Compatible*: Connects to any OpenAI-compatible API (standard OpenAI, Ollama, LM Studio) for text embeddings.
-*   **📐 Matryoshka & Dynamic Dimensions**:
-    *   Auto-detects model dimensions and dynamically adjusts SQLite schemas.
-    *   Supports Matryoshka Representation Learning (dimension truncation + L2 normalization) for models like `text-embedding-3-small` (e.g. cutting 1536 down to 256 or 512 dimensions).
-*   **⚡ Parallel Batch Ingestion**:
-    *   Generates embeddings in parallel batch operations using `embedTexts()` to speed up document loader ingestion by up to **4x** on both local models and OpenAI endpoints.
-*   **🔎 Hybrid Search (FTS5 + Vector + RRF)**:
-    *   Integrates SQLite FTS5 Full-Text Search inside the database synchronized in real-time via automatic SQL triggers.
-    *   Uses **Reciprocal Rank Fusion (RRF)** to merge lexical keyword matches and semantic vector matches into a unified ranking list for high-precision retrieval.
-*   **⏳ Time-Decay (Recency Weighting)**:
-    *   Factor memory age (`decayFactor` per hour) into search results to prioritize fresh facts and context over older information.
-*   **📑 Document & Hierarchical Parent-Child Ingestion**:
-    *   Direct ingestion of **PDF, Microsoft Word (`.docx`), Excel (`.xlsx`, `.xls`, `.csv`), and plain text (`.txt`)** files.
-    *   Preserves spreadsheet table structures by parsing worksheets into CSV strings.
-    *   Slides a window parser over extracted text to produce semantic chunks with smart **word boundary alignment** (never cuts words in half).
-    *   **Parent-Child RAG Support**: Split documents into large Parent chunks (broad context) and small Child chunks (highly focused embeddings). Searches query the small Child chunks but automatically return the larger Parent chunk to give the LLM full context.
-*   **💾 Semantic Cache**:
-    *   Store query and response pairs in SQLite vector cache tables with custom similarity threshold matching and TTL expirations to bypass expensive LLM latency and API costs.
-*   **🤝 Memory Consolidation (Clustering)**:
-    *   Cluster overlapping thoughts using cosine similarity metrics, merge them using a developer-provided summarizer LLM callback, and delete source redundant entries to prevent database bloating.
-*   **🔍 Rich Metadata Filtering**:
-    *   Store arbitrary metadata alongside memories and query using SQLite's native JSON operations (`json_extract`). Generates indices on metadata fields (`_documentId`, etc.) automatically to accelerate queries.
-
----
-
-## 📦 Installation
-
-Bun (no native SQLite compiler or Visual Studio C++ Build Tools needed):
+## Install
 
 ```bash
+npm install r-memory
+# or
 bun add r-memory
 ```
 
-Bun uses its built-in `bun:sqlite` driver and loads the `sqlite-vec` extension when available. `better-sqlite3` is an optional peer dependency for Node.js users only; do not install it for Bun.
+Runtime notes:
 
-Node.js (install the native driver explicitly):
+- **Bun** uses the built-in `bun:sqlite` driver - nothing else to install.
+- **Node** uses `better-sqlite3`, an *optional* peer dependency:
+  `npm install better-sqlite3`.
+- The `sqlite-vec` extension is loaded when available; without it, vector
+  search falls back to an exact in-JS cosine scan with identical distances.
 
-```bash
-npm install r-memory better-sqlite3
-```
+## Quick start
 
-The Node.js addon requires a compatible prebuilt binary or C++ build tools. `pdf-parse`, `mammoth`, and `xlsx` are loaded lazily and are only needed for document ingestion.
-
----
-
-### v2.0 changes (from 1.x)
-
-* **Cosine everywhere**: native vec0 tables now use `distance_metric=cosine` (auto-migrated on first open; schema version tracked per collection). Existing databases keep working — embeddings in the main table are the source of truth, so fallback-created databases gain native acceleration when reopened with the extension available, and vice versa.
-* **Filtered queries are exact**: filtering by metadata no longer only considers the top-k neighbours — matches beyond the nearest window are found (slower on huge filtered native queries, by necessity of vec0's ranking model).
-* **Parent chunks never appear as standalone results**; they are only returned through child resolution, with the child text kept in `metadata._childContent`.
-* **Hybrid + decay** scales the RRF score by recency instead of rewriting distances.
-* **Lexical search** tokenizes input into quoted terms (safe against FTS5 syntax injection; term-AND semantics instead of phrase).
-* **Durability**: WAL with `synchronous = NORMAL` — commits are atomic and fast; a power loss can drop the last transaction but cannot corrupt the database.
-* New APIs: `getById()`, `count(filter)`, `DatabaseAdapter.insertMany()`; `consolidate()` returns merge statistics and accepts `onError` / `maxNeighbors`. `OpenAIEmbeddingProvider` accepts `timeoutMs`, `maxBatchSize`, and an injectable `fetchFn`. Removed unused dependencies (`sharp`, `dotenv`).
-
-### SQL safety and upsert behavior
-
-Version 1.3.2 accepts collection names and metadata-filter keys using letters,
-digits, and underscores (starting with a letter or underscore). Invalid names
-are rejected instead of being interpolated into a SQL statement. Embeddings
-must have exactly the configured number of finite dimensions.
-
-Calling `addMemory({ id, ... })` with an existing ID updates its content,
-metadata, full-text-search entry, and vector atomically. A repeated semantic
-cache key also updates in place. Direct SQLite fallback scoring uses cosine
-distance even if embeddings are not unit-normalized.
-
-## 🚀 Quick Start
-
-### 1. Local Text Memory (Quantized & Accelerated)
-
-```typescript
+```ts
 import { RMemory, LocalTextEmbeddingProvider } from 'r-memory';
 
 const memory = new RMemory({
-  dbPath: 'memories.db',
-  collectionName: 'agent_facts',
-  embeddingProvider: new LocalTextEmbeddingProvider({
-    dtype: 'q8',       // 8-bit quantization (saves up to 75% RAM!)
-    device: 'webgpu'   // Use 'webgpu' for GPU acceleration or 'cpu' (default)
-  })
+  dbPath: 'agent-memory.db',
+  collectionName: 'memories',
+  embeddingProvider: new LocalTextEmbeddingProvider(), // embeddinggemma-300m, q4, 768d
 });
+
+// Store (type is inferred; tags/importance/room/author are optional)
+const id = await memory.remember({
+  content: 'Deploy v2.1 to staging at 3pm',
+  tags: ['deploy'],
+});
+
+// Recall by meaning AND keyword (fusion ranking is the default)
+const hits = await memory.recall({ query: 'when do we deploy?', limit: 5 });
+for (const hit of hits) {
+  console.log(hit.score, hit.memory.content);
+}
+
+memory.close();
 ```
 
----
+The first local embed downloads the model (~one time). Text-only consumers
+never load the document parsers; they are imported lazily on first use.
 
-### 2. Time-Decay Recency Weighting
+## How recall works
 
-```typescript
-// Query budget data, penalizing older memories by 0.05 per hour age
-const results = await memory.query({
-  query: 'Q4 marketing budget allocation',
-  decayFactor: 0.05, // Exp decay per hour
-  limit: 1
-});
+```text
+query ──► vector ranking (cosine) ──┐
+      └─► FTS5 keyword ranking ─────┤
+                                    ▼
+                    hybrid = vector + FTS5  (Reciprocal Rank Fusion, k=60)
+                                    ▼
+                    fusion = vector x1.7  +  hybrid x1   (default)
+                                    ▼
+                    + salience boost (importance/access/pinned)
+                    + recency boost  (per-type exponential decay)
+                                    ▼
+                              ranked hits
 ```
 
----
+Strategies (`recall({ strategy })`): `fusion` (default), `vector`, `fts5`,
+`hybrid`, `graph` (hybrid + log-scaled edge-degree boost). Salience and
+recency boosts default to weight 0.1 each; override per call with
+`salience`/`recency` (boolean or weight) or at construction via
+`recall: { salienceWeight, recencyWeight }`. `decayFactor` remains accepted
+and maps onto the recency weight. Every hit carries `score` (ranking),
+`distance` (cosine distance, or BM25 for pure lexical hits), and
+`similarity` (raw vector cosine when the vector leg produced the hit).
+Pass `explain: true` to attach a per-stage breakdown (`explain` field:
+ranks, per-leg contributions, salience/recency boosts, final score).
 
-### 3. Semantic Cache
+Repeated recalls are served from an in-memory candidate cache (LRU, 256
+sets, 5-minute TTL by default; boosts/filters re-apply on every read, and
+any mutation invalidates it). Configure with
+`recallCache: { enabled, maxEntries, ttlMs }`, inspect with
+`recallCacheStats()`, drop with `clearRecallCache()`.
 
-Store LLM responses and retrieve them semantically for similar queries within a matching threshold.
+Keyword search (`search()` and the lexical legs of recall) matches against
+content **plus tags plus memory type**, so tag words and type names are
+findable as keywords too.
 
-```typescript
-const query = 'What is the operational code for Project Nebula?';
+## Core API
 
-// 1. Try to read from cache (threshold 0.15 matches slight paraphrasing)
-let response = await memory.getSemanticCache(query, 0.15);
+| Method | What it does |
+|---|---|
+| `remember(input)` | Store a memory; returns its id. Privacy-filtered, tombstone-checked, verbatim-deduped, type-inferred, embedded, timeline-logged, auto-linked. |
+| `recall(options)` | Ranked retrieval (see strategies above). Supports `room`, `tags` (ANY-match), `type`, metadata `filter`, `at`/`after`/`before` time windows, `minScore`, `strict` (similarity floor), `excludeIds`. |
+| `search(query, options?)` | Keyword-only FTS5 search (phrase match, token-OR fallback). |
+| `get(id)` | Fetch one memory (no embedding returned); records an explicit access. |
+| `update(id, patch)` | Partial update (content re-embeds; tags/metadata/importance/pinned/type/author/source/slug/validity). Returns `null` for unknown ids. |
+| `forget(id, options?)` | **Soft delete by default** (hidden, restorable). `{ hard: true }` erases the row. `{ reason: 'wrong' }` also tombstones the content. |
+| `restore(id)` / `deprecate(id, reason?)` / `supersede(oldId, newId)` | Lifecycle verbs around soft deletion. |
+| `pin(id, pinned?)` / `setImportance(id, v)` | Convenience wrappers over `update`. |
+| `list(options?)` / `count(filter?)` / `stats()` | Active-memory listing (order: `recent` \| `oldest` \| `importance`), count, and store counters. |
+| `link(a, b, relation)` / `edgesFor(id)` / `neighbors(id, relation?)` | Typed relationship graph (`similar_to`, `possible_duplicate`, `supersedes`, `contradicts`, `references`, `derived_from`, `replies_to`). |
+| `timeline(id)` | Append-only audit history; survives hard deletion. |
+| `tombstones()` / `removeTombstone(content)` | Inspect/remove rejected-value tombstones. |
+| `listTags()` / `renameTag(a, b)` / `deleteTag(tag)` | Tag administration. |
+| `clear()` / `close()` | Clear memories+vectors+tags+edges+room links+cache (rooms, documents, timeline, and tombstones are kept); idempotent close. |
+| `recallCacheStats()` / `clearRecallCache()` | Inspect/drop the in-memory recall candidate cache. |
+| `doctor()` / `verify()` / `repair(options?)` | Health report (schema, index sync, FTS, integrity, cache), strict verification, and derivative-index rebuild (+ optional `reembedMissing`). |
+| `recallUnified(options?)` | Fused memory + document chunk ranking (`searchType: all\|memory\|doc`), with the same `offset` pagination and `pack`/`budgetChars` packing as `recall()`. |
+| `rememberMany(inputs)` | Batch store with upfront shape validation of every row. |
+| `forgetByTag(tag, options?)` / `forgetCold(options?)` / `forgetAll(options?)` | Bulk soft-delete (or hard-erase with `{ hard: true }`). |
+| `contradictions()` / `undoContradiction(a, b)` / `undoSupersede(old, new)` | List contradiction pairs, remove contradiction links, or undo a supersession (restoring the old memory). |
+| `feedbackHelpful(id)` / `feedbackUnhelpful(id)` | Adjust importance by ±0.1 (clamped), returning the new value. |
+| `recordSkillUsage(slug)` / `approveSkill(slug)` | Skill usage counter and approval flag. |
+| `roomSummary(slug)` / `saveRoomSummaryDocument(slug)` | Deterministic type-grouped room digest; optionally stored as a searchable document. |
+| `capture(input)` / `captureStatus()` / `extractQueueRun(options?)` | Queue raw conversation turns, then extract them into memories later (offline sentence splitting by default, or a custom extractor) under a budget with retries. |
 
-if (!response) {
-  // 2. Call LLM if cache miss
-  response = await callYourLLM(query);
-  
-  // 3. Store in cache (TTL 3600 seconds)
-  await memory.setSemanticCache(query, response, 3600);
+### Memory fields
+
+`id`, `content`, `metadata` (free-form JSON), `tags`, `createdAt`,
+`updatedAt`, `memoryType` (`fact`, `procedure`, `preference`, `decision`,
+`context`, `note`, `insight`, `reference`, `event` — inferred when omitted),
+`importance` (0–1, default 0.5), `pinned`, `author`, `authorType`
+(`human` \| `agent`), `source`, `sourceType` (`user`, `url`, `file`,
+`import`, `derived`, `system`, `unknown`), `slug`, `accessCount`,
+`recallCount`, `lastAccessedAt`, `deprecatedAt`, `validFrom`, `validUntil`.
+
+Validation: content must be a non-empty string (≤100k chars), ≤20 tags
+(≤50 chars each), importance within [0, 1].
+
+### Rooms
+
+Rooms are shared, named spaces with author attribution — several agents can
+read and write the same room without manual sync:
+
+```ts
+await memory.createRoom('engineering', 'Team decisions');
+await memory.remember({ content: 'We chose Redis for caching', room: 'engineering', author: 'alice' });
+await memory.recall({ query: 'caching decision', room: 'engineering' });
+memory.roomMemories('engineering');
+```
+
+`remember({ room })` creates the room on first use. Room slugs are
+normalized to lowercase (`a-z0-9`, dot, underscore, hyphen; ≤64 chars).
+
+`roomSummary(slug)` builds a deterministic digest (counts, top tags,
+authors, and memories grouped by type — no LLM), and
+`saveRoomSummaryDocument(slug)` stores that digest as a searchable
+document. Recall can also widen its results along the relationship graph:
+`recall({ relatedDepth: 1..3, relatedRelation? })` BFS-expands from the top
+hits, with expanded hits scored at 0.75× their parent per hop.
+
+## Documents
+
+Documents live in their own tables, separate from memory recall:
+
+```ts
+const chunkIds = await memory.addDocument({
+  pathOrBuffer: './manual.pdf',          // or a Buffer
+  type: 'pdf',                            // 'pdf' | 'docx' | 'xlsx' | 'txt'
+  parentChild: true,                      // small child chunks + large parents
+  parentChunkSize: 1000,
+  chunkSize: 200,
+});
+
+const hits = await memory.searchDocuments('deployment rollback procedure');
+for (const hit of hits) {
+  console.log(hit.document.title, hit.chunk.content);
+  console.log('parent context:', hit.parentContent); // full parent text for child hits
 }
 ```
 
----
+Flat mode (default) stores plain chunks; parent-child mode embeds small
+child chunks but returns the parent chunk's full text as context.
+`getDocument(id)`, `listDocuments()`, and `deleteDocument(id)` manage the
+corpus. Note: `clear()` does not delete documents — delete them explicitly.
 
-### 4. Memory Consolidation (Clustering)
+Chunking is heading-aware: markdown sections (ATX `#`/`##`… and setext
+`===`/`---` underlines) keep their heading on every chunk
+(`chunk.heading`), and every chunk records exact `charStart`/`charEnd`
+offsets into the stored document content, so
+`document.content.slice(chunk.charStart, chunk.charEnd) === chunk.content`
+(line endings are normalized to `\n` at ingest so offsets always match the
+stored text).
+The privacy policy applies to documents exactly as to memories: secrets in
+the extracted text are masked before chunking/embedding (recorded as
+`metadata.redacted` on the document), or refuse the document in `strict`
+mode. Semantic chunk search uses a vec0 chunk index when available, with
+the exact JS cosine fallback otherwise.
 
-Merge overlapping memories periodically using a custom summarizer callback.
+Documents form a hierarchy (max depth 10): pass `parentId` to
+`addDocument()`, create text documents directly with `upsertDocument()`,
+reparent with `moveDocument()` (cycle- and depth-guarded), and walk the
+tree with `listDocumentChildren()`, `documentBreadcrumbs()`, and
+`documentDescendants()`. `documentSimilar(target)` and
+`documentDuplicates()` compare mean chunk vectors.
 
-```typescript
-const summarizerCallback = async (texts: string[]) => {
-  // Call your LLM to merge multiple overlapping notes
-  return await callLLMSummarize(`Merge these agent observations into a single note: ${texts.join('\n')}`);
-};
+## Skill library
 
-// Cluster memories with distance <= 0.25, summarize, and clean up source records
-await memory.consolidate(summarizerCallback, { threshold: 0.25 });
+Index a skill directory (text files such as `SKILL.md`) so agents can find
+skill instructions semantically. Skill files are stored as documents with
+`content_type='skill'` — they are searchable via `searchSkills()` and
+never surface in ordinary `searchDocuments()` (or vice versa). The skill's
+identity is a SHA-256 over every indexed file's path, length, and content;
+re-indexing replaces the previous files.
+
+```ts
+await memory.indexSkillDirectory('./skills/harbor-deploy');
+memory.listSkills();
+memory.getSkill('harbor-deploy');
+await memory.searchSkills('deploy rollback procedure');
 ```
 
----
+## Capture queue
 
-### 5. Parent-Child Hierarchical Ingestion
+Queue raw conversation turns with no embedding and no LLM call, then turn
+them into memories later under a budget. Privacy masking applies at
+capture time (raw secrets never sit in the queue), and turns stuck in
+`extracting` past their lease are reaped back to pending (or failed at
+`maxAttempts`) at the start of each run:
 
-```typescript
-// Ingest a PDF file with Parent-Child structure
-const chunkIds = await memory.addDocument({
-  pathOrBuffer: './nebula_report.pdf',
-  type: 'pdf',
-  parentChild: true,
-  parentChunkSize: 1000,    // Broad parent context
-  chunkSize: 200            // Small child chunk for semantic matching
-});
-
-// Searching child chunks automatically resolves to the parent chunk!
-const results = await memory.query({
-  query: 'kepala tim proyek',
-  limit: 1
-});
-
-console.log(results[0].memory.content); // Returns the 1000-character parent chunk!
-console.log(results[0].memory.metadata._childContent); // Contains the specific matched 200-char child chunk
+```ts
+memory.capture({ sessionId: 'chat-1', role: 'user', content: '...' });
+memory.captureStatus();
+await memory.extractQueueRun({ budget: 10 }); // offline extraction by default
 ```
 
----
+Extraction goes through `remember()`, so privacy masking, tombstones, and
+dedup apply. Pass a custom `extractor` for LLM-backed fact extraction;
+failures retry until `maxAttempts`.
 
-### 6. Local Multimodal (CLIP - Image & Text)
+## Maintenance
 
-Index images and search them using either text descriptions or matching images. Supports JPEG, PNG, and **WebP** formats.
+| Method | What it does |
+|---|---|
+| `consolidate(summarizer, options?)` | Cluster near-duplicate memories and merge each cluster through your summarizer (stored before sources are deleted; failures keep sources and report via `onError`). Returns `{ clustersMerged, memoriesRemoved, memoriesAdded }`. |
+| `dream()` | Maintenance pipeline: `lint → backlinks → dedup → contradict → orphans → compact → verify`. Phase failures are recorded, never abort the run. The `contradict` phase is deterministic (tag/token overlap + cosine band + polarity difference) and writes `contradicts` edges. |
+| `orphans(options?)` | Edgeless, unpinned, low-importance memories (default threshold 0.15) with a 0–1 orphan score. |
+| `prune(options?)` | Hard-deletes soft-deleted memories past the TTL (default 30 days); supports `dryRun`. |
+| `recomputeImportance()` | Recomputes every active memory's importance from access signal, idle time (30-day half-life), and relationship degree. Pinned memories go to 1.0. Idempotent. |
+| `agingPreview(options?)` / `agingCleanup(options?)` | Aged (default ≥90d), rarely-accessed (signal ≤3), unpinned memories, soft-deprecated under a per-cycle cap (default 1% of active, min 1, max 50), oldest first. |
+| `lifecycleCycle(options?)` | Aging deprecation plus TTL pruning of deprecated memories (default 30d) in one call. |
 
-```typescript
-import { RMemory, LocalCLIPEmbeddingProvider } from 'r-memory';
-import { readFileSync } from 'fs';
+Auto-linking runs on every `remember`: the top-20 neighbours get a
+`similar_to` edge at cosine ≥ 0.80 and a `possible_duplicate` edge at
+≥ 0.92 (best-effort; link failures never fail a write).
 
+## Export / import
+
+```ts
+const jsonl = memory.exportJSONL();            // active memories, no vectors by default
+const result = await other.importJSONL(jsonl); // { imported, skippedDuplicates, skippedTombstoned, skippedSecrets, errors }
+
+const bundle = memory.exportAll();             // memories + rooms + edges + documents
+await other.importAll(bundle);                 // vectors are rebuilt on import
+```
+
+## Semantic cache
+
+Query→response pairs cached by query-embedding similarity with per-entry
+TTL (seconds): `setSemanticCache(query, response, ttlSeconds)`,
+`getSemanticCache(query, threshold)`, `clearCache()`. Expired rows are
+reaped on lookup and by `dream()`'s compact phase.
+
+## Embedding providers
+
+| Provider | Default model | Dimensions | Notes |
+|---|---|---|---|
+| `LocalTextEmbeddingProvider` | `onnx-community/embeddinggemma-300m-ONNX`, dtype `q4`, CPU | 768 | Lazy-loaded transformers.js pipeline; E5-family models get `query:`/`passage:` prefixes automatically. |
+| `LocalSiglipEmbeddingProvider` | `Xenova/siglip-base-patch16-224`, dtype `fp32`, CPU | 768 | Joint text+image embeddings for multimodal collections; text and image queries share one space. |
+| `OpenAIEmbeddingProvider` | `text-embedding-3-small` at `https://api.openai.com/v1` | 1536 | Any OpenAI-compatible endpoint via `baseURL`/`model`/`apiKey` (falls back to `OPENAI_API_KEY`); `timeoutMs` (default 30s), `maxBatchSize` (default 2048), `sendDimensionsParam`, injectable `fetchFn`. Over-long vectors are truncated+normalized; short ones are refused. |
+
+Collections are **dimension-bound**: the first provider to open a collection
+fixes its vector width, and reopening with a different width is a clear
+error. Pass `dimensions` (and `modelName`) to the local providers to use
+other models (e.g. e5-small at 384).
+
+A custom provider only needs the `EmbeddingProvider` interface:
+`dimensions`, `embedText`, `embedTexts`, `embedImage` (plus an optional
+`identity` naming the embedding space).
+
+**Persistent embedding cache.** Set `embeddingCachePath` in the engine
+config to memoize embeddings in a standalone SQLite file across processes:
+
+```ts
 const memory = new RMemory({
-  dbPath: 'multimodal.db',
-  collectionName: 'assets',
-  embeddingProvider: new LocalCLIPEmbeddingProvider()
-});
-
-// Add a WebP image
-await memory.addMemory({
-  id: 'img-cat',
-  content: 'Photo of a sleeping cat on a pillow',
-  image: readFileSync('cat.webp')
-});
-
-// Search image using text
-const results = await memory.query({
-  query: 'kucing tidur',
-  limit: 1
+  dbPath: 'agent.db',
+  embeddingProvider: new LocalTextEmbeddingProvider(),
+  embeddingCachePath: 'embed-cache.db', // texts embedded once, ever
 });
 ```
 
----
+`CachedEmbeddingProvider` can also wrap any provider manually.
 
-## 🛠️ API Reference
+## Privacy
 
-### `RMemory`
+Secrets are masked **before** embedding and storage — known token shapes
+(private keys, AWS/GitHub/OpenAI keys, JWTs, bearer tokens), generic
+`key = value` assignments (including Indonesian labels such as
+`kata sandi`/`kunci api` and lowercase env names), and long mixed-case
+high-entropy tokens become `[REDACTED:<kind>]`, with the kinds recorded
+in `metadata.redacted` and a timeline event. Modes via
+`privacy: 'mask' | 'strict' | 'off'` (default `mask`): `strict` refuses the
+write with `SecretDetectedError`; `off` stores text verbatim.
 
-*   `new RMemory(config: RMemoryConfig)`:
-    *   `dbPath`: Path to the SQLite database file.
-    *   `collectionName`: Name of the SQLite tables namespace.
-    *   `embeddingProvider`: An instance of `EmbeddingProvider`.
-*   `addMemory(options)`: Inserts a single memory.
-    *   `id`: Optional custom string ID.
-    *   `content`: The text content.
-    *   `image`: Optional image path string, Buffer, or Uint8Array.
-    *   `metadata`: Optional JSON metadata object.
-    *   `embedding`: Optional pre-computed number array (bypasses embedding model).
-*   `addDocument(options)`: Parses a document, chunks it, and indexes it using parallel batch embedding.
-    *   `pathOrBuffer`: Path to file or raw file Buffer.
-    *   `type`: `'pdf' | 'docx' | 'xlsx' | 'txt'`.
-    *   `chunkSize`: Max child chunk size in characters (default: 500).
-    *   `chunkOverlap`: Overlap between child chunks (default: scales to 20%).
-    *   `parentChild`: Set `true` to enable Parent-Child ingestion.
-    *   `parentChunkSize`: Max parent chunk size in characters (default: 1000).
-    *   `parentChunkOverlap`: Overlap between parent chunks (default: scales to 20%).
-*   `query(options)`: Queries memories by similarity.
-    *   `query`: Search query (string for text, Buffer/Uint8Array for image).
-    *   `limit`: Max results to return (default: 5).
-    *   `filter`: Optional metadata key-value filters.
-    *   `hybrid`: Set `true` to enable Hybrid search (lexical + semantic + RRF).
-    *   `decayFactor`: Set time-decay multiplier per hour.
-*   `getSemanticCache(queryText, threshold)`: Resolves cached LLM responses.
-*   `setSemanticCache(queryText, responseText, ttlSeconds)`: Writes LLM responses to cache.
-*   `clearCache()`: Truncates cache tables.
-*   `consolidate(summarizer, options)`: Merges overlapping records.
-*   `delete(id: string)`: Deletes a memory by ID.
-*   `clear()`: Clears all memories and cache in the collection.
-*   `close()`: Closes the SQLite connection.
-*   `isVectorExtensionLoaded()`: Returns `true` if native `sqlite-vec` was loaded.
+Forgotten-as-wrong values are tombstoned by content hash: every later write
+of the same normalized value is refused with `RejectedValueError` until
+`removeTombstone(content)` clears it.
 
----
+## Storage & migration
 
-## 🛠️ Development
+- One SQLite file per `dbPath`; collections (`collectionName`, default
+  `memories`) get their own prefixed tables inside it.
+- WAL mode with `synchronous = NORMAL`: commits are atomic without an
+  fsync per transaction.
+- Schema v6 migrates earlier databases in place on open: a denormalized
+  `tags_text` column joins the FTS index (content + tags + type become
+  keyword-searchable), chunks gain char offsets and a vec0 chunk index,
+  typed columns/tags/types are backfilled from metadata, legacy
+  document-as-memory rows are moved into the document tables, and the
+  capture-queue/skill-registry/document-hierarchy columns are added. No
+  data loss by design. Point-in-time recall (`at`) also intersects each
+  memory's `validFrom`/`validUntil` interval. Full export bundles (v4)
+  carry tombstones, timeline, capture queue, and the skill registry
+  alongside memories/documents; v3 bundles still import.
+- Vector tables are a rebuildable index over the embedding BLOBs; the BLOBs
+  are the source of truth, so fallback↔native mode switches lose nothing.
+- `readOnly: true` opens an existing database without write access: reads
+  work (access counters simply stop updating), write verbs throw
+  `ReadOnlyError`. The in-memory recall cache also self-invalidates when
+  another connection commits writes (SQLite `data_version` check).
 
-This repository vendors the [`r-rewrite`](https://github.com/RudyCity/r-rewrite) agent skill (v3.11.0) at `.agents/skills/r-rewrite/` for agents working in this project. It applies to rewrite-scale tasks only (structural problems, repeated failed patches, rebuild-from-scratch requests); localized fixes stay surgical. To update it, re-clone the upstream repository and replace the directory contents — the nested `.git` is stripped so this repo tracks the vendored snapshot.
+## Examples & tests
 
-## 📝 License
+```bash
+bun run build           # tsc → dist/
+bun test                # 163 tests (bun:test, no model downloads)
+bun run test:node       # Node + better-sqlite3 smoke over dist/
+bun run bench           # latency/throughput harness (fake embedder, counts 100,1000,10000)
+bun run eval:quality    # paraphrase recall@1/@5 with the real local model (16 planted pairs)
+RMEM_REAL_MODEL=1 bun run smoke:model   # opt-in real local model round-trips (text + SigLIP)
+bun run example         # text + multimodal demo (downloads models on first run)
+bun run example:document
+bun run example:advanced
+bun run example:ultimate
+```
+
+Examples import from `dist/`, so run `bun run build` first.
+
+## Limitations
+
+- sqlite-vec `vec0` is a brute-force index (exact search), not an ANN index;
+  it is fast at the scales this library targets, and the JS fallback is exact
+  at any size.
+- Chunk sizes are in **characters**, not tokens.
+- A string recall query is always a *text* query; image queries must pass
+  `Buffer`/`Uint8Array` data.
+- `count()` counts active (non-deprecated) memories; use `stats()` for the
+  full picture including deprecated rows.
+
+## License
 
 ISC

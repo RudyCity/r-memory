@@ -1,4 +1,4 @@
-import type { EmbeddingProvider } from '../types.js';
+import type { EmbeddingProvider } from '../core/types.js';
 import { normalizeVector, assertFiniteVector } from './shared.js';
 
 interface EmbeddingItem {
@@ -27,6 +27,8 @@ export interface OpenAIEmbeddingConfig {
 
 export class OpenAIEmbeddingProvider implements EmbeddingProvider {
   readonly dimensions: number;
+  readonly identity: string;
+  readonly maxSeqLen: number;
   private baseURL: string;
   private apiKey: string;
   private model: string;
@@ -44,20 +46,22 @@ export class OpenAIEmbeddingProvider implements EmbeddingProvider {
     this.timeoutMs = config.timeoutMs ?? 30000;
     this.maxBatchSize = config.maxBatchSize && config.maxBatchSize > 0 ? Math.floor(config.maxBatchSize) : 2048;
     this.fetchFn = config.fetchFn || fetch;
+    this.identity = `openai-compatible:${this.baseURL}:${this.model}:${this.dimensions}:${this.sendDimensionsParam}`;
+    this.maxSeqLen = this.model.includes('ada-002') ? 1536 : 8191;
   }
 
-  async embedText(text: string, context?: 'query' | 'passage'): Promise<number[]> {
+  async embedText(text: string, _context?: 'query' | 'passage'): Promise<number[]> {
     const [embedding] = await this.requestEmbeddings([text]);
     return embedding;
   }
 
-  async embedTexts(texts: string[], context?: 'query' | 'passage'): Promise<number[][]> {
+  async embedTexts(texts: string[], _context?: 'query' | 'passage'): Promise<number[][]> {
     if (texts.length === 0) return [];
     return this.requestEmbeddings(texts);
   }
 
-  async embedImage(image: string | Buffer | Uint8Array): Promise<number[]> {
-    throw new Error('OpenAIEmbeddingProvider does not support image embeddings natively. Please use LocalCLIPEmbeddingProvider or a custom multimodal provider for image data.');
+  async embedImage(_image: string | Buffer | Uint8Array): Promise<number[]> {
+    throw new Error('OpenAIEmbeddingProvider does not support image embeddings natively. Please use LocalSiglipEmbeddingProvider or a custom multimodal provider for image data.');
   }
 
   private async requestEmbeddings(inputs: string[]): Promise<number[][]> {

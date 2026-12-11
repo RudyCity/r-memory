@@ -1,0 +1,847 @@
+﻿/**
+ * Maintenance operations extracted from the engine: consolidation,
+ * orphan detection, pruning, and the dream-cycle pipeline.
+ * `RMemory` delegates here with its store/provider/remember deps.
+ */
+
+import type {
+  AgingCleanupResult,
+  EdgeRelation,
+  MemoryEdge,
+  Room,
+  TimelineEvent,
+  Tombstone,
+  BulkForgetOptions,
+  BulkForgetResult,
+  ContradictionPairInfo,
+  ForgetOptions,
+  UpdateInput,
+  AgingOptions,
+  AgingPreview,
+  ConsolidateOptions,
+  ConsolidateResult,
+  DreamOptions,
+  DreamReport,
+  EmbeddingProvider,
+  LifecycleOptions,
+  LifecycleResult,
+  Memory,
+  OrphanInfo,
+  OrphanOptions,
+  PruneOptions,
+  PruneResult,
+  RememberInput,
+  RepairOptions,
+  RepairReport,
+  RoomSummary,
+} from './types.js';
+import { randomUUID } from 'node:crypto';
+import { type MemoryPatch, type SQLiteStore } from './store.js';
+import {
+  accessSignal,
+  cosineDistance,
+  hasPolarityDifference,
+  jaccard,
+  recomputedImportance,
+  tokenSet,
+} from './scoring.js';
+import { normalizeVector } from '../embeddings/shared.js';
+import {
+  validateAuthor,
+  validateAuthorType,
+  validateContent,
+  validateImportance,
+  validateRoomSlug,
+  validateSourceType,
+  validateTags,
+  resolveMemoryType,
+  validateEpochMs,
+} from './validate.js';
+import { chunkTextDetailed } from './documents.js';
+import { contentValueHash } from './store-support.js';
+
+/** Engine services the extracted partial-update operation needs. */
+export interface UpdateDeps {
+  store: SQLiteStore;
+  provider: EmbeddingProvider;
+  applyPrivacy: (text: string) => { text: string; kinds: string[] };
+  assertNotTombstoned: (content: string) => void;
+  invalidateRecallCache?: () => void;
+}
+
+/** The engine services the extracted operations need. */
+export interface EngineDeps {
+  store: SQLiteStore;
+  provider: EmbeddingProvider;
+  remember: (input: RememberInput) => Promise<string>;
+}
+
+/** EngineDeps plus the mutation callbacks bulk operations need. */
+export interface BulkDeps extends EngineDeps {
+  forget: (id: string, options?: ForgetOptions) => boolean;
+  update: (id: string, patch: UpdateInput) => Promise<Memory | null>;
+  invalidateRecallCache: () => void;
+}
+
+const MAX_LIMIT = 10000;
+
+function assertLimit(limit: number): void {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_LIMIT) {
+    throw new RangeError(`limit must be an integer between 1 and ${MAX_LIMIT}`);
+  }
+}
+
+
+  /**
+   * Clusters overlapping memories and merges each cluster via the
+   * summarizer. The summary is stored before its sources are deleted, so
+   * a summarizer/embedding failure never loses data. Sources get a
+   * `derived_from` edge to the summary and a `consolidated` timeline
+   * event before removal.
+   */
+  export async function consolidateMemories(deps: EngineDeps, summarizer: (texts: string[]) => Promise<string>, options: ConsolidateOptions = {}): Promise<ConsolidateResult> {
+    const result: ConsolidateResult = { clustersMerged: 0, memoriesRemoved: 0, memoriesAdded: 0 };
+    const threshold = options.threshold ?? 0.15;
+    if (!Number.isFinite(threshold) || threshold < 0) throw new RangeError('threshold must be a finite number >= 0');
+    const maxNeighbors = options.maxNeighbors ?? 30;
+    assertLimit(maxNeighbors);
+    const onError = options.onError ?? ((error: unknown) => console.error('Error consolidating cluster:', error));
+
+    const dimensions = deps.provider.dimensions;
+    const items = deps.store
+      .getAllWithEmbeddings(options.filter)
+      .filter((m): m is Memory & { embedding: number[] } => m.embedding !== undefined && m.embedding.length === dimensions)
+      .map((m) => ({ memory: m, vector: normalizeVector(m.embedding as number[]) }));
+    if (items.length <= 1) return result;
+
+    const visited = new Set<string>();
+    const byId = new Map(items.map((item) => [item.memory.id, item]));
+
+    // Top-k clustering: one vector query per seed (O(N*k)) instead of a
+    // pairwise scan (O(N^2)). Any memory within the distance threshold is
+    // by definition among the seed's nearest neighbours, so widening k by
+    // the visited count keeps results equivalent in the common case; a
+    // scan fallback covers store failures.
+    const clusterForSeed = (seed: (typeof items)[number]): Array<{ memory: Memory; distance: number }> => {
+      const cluster: Array<{ memory: Memory; distance: number }> = [{ memory: seed.memory, distance: 0 }];
+      try {
+        const k = Math.min(items.length, maxNeighbors + visited.size + 1);
+        const hits = deps.store.queryVector(seed.vector, k, options.filter ? { filter: options.filter } : {});
+        for (const hit of hits) {
+          if (hit.memory.id === seed.memory.id || visited.has(hit.memory.id)) continue;
+          const candidate = byId.get(hit.memory.id);
+          if (!candidate) continue;
+          const distance = cosineDistance(seed.vector, candidate.vector);
+          if (distance <= threshold) cluster.push({ memory: candidate.memory, distance });
+        }
+      } catch {
+        for (const candidate of items) {
+          if (candidate.memory.id === seed.memory.id || visited.has(candidate.memory.id)) continue;
+          const distance = cosineDistance(seed.vector, candidate.vector);
+          if (distance <= threshold) cluster.push({ memory: candidate.memory, distance });
+        }
+      }
+      return cluster;
+    };
+
+    for (let i = 0; i < items.length; i++) {
+      const seed = items[i];
+      if (visited.has(seed.memory.id)) continue;
+
+      const cluster = clusterForSeed(seed);
+
+      const limited = cluster.sort((x, y) => x.distance - y.distance).slice(0, maxNeighbors);
+      if (limited.length <= 1) {
+        visited.add(seed.memory.id);
+        continue;
+      }
+
+      const clusterMemories = limited.map((m) => m.memory);
+      try {
+        const summary = await summarizer(clusterMemories.map((m) => m.content));
+        const mergedMetadata: Record<string, unknown> = {};
+        for (const member of clusterMemories) Object.assign(mergedMetadata, member.metadata);
+        delete mergedMetadata._parentId;
+        delete mergedMetadata._documentId;
+        mergedMetadata._isConsolidated = true;
+        mergedMetadata._consolidatedCount = clusterMemories.length;
+        mergedMetadata._sourceIds = clusterMemories.map((m) => m.id);
+
+        const summaryId = await deps.remember({ id: randomUUID(), content: summary, metadata: mergedMetadata });
+        result.memoriesAdded += 1;
+
+        for (const member of clusterMemories) {
+          visited.add(member.id);
+          deps.store.addEdge(summaryId, member.id, 'derived_from');
+          deps.store.appendTimeline(member.id, 'consolidated', { replacedBy: summaryId });
+          deps.store.deleteMemory(member.id);
+          result.memoriesRemoved += 1;
+        }
+        result.clustersMerged += 1;
+      } catch (error) {
+        clusterMemories.forEach((m) => visited.add(m.id));
+        onError(error);
+      }
+    }
+
+    return result;
+  }
+
+  // --------------------------------------------------------------- maintenance
+
+  /**
+   * Finds disconnected, low-importance, unpinned memories worth pruning.
+   * Score in [0, 1] blends (1 - importance) with an age factor.
+   */
+  export function orphansOf(store: SQLiteStore, options: OrphanOptions = {}): OrphanInfo[] {
+    const limit = options.limit ?? 20;
+    assertLimit(limit);
+    const threshold = options.importanceThreshold ?? 0.15;
+    if (!Number.isFinite(threshold) || threshold < 0 || threshold > 1) {
+      throw new RangeError('importanceThreshold must be between 0 and 1');
+    }
+    const candidates = store.listMemories({ limit: MAX_LIMIT });
+    const counts = store.edgeCounts(candidates.map((m) => m.id));
+    const now = Date.now();
+    const infos: OrphanInfo[] = [];
+    for (const memory of candidates) {
+      const degree = counts.get(memory.id);
+      if (!degree || degree.incoming + degree.outgoing > 0) continue;
+      if (memory.pinned || memory.importance >= threshold) continue;
+      const ageDays = Math.max(0, (now - memory.createdAt) / 86_400_000);
+      const ageFactor = Math.min(1, ageDays / 30 + 0.25);
+      const score = Math.min(1, Math.max(0, (1 - memory.importance) * ageFactor));
+      const reasons = ['no edges', 'low importance', 'unpinned'];
+      infos.push({ memory, score, reasons });
+    }
+    infos.sort((a, b) => b.score - a.score);
+    return infos.slice(0, limit);
+  }
+
+  /**
+   * Hard-deletes soft-deleted memories whose deprecation is older than
+   * the TTL (default 30 days). Use `dryRun` to preview the victims.
+   */
+  export function pruneDeprecated(store: SQLiteStore, options: PruneOptions = {}): PruneResult {
+    const ttlDays = options.deprecatedTtlDays ?? 30;
+    if (!Number.isFinite(ttlDays) || ttlDays < 0) throw new RangeError('deprecatedTtlDays must be a finite number >= 0');
+    const cutoff = Date.now() - ttlDays * 86_400_000;
+    const victims = store
+      .listMemories({ includeDeprecated: true, limit: MAX_LIMIT })
+      .filter((m) => m.deprecatedAt !== null && m.deprecatedAt <= cutoff)
+      .map((m) => m.id);
+    if (options.dryRun === true) return { deleted: 0, ids: victims };
+    for (const id of victims) {
+      store.appendTimeline(id, 'forgot', { reason: 'prune', hard: true });
+      store.deleteMemory(id);
+    }
+    return { deleted: victims.length, ids: victims };
+  }
+
+  /**
+   * One-command maintenance pipeline, in canonical phase order:
+   * lint -> backlinks -> dedup -> contradict -> orphans -> compact -> verify.
+   * A failing phase is recorded and never aborts the others. The
+   * contradict phase is fully deterministic (tag/token overlap, cosine
+   * band, polarity difference) - see `findContradictions`.
+   */
+  export async function runDream(store: SQLiteStore, options: DreamOptions = {}): Promise<DreamReport> {
+    const startedAt = Date.now();
+    const phases: DreamReport['phases'] = [];
+    const runPhase = (name: string, fn: () => Record<string, unknown> | 'skipped'): void => {
+      try {
+        const result = fn();
+        if (result === 'skipped') phases.push({ name, status: 'skipped' });
+        else phases.push({ name, status: 'ok', details: result });
+      } catch (error) {
+        phases.push({ name, status: 'error', message: error instanceof Error ? error.message : String(error) });
+      }
+    };
+
+    runPhase('lint', () => {
+      const all = store.listMemories({ limit: MAX_LIMIT });
+      let issues = 0;
+      for (const memory of all) {
+        if (memory.content.trim().length < 3 || memory.importance < 0 || memory.importance > 1) issues++;
+      }
+      return { checked: all.length, issues };
+    });
+
+    runPhase('backlinks', () => {
+      const edges = store.listAllEdges(MAX_LIMIT);
+      const present = new Set(edges.map((e) => `${e.sourceId}|${e.targetId}|${e.relation}`));
+      let added = 0;
+      for (const edge of edges) {
+        if (edge.relation !== 'similar_to' && edge.relation !== 'possible_duplicate') continue;
+        const reverse = `${edge.targetId}|${edge.sourceId}|${edge.relation}`;
+        if (!present.has(reverse)) {
+          store.addEdge(edge.targetId, edge.sourceId, edge.relation);
+          present.add(reverse);
+          added++;
+        }
+      }
+      return { added };
+    });
+
+    runPhase('dedup', () => {
+      const pairs = store
+        .listAllEdges(MAX_LIMIT)
+        .filter((e) => e.relation === 'possible_duplicate')
+        .map((e) => ({ sourceId: e.sourceId, targetId: e.targetId }));
+      return { possibleDuplicates: pairs.length, sample: pairs.slice(0, 20) };
+    });
+
+    runPhase('contradict', () => {
+      const pairs = findContradictions(store, options);
+      for (const pair of pairs) {
+        store.addEdge(pair.aId, pair.bId, 'contradicts');
+        store.addEdge(pair.bId, pair.aId, 'contradicts');
+      }
+      return { pairs: pairs.length, sample: pairs.slice(0, 20) };
+    });
+
+    runPhase('orphans', () => {
+      const found = orphansOf(store, { limit: options.orphanLimit ?? 20 });
+      return { count: found.length, ids: found.map((o) => o.memory.id) };
+    });
+
+    runPhase('compact', () => ({ expiredCacheRowsRemoved: store.deleteExpiredCache() }));
+
+    runPhase('verify', () => {
+      const counts = store.verifyCounts();
+      return { activeMemories: counts.activeMemories, vectorRows: counts.vectorRows, chunkVectorRows: counts.chunkVectorRows };
+    });
+
+    return { phases, startedAt, finishedAt: Date.now() };
+  }
+
+  export interface ContradictionPair {
+    aId: string;
+    bId: string;
+    similarity: number;
+    tagJaccard: number;
+    tokenJaccard: number;
+  }
+
+  /**
+   * Deterministic contradiction candidates (zero LLM): pairs sharing
+   * substantial tag and token overlap, sitting in the cosine band below
+   * near-identity, with opposite polarity (negation or antonym split).
+   * A one-word negation keeps embeddings near-identical, so only
+   * similarity >= 0.99 (effectively the same vector) is treated as a
+   * duplicate rather than a contradiction; the polarity gate does the
+   * real discrimination either way.
+   */
+  export function findContradictions(store: SQLiteStore, options: DreamOptions = {}): ContradictionPair[] {
+    const maxMemories = options.contradictMaxMemories ?? 200;
+    assertLimit(maxMemories);
+    const similarityThreshold = options.contradictSimilarityThreshold ?? 0.5;
+    const tagJaccardMin = options.contradictTagJaccardMin ?? 0.4;
+    if (!Number.isFinite(similarityThreshold) || similarityThreshold < 0 || similarityThreshold > 1) {
+      throw new RangeError('contradictSimilarityThreshold must be between 0 and 1');
+    }
+    if (!Number.isFinite(tagJaccardMin) || tagJaccardMin < 0 || tagJaccardMin > 1) {
+      throw new RangeError('contradictTagJaccardMin must be between 0 and 1');
+    }
+
+    const dimensions = store.dimensions;
+    const items = store
+      .getAllWithEmbeddings()
+      .filter((m) => m.embedding !== undefined && m.embedding.length === dimensions)
+      .slice(0, maxMemories)
+      .map((m) => ({
+        memory: m,
+        vector: normalizeVector(m.embedding as number[]),
+        tags: new Set(m.tags.map((t) => t.toLowerCase())),
+        tokens: tokenSet(m.content),
+      }));
+
+    const pairs: ContradictionPair[] = [];
+    for (let i = 0; i < items.length; i++) {
+      for (let j = i + 1; j < items.length; j++) {
+        const a = items[i];
+        const b = items[j];
+        const tagJ = jaccard(a.tags, b.tags);
+        if (tagJ < tagJaccardMin) continue;
+        const tokenJ = jaccard(a.tokens, b.tokens);
+        if (tokenJ < 0.2) continue;
+        const similarity = 1 - cosineDistance(a.vector, b.vector);
+        if (similarity < similarityThreshold || similarity >= 0.99) continue;
+        if (!hasPolarityDifference(a.tokens, b.tokens)) continue;
+        pairs.push({ aId: a.memory.id, bId: b.memory.id, similarity, tagJaccard: tagJ, tokenJaccard: tokenJ });
+      }
+    }
+    return pairs;
+  }
+
+  /** Recomputes every active memory's importance from current signals. */
+  export function recomputeImportanceOf(store: SQLiteStore, now: number = Date.now()): { updated: number; considered: number } {
+    const memories = store.listMemories({ limit: MAX_LIMIT });
+    const counts = store.edgeCounts(memories.map((m) => m.id));
+    let updated = 0;
+    for (const memory of memories) {
+      const degree = counts.get(memory.id);
+      const relationCount = degree ? degree.incoming + degree.outgoing : 0;
+      const next = recomputedImportance(memory, relationCount, now);
+      if (Math.abs(next - memory.importance) > 1e-9) {
+        store.updateMemory(memory.id, { importance: next });
+        store.appendTimeline(memory.id, 'importance_recomputed', { from: memory.importance, to: next });
+        updated++;
+      }
+    }
+    return { updated, considered: memories.length };
+  }
+
+  function resolveAgingOptions(options: AgingOptions): Required<AgingOptions> {
+    const resolved: Required<AgingOptions> = {
+      maxAgeDays: options.maxAgeDays ?? 90,
+      maxAccessCount: options.maxAccessCount ?? 3,
+      maxDeprecatePercent: options.maxDeprecatePercent ?? 1,
+      minDeprecatePerCycle: options.minDeprecatePerCycle ?? 1,
+      maxDeprecatePerCycle: options.maxDeprecatePerCycle ?? 50,
+    };
+    for (const [name, value] of Object.entries(resolved)) {
+      if (!Number.isFinite(value) || value < 0) throw new RangeError(`${name} must be a finite number >= 0`);
+    }
+    if (resolved.maxDeprecatePerCycle < 1) throw new RangeError('maxDeprecatePerCycle must be at least 1');
+    return resolved;
+  }
+
+  /** Aging candidates (old, rarely accessed, unpinned), capped per cycle, oldest first. */
+  export function agingPreviewOf(store: SQLiteStore, options: AgingOptions = {}, now: number = Date.now()): AgingPreview {
+    const resolved = resolveAgingOptions(options);
+    const cutoff = now - resolved.maxAgeDays * 86_400_000;
+    const active = store.listMemories({ limit: MAX_LIMIT });
+    const candidates = active
+      .filter(
+        (m) =>
+          !m.pinned &&
+          m.createdAt < cutoff &&
+          accessSignal(m.accessCount, m.recallCount) <= resolved.maxAccessCount,
+      )
+      .sort((a, b) => a.createdAt - b.createdAt);
+    const rawCap = Math.round((active.length * resolved.maxDeprecatePercent) / 100);
+    const cap = Math.min(
+      resolved.maxDeprecatePerCycle,
+      Math.max(candidates.length === 0 ? 0 : resolved.minDeprecatePerCycle, rawCap),
+      Math.max(candidates.length, 0),
+    );
+    return { candidates: candidates.slice(0, cap), totalCandidates: candidates.length, cap };
+  }
+
+  /** Soft-deprecates the capped aging candidate set. */
+  export function agingCleanupOf(store: SQLiteStore, options: AgingOptions = {}): AgingCleanupResult {
+    const preview = agingPreviewOf(store, options);
+    for (const memory of preview.candidates) {
+      store.setDeprecated(memory.id, Date.now());
+      store.appendTimeline(memory.id, 'deprecated', { reason: 'aging' });
+    }
+    return { deprecatedIds: preview.candidates.map((m) => m.id), preview };
+  }
+
+  /**
+   * Rebuilds derivative indexes from the embedding BLOBs (source of
+   * truth), and optionally re-embeds active memories that have no stored
+   * embedding. Returns counts of what was fixed.
+   */
+  export async function repairStore(deps: EngineDeps, options: RepairOptions = {}): Promise<RepairReport> {
+    const repaired = deps.store.repairIndexes();
+    let reembedded = 0;
+    if (options.reembedMissing === true) {
+      const missing = deps.store.getAllWithEmbeddings().filter((m) => m.embedding === undefined);
+      for (const memory of missing) {
+        const embedding = await deps.provider.embedText(memory.content, 'passage');
+        deps.store.updateMemory(memory.id, { embedding });
+        reembedded++;
+      }
+    }
+    return { ...repaired, reembedded };
+  }
+
+  const ROOM_TYPE_ORDER = ['decision', 'fact', 'procedure', 'preference', 'insight', 'event', 'reference', 'context', 'note'] as const;
+
+  /** Deterministic room summary: counts plus a type-grouped text digest (no LLM). */
+  export function buildRoomSummary(store: SQLiteStore, slug: string): RoomSummary {
+    const room = store.getRoom(slug);
+    if (!room) throw new Error(`Room not found: ${slug}`);
+    const memories = store.listMemories({ room: slug, limit: MAX_LIMIT });
+
+    const tagCountsMap = new Map<string, number>();
+    const typeCounts: Record<string, number> = {};
+    const authors = new Set<string>();
+    for (const memory of memories) {
+      for (const tag of memory.tags) tagCountsMap.set(tag, (tagCountsMap.get(tag) ?? 0) + 1);
+      typeCounts[memory.memoryType] = (typeCounts[memory.memoryType] ?? 0) + 1;
+      if (memory.author) authors.add(memory.author);
+    }
+    const tagCounts = [...tagCountsMap.entries()]
+      .map(([tag, count]) => ({ tag, count }))
+      .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag))
+      .slice(0, 10);
+
+    const lines: string[] = [`Room ${room.slug} - ${room.title}`, `${memories.length} active memories`];
+    if (tagCounts.length > 0) lines.push(`Top tags: ${tagCounts.map((t) => `${t.tag} (${t.count})`).join(', ')}`);
+    for (const type of ROOM_TYPE_ORDER) {
+      const group = memories.filter((m) => m.memoryType === type);
+      if (group.length === 0) continue;
+      lines.push('', `${type[0].toUpperCase()}${type.slice(1)} (${group.length}):`);
+      for (const memory of group.slice(0, 20)) {
+        const date = new Date(memory.createdAt).toISOString().slice(0, 10);
+        const preview = memory.content.length > 200 ? `${memory.content.slice(0, 197)}...` : memory.content;
+        lines.push(`- [${date}] ${preview}`);
+      }
+      if (group.length > 20) lines.push(`- ... and ${group.length - 20} more`);
+    }
+    return {
+      room,
+      memoryCount: memories.length,
+      tagCounts,
+      typeCounts,
+      authors: [...authors].sort(),
+      text: lines.join('\n'),
+    };
+  }
+
+  /** Builds the room summary and stores it as a searchable document. Returns the document id. */
+  export async function saveRoomSummaryDocument(deps: EngineDeps, slug: string): Promise<string> {
+    const summary = buildRoomSummary(deps.store, slug);
+    const docId = `room-summary-${slug}`;
+    const now = Date.now();
+    const detailed = chunkTextDetailed(summary.text, 800, 100);
+    const embeddings = detailed.length > 0 ? await deps.provider.embedTexts(detailed.map((c) => c.text), 'passage') : [];
+    deps.store.insertDocumentWithChunks(
+      {
+        id: docId,
+        title: `Room summary: ${slug}`,
+        content: summary.text,
+        metadata: { room: slug, kind: 'room-summary' },
+        contentType: 'room-summary',
+        createdAt: now,
+        updatedAt: now,
+      },
+      detailed.map((chunk, i) => ({
+        id: `${docId}-chunk-${i}`,
+        chunkIndex: i,
+        heading: chunk.heading,
+        content: chunk.text,
+        charStart: chunk.start,
+        charEnd: chunk.end,
+        embedding: embeddings[i],
+        isParent: false,
+        parentId: null,
+      })),
+    );
+    return docId;
+  }
+
+  /**
+   * One lifecycle cycle: phase 1 soft-deprecates aged cold memories under
+   * the per-cycle cap, phase 2 hard-prunes deprecated memories past TTL.
+   */
+  export function lifecycleCycleOf(store: SQLiteStore, options: LifecycleOptions = {}): LifecycleResult {
+    const { deprecatedTtlDays = 30, ...agingOptions } = options;
+    const aging = agingCleanupOf(store, agingOptions);
+    const pruned = pruneDeprecated(store, { deprecatedTtlDays, dryRun: false });
+    return { deprecatedIds: aging.deprecatedIds, prunedIds: pruned.ids };
+  }
+
+/**
+   * Stores many memories, validating every input's shape up front so a
+   * malformed row fails before anything is written. Runtime policy
+   * failures (strict privacy, tombstones) can still stop mid-batch.
+   */
+  export async function rememberManyOf(deps: EngineDeps, inputs: RememberInput[]): Promise<string[]> {
+    if (!Array.isArray(inputs)) throw new TypeError('rememberMany expects an array of remember inputs');
+    for (const input of inputs) {
+      const content = validateContent(input.content);
+      validateTags(input.tags);
+      if (input.importance !== undefined) validateImportance(input.importance);
+      if (input.author !== undefined) validateAuthor(input.author);
+      if (input.authorType !== undefined) validateAuthorType(input.authorType, 'agent');
+      if (input.sourceType !== undefined) validateSourceType(input.sourceType, 'user');
+      resolveMemoryType(input.memoryType ?? input.type, content);
+      if (input.room !== undefined) validateRoomSlug(input.room);
+    }
+    const ids: string[] = [];
+    for (const input of inputs) ids.push(await deps.remember(input));
+    return ids;
+  }
+
+  /** Soft-deletes (or hard-erases with `hard: true`) every active memory carrying a tag. */
+  export function forgetByTagOf(deps: BulkDeps, tag: string, options: BulkForgetOptions = {}): BulkForgetResult {
+    const cleaned = validateTags([tag]);
+    if (cleaned.length === 0) throw new TypeError('tag must not be empty');
+    const ids = deps.store.listMemories({ tags: cleaned, limit: MAX_LIMIT }).map((m) => m.id);
+    for (const id of ids) deps.forget(id, options);
+    return { forgotten: ids.length, ids };
+  }
+
+  /** Deprecates aged, rarely-accessed memories (same candidate rules as aging). */
+  export function forgetColdOf(deps: BulkDeps, options: AgingOptions & BulkForgetOptions = {}): BulkForgetResult {
+    if (options.hard === true) {
+      const preview = agingPreviewOf(deps.store, options);
+      const ids = preview.candidates.map((m) => m.id);
+      for (const id of ids) deps.forget(id, { hard: true, reason: options.reason });
+      return { forgotten: ids.length, ids };
+    }
+    const result = agingCleanupOf(deps.store, options);
+    if (result.deprecatedIds.length > 0) deps.invalidateRecallCache();
+    return { forgotten: result.deprecatedIds.length, ids: result.deprecatedIds };
+  }
+
+  /** Soft-deletes (or hard-erases) every active memory. */
+  export function forgetAllOf(deps: BulkDeps, options: BulkForgetOptions = {}): BulkForgetResult {
+    const ids = deps.store.listMemories({ limit: MAX_LIMIT }).map((m) => m.id);
+    for (const id of ids) deps.forget(id, options);
+    return { forgotten: ids.length, ids };
+  }
+
+  /** All contradiction pairs currently linked, with both memories resolved. */
+  export function contradictionsOf(store: SQLiteStore): ContradictionPairInfo[] {
+    const seen = new Set<string>();
+    const out: ContradictionPairInfo[] = [];
+    for (const edge of store.listAllEdges(MAX_LIMIT)) {
+      if (edge.relation !== 'contradicts') continue;
+      const [aId, bId] = [edge.sourceId, edge.targetId].sort();
+      const key = `${aId}|${bId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ aId, bId, a: store.getMemory(aId), b: store.getMemory(bId) });
+    }
+    return out;
+  }
+
+  /** Removes both directions of a contradiction link. */
+  export function undoContradictionOf(deps: BulkDeps, aId: string, bId: string): boolean {
+    const removed = deps.store.deleteEdgesBetween(aId, bId, 'contradicts');
+    if (removed === 0) return false;
+    deps.store.appendTimeline(aId, 'contradiction_undone', { with: bId });
+    deps.invalidateRecallCache();
+    return true;
+  }
+
+  /** Removes a supersedes link and restores the superseded memory. */
+  export function undoSupersedeOf(deps: BulkDeps, oldId: string, newId: string): boolean {
+    if (!deps.store.deleteEdge(oldId, newId, 'supersedes')) return false;
+    const old = deps.store.getMemory(oldId);
+    if (old && old.deprecatedAt !== null) {
+      deps.store.setDeprecated(oldId, null);
+      deps.store.appendTimeline(oldId, 'supersession_undone', { wasReplacedBy: newId });
+    }
+    deps.invalidateRecallCache();
+    return true;
+  }
+
+  /** Adjusts importance by a small delta (helpful +0.1, unhelpful −0.1 by default). Returns the new importance, or null. */
+  export async function feedbackOf(deps: BulkDeps, id: string, helpful: boolean, delta = 0.1): Promise<number | null> {
+    if (!Number.isFinite(delta) || delta < 0 || delta > 1) throw new RangeError('delta must be between 0 and 1');
+    const existing = deps.store.getMemory(id);
+    if (!existing) return null;
+    const next = Math.min(1, Math.max(0, existing.importance + (helpful ? delta : -delta)));
+    await deps.update(id, { importance: next });
+    return next;
+  }
+
+const EDGE_RELATIONS: readonly EdgeRelation[] = [
+  'similar_to',
+  'possible_duplicate',
+  'supersedes',
+  'contradicts',
+  'references',
+  'derived_from',
+  'replies_to',
+];
+
+/** Adds a typed edge between two existing memories. */
+  export function linkMemoriesOf(store: SQLiteStore, sourceId: string, targetId: string, relation: EdgeRelation): boolean {
+
+    if (!(EDGE_RELATIONS as readonly string[]).includes(relation)) {
+      throw new TypeError(`Invalid edge relation '${String(relation)}'. Valid values: ${EDGE_RELATIONS.join(', ')}`);
+    }
+    if (!store.getMemory(sourceId) || !store.getMemory(targetId)) return false;
+    store.addEdge(sourceId, targetId, relation);
+    store.appendTimeline(sourceId, 'edge_added', { targetId, relation });
+    return true;
+  }
+
+  /** All edges touching a memory (either direction). */
+  export function edgesForOf(store: SQLiteStore, memoryId: string): MemoryEdge[] {
+    return store.listEdgesFor(memoryId);
+  }
+
+  /** Neighbours of a memory with the connected memories resolved. */
+  export function neighborsOf(store: SQLiteStore, memoryId: string, relation?: EdgeRelation): Array<{ edge: MemoryEdge; memory: Memory }> {
+    const out: Array<{ edge: MemoryEdge; memory: Memory }> = [];
+    for (const edge of store.listEdgesFor(memoryId)) {
+      if (relation !== undefined && edge.relation !== relation) continue;
+      const otherId = edge.sourceId === memoryId ? edge.targetId : edge.sourceId;
+      const memory = store.getMemory(otherId);
+      if (memory) out.push({ edge, memory });
+    }
+    return out;
+  }
+
+  /** Append-only audit history for one memory (newest first); survives hard deletion. */
+  export function timelineOf(store: SQLiteStore, memoryId: string, limit = 50): TimelineEvent[] {
+    assertLimit(limit);
+    return store.listTimeline(memoryId, limit);
+  }
+
+  /** All live tombstones. */
+  export function tombstonesOf(store: SQLiteStore): Tombstone[] {
+    return store.listTombstones();
+  }
+
+  /** Removes the tombstone for an exact (unnormalized) content value. */
+  export function removeTombstoneOf(store: SQLiteStore, content: string): boolean {
+
+    return store.removeTombstone(contentValueHash(content));
+  }
+
+  export function listTagsOf(store: SQLiteStore): Array<{ name: string; count: number }> {
+    return store.listTags();
+  }
+
+  export function renameTagOf(store: SQLiteStore, from: string, to: string): number {
+
+    const source = from.trim();
+    const target = to.trim();
+    if (!source || !target) throw new TypeError('tag names must not be empty');
+    const renamed = store.renameTag(source, target);
+        return renamed;
+  }
+
+  export function deleteTagOf(store: SQLiteStore, tag: string): number {
+
+    const deleted = store.deleteTag(tag);
+        return deleted;
+  }
+
+  // ---------------------------------------------------------------------- rooms
+
+  /** Creates a room (idempotent). The slug is normalized to lowercase. */
+  export function createRoomOf(store: SQLiteStore, slug: string, title?: string, description?: string | null): Room {
+
+    const normalized = validateRoomSlug(slug);
+    return store.createRoom(normalized, title ?? normalized, description ?? null);
+  }
+
+  export function getRoomOf(store: SQLiteStore, slug: string): Room | null {
+    return store.getRoom(validateRoomSlug(slug));
+  }
+
+  export function listRoomsOf(store: SQLiteStore): Room[] {
+    return store.listRooms();
+  }
+
+  /** Updates room title/description. Returns false when the room is unknown. */
+  export function updateRoomOf(store: SQLiteStore, slug: string, patch: { title?: string; description?: string | null }): boolean {
+
+    return store.updateRoom(validateRoomSlug(slug), patch);
+  }
+
+  /** Deletes a room and its links; the memories themselves are kept. */
+  export function deleteRoomOf(store: SQLiteStore, slug: string): boolean {
+
+    return store.deleteRoom(validateRoomSlug(slug));
+  }
+
+  /** Files an existing memory into an existing room with optional author attribution. */
+  export function addToRoomOf(store: SQLiteStore, slug: string, memoryId: string, author?: string): boolean {
+
+    const normalized = validateRoomSlug(slug);
+    if (!store.getRoom(normalized)) return false;
+    if (!store.getMemory(memoryId)) return false;
+    store.linkMemoryToRoom(normalized, memoryId, author !== undefined ? validateAuthor(author) : null);
+    return true;
+  }
+
+  export function removeFromRoomOf(store: SQLiteStore, slug: string, memoryId: string): boolean {
+
+    const removed = store.unlinkMemoryFromRoom(validateRoomSlug(slug), memoryId);
+        return removed;
+  }
+
+/**
+   * Partial in-place update. Only provided fields change; content changes
+   * are privacy-filtered, tombstone-checked, and re-embedded. Returns the
+   * updated memory, or null when the id is unknown.
+   */
+  export async function updateMemoryOf(deps: UpdateDeps, id: string, input: UpdateInput): Promise<Memory | null> {
+
+const existing = deps.store.getMemory(id, { withEmbedding: true });
+    if (!existing) return null;
+
+    const patch: MemoryPatch = {};
+    const changedFields: string[] = [];
+
+    if (input.content !== undefined) {
+      const validated = validateContent(input.content);
+      const processed = deps.applyPrivacy(validated).text;
+      if (processed !== existing.content) {
+        deps.assertNotTombstoned(processed);
+        patch.content = processed;
+        patch.embedding = await deps.provider.embedText(processed, 'passage');
+        changedFields.push('content');
+      }
+    }
+    if (input.tags !== undefined) {
+      patch.tags = validateTags(input.tags).map((tag) => deps.applyPrivacy(tag).text);
+      changedFields.push('tags');
+    }
+    if (input.metadata !== undefined) {
+      patch.metadata = { ...existing.metadata, ...input.metadata };
+      changedFields.push('metadata');
+    }
+    const typeInput = input.memoryType ?? input.type;
+    if (typeInput !== undefined) {
+      patch.memoryType = resolveMemoryType(typeInput, existing.content);
+      changedFields.push('memoryType');
+    }
+    if (input.importance !== undefined) {
+      patch.importance = validateImportance(input.importance);
+      changedFields.push('importance');
+    }
+    if (input.pinned !== undefined) {
+      patch.pinned = input.pinned === true;
+      changedFields.push('pinned');
+    }
+    if (input.author !== undefined) {
+      patch.author = input.author === null ? null : validateAuthor(input.author);
+      changedFields.push('author');
+    }
+    if (input.authorType !== undefined) {
+      patch.authorType = validateAuthorType(input.authorType, existing.authorType);
+      changedFields.push('authorType');
+    }
+    if (input.source !== undefined) {
+      patch.source = input.source;
+      changedFields.push('source');
+    }
+    if (input.sourceType !== undefined) {
+      patch.sourceType = validateSourceType(input.sourceType, existing.sourceType);
+      changedFields.push('sourceType');
+    }
+    if (input.slug !== undefined) {
+      patch.slug = input.slug;
+      changedFields.push('slug');
+    }
+    if (input.validFrom !== undefined) {
+      patch.validFrom = input.validFrom === null ? null : validateEpochMs(input.validFrom, 'validFrom') ?? null;
+      changedFields.push('validFrom');
+    }
+    if (input.validUntil !== undefined) {
+      patch.validUntil = input.validUntil === null ? null : validateEpochMs(input.validUntil, 'validUntil') ?? null;
+      changedFields.push('validUntil');
+    }
+
+    deps.store.updateMemory(id, patch);
+    if (changedFields.length > 0) {
+      deps.invalidateRecallCache?.();
+      deps.store.appendTimeline(id, 'updated', { fields: changedFields });
+      if (input.pinned !== undefined && input.pinned !== existing.pinned) {
+        deps.store.appendTimeline(id, input.pinned ? 'pinned' : 'unpinned', {});
+      }
+    }
+    return deps.store.getMemory(id);
+  }

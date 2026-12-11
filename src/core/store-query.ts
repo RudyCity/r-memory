@@ -1,0 +1,212 @@
+﻿/**
+ * Query-building helpers for the memories table: scope clauses (room /
+ * tags / type / metadata / time filters), row mapping, and tag loading.
+ * `SQLiteStore` delegates here so every read path shares one scope builder.
+ */
+
+import type { ExportEntry, Memory, MemoryType, QueryResult, SourceType, StoreStats } from './types.js';
+import type { PreparedStatement, SqlParam, SqliteDriver } from '../database/driver.js';
+import { buildFilter, decodeVector } from './store-support.js';
+import { isMemoryType } from './scoring.js';
+import { MEMORY_COLUMNS, type MemoryRow, type StoreTables } from './store-schema.js';
+import type { MemoryScope } from './store.js';
+
+const VALID_SOURCE_TYPES: readonly string[] = ['user', 'url', 'file', 'import', 'derived', 'system', 'unknown'];
+
+/** Re-exported here so store.ts can keep one scope type import site. */
+export type { MemoryScope };
+
+export class QueryStore {
+  private stmts = new Map<string, PreparedStatement>();
+
+  constructor(
+    private db: SqliteDriver,
+    private t: StoreTables,
+    private vecLoaded: () => boolean,
+  ) {}
+
+  private stmt(sql: string): PreparedStatement {
+    let statement = this.stmts.get(sql);
+    if (!statement) {
+      statement = this.db.prepare(sql);
+      this.stmts.set(sql, statement);
+    }
+    return statement;
+  }
+
+    scopeWhere(scope: MemoryScope, alias: string): { clauses: string[]; params: SqlParam[] } {
+    const clauses: string[] = [];
+    const params: SqlParam[] = [];
+
+    if (scope.at !== undefined) {
+      clauses.push(`${alias}created_at <= ?`);
+      params.push(scope.at);
+      clauses.push(`(${alias}deprecated_at IS NULL OR ${alias}deprecated_at > ?)`);
+      params.push(scope.at);
+      // Caller-stated validity interval intersected with the queried instant.
+      clauses.push(`(${alias}valid_from IS NULL OR ${alias}valid_from <= ?)`);
+      params.push(scope.at);
+      clauses.push(`(${alias}valid_until IS NULL OR ${alias}valid_until >= ?)`);
+      params.push(scope.at);
+    } else if (!scope.includeDeprecated) {
+      clauses.push(`${alias}deprecated_at IS NULL`);
+    }
+    if (scope.after !== undefined) {
+      clauses.push(`${alias}created_at >= ?`);
+      params.push(scope.after);
+    }
+    if (scope.before !== undefined) {
+      clauses.push(`${alias}created_at <= ?`);
+      params.push(scope.before);
+    }
+    if (scope.type !== undefined) {
+      clauses.push(`${alias}memory_type = ?`);
+      params.push(scope.type);
+    }
+    if (scope.room !== undefined) {
+      clauses.push(
+        `EXISTS (SELECT 1 FROM ${this.t.roomMemories} rm WHERE rm.memory_id = ${alias}id AND rm.room_slug = ?)`,
+      );
+      params.push(scope.room);
+    }
+    if (scope.tags && scope.tags.length > 0) {
+      clauses.push(
+        `EXISTS (SELECT 1 FROM ${this.t.tags} tg WHERE tg.memory_id = ${alias}id AND tg.tag IN (${scope.tags.map(() => '?').join(', ')}))`,
+      );
+      params.push(...scope.tags);
+    }
+    if (scope.excludeIds && scope.excludeIds.length > 0) {
+      clauses.push(`${alias}id NOT IN (${scope.excludeIds.map(() => '?').join(', ')})`);
+      params.push(...scope.excludeIds);
+    }
+    const filtered = buildFilter(scope.filter, alias);
+    clauses.push(...filtered.clauses);
+    params.push(...filtered.params);
+    return { clauses, params };
+  }
+
+  toMemory(row: MemoryRow, tags: string[]): Memory {
+    return {
+      id: row.id,
+      content: row.content,
+      metadata: JSON.parse(row.metadata) as Record<string, unknown>,
+      tags,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      memoryType: (isMemoryType(row.memory_type) ? row.memory_type : 'fact') as MemoryType,
+      importance: row.importance,
+      pinned: row.pinned === 1,
+      author: row.author,
+      authorType: row.author_type === 'human' ? 'human' : 'agent',
+      source: row.source,
+      sourceType: (VALID_SOURCE_TYPES.includes(row.source_type) ? row.source_type : 'user') as SourceType,
+      slug: row.slug,
+      accessCount: row.access_count,
+      recallCount: row.recall_count,
+      lastAccessedAt: row.last_accessed_at,
+      deprecatedAt: row.deprecated_at,
+      validFrom: row.valid_from,
+      validUntil: row.valid_until,
+    };
+  }
+
+  loadTags(ids: string[]): Map<string, string[]> {
+    const map = new Map<string, string[]>();
+    if (ids.length === 0) return map;
+    const rows = this.stmt(
+      `SELECT memory_id, tag FROM ${this.t.tags} WHERE memory_id IN (${ids.map(() => '?').join(', ')}) ORDER BY tag`,
+    ).all<{ memory_id: string; tag: string }>(...ids);
+    for (const row of rows) {
+      const list = map.get(row.memory_id) ?? [];
+      list.push(row.tag);
+      map.set(row.memory_id, list);
+    }
+    return map;
+  }
+
+  attachTags(rows: MemoryRow[]): Memory[] {
+    const tags = this.loadTags(rows.map((r) => r.id));
+    return rows.map((row) => this.toMemory(row, tags.get(row.id) ?? []));
+  }
+
+  attachTagsTo(results: QueryResult[]): void {
+    const tags = this.loadTags(results.map((r) => r.memory.id));
+    for (const result of results) result.memory.tags = tags.get(result.memory.id) ?? [];
+  }
+
+  exportRows(options: { withEmbeddings?: boolean } = {}): ExportEntry[] {
+    const t = this.t;
+    const embeddingCol = options.withEmbeddings ? ', m.embedding' : '';
+    const rows = this.stmt(
+      `SELECT ${MEMORY_COLUMNS.split(', ').map((c) => `m.${c}`).join(', ')}${embeddingCol} FROM ${t.memories} m WHERE m.deprecated_at IS NULL ORDER BY m.created_at ASC`,
+    ).all<MemoryRow>();
+    const memories = this.attachTags(rows);
+    const roomRows = this.db.prepare(`SELECT memory_id, room_slug FROM ${t.roomMemories} ORDER BY rowid ASC`).all<{ memory_id: string; room_slug: string }>();
+    const firstRoom = new Map<string, string>();
+    for (const row of roomRows) {
+      if (!firstRoom.has(row.memory_id)) firstRoom.set(row.memory_id, row.room_slug);
+    }
+    return memories.map((memory, i) => {
+      const entry: ExportEntry = {
+        id: memory.id,
+        content: memory.content,
+        tags: memory.tags,
+        metadata: memory.metadata,
+        memoryType: memory.memoryType,
+        importance: memory.importance,
+        pinned: memory.pinned,
+        author: memory.author,
+        authorType: memory.authorType,
+        source: memory.source,
+        sourceType: memory.sourceType,
+        slug: memory.slug,
+        room: firstRoom.get(memory.id) ?? null,
+        validFrom: memory.validFrom,
+        validUntil: memory.validUntil,
+        createdAt: memory.createdAt,
+        updatedAt: memory.updatedAt,
+      };
+      if (options.withEmbeddings && rows[i].embedding) {
+        try {
+          entry.embedding = Array.from(decodeVector(rows[i].embedding));
+        } catch {
+          /* omit corrupt vectors from exports */
+        }
+      }
+      return entry;
+    });
+  }
+
+  stats(): StoreStats {
+    const t = this.t;
+    const count = (sql: string): number => (this.stmt(sql).get<{ c: number }>()?.c ?? 0) as number;
+    return {
+      memories: count(`SELECT COUNT(*) AS c FROM ${t.memories} WHERE deprecated_at IS NULL`),
+      deprecated: count(`SELECT COUNT(*) AS c FROM ${t.memories} WHERE deprecated_at IS NOT NULL`),
+      tags: count(`SELECT COUNT(DISTINCT tag) AS c FROM ${t.tags}`),
+      edges: count(`SELECT COUNT(*) AS c FROM ${t.edges}`),
+      rooms: count(`SELECT COUNT(*) AS c FROM ${t.rooms}`),
+      documents: count(`SELECT COUNT(*) AS c FROM ${t.documents}`),
+      chunks: count(`SELECT COUNT(*) AS c FROM ${t.chunks}`),
+      tombstones: count(`SELECT COUNT(*) AS c FROM ${t.tombstones}`),
+      cacheEntries: count(`SELECT COUNT(*) AS c FROM ${t.cache}`),
+      vectorExtensionLoaded: this.vecLoaded(),
+    };
+  }
+
+  /** Integrity snapshot for the dream `verify` phase. */
+  verifyCounts(): { activeMemories: number; vectorRows: number | null; chunkVectorRows: number | null } {
+    const activeScope = this.scopeWhere({}, '');
+    const activeWhere = activeScope.clauses.length > 0 ? `WHERE ${activeScope.clauses.join(' AND ')}` : '';
+    const active = this.stmt(`SELECT COUNT(*) AS c FROM ${this.t.memories} ${activeWhere}`).get<{ c: number }>(...activeScope.params)?.c ?? 0;
+    let vectorRows: number | null = null;
+    let chunkVectorRows: number | null = null;
+    if (this.vecLoaded()) {
+      vectorRows = this.stmt(`SELECT COUNT(*) AS c FROM ${this.t.vec}`).get<{ c: number }>()?.c ?? 0;
+      chunkVectorRows = this.stmt(`SELECT COUNT(*) AS c FROM ${this.t.vecChunks}`).get<{ c: number }>()?.c ?? 0;
+    }
+    return { activeMemories: active, vectorRows, chunkVectorRows };
+  }
+
+}
+

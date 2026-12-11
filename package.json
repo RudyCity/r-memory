@@ -1,7 +1,7 @@
 {
   "name": "r-memory",
-  "version": "2.0.1",
-  "description": "TypeScript library for agent memory using vector SQLite and local/remote embeddings",
+  "version": "3.3.0",
+  "description": "TypeScript long-term memory for AI agents: hybrid vector + full-text recall in one SQLite store, with rooms, a relationship graph, and a document engine",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "type": "module",
@@ -15,6 +15,10 @@
     "build": "tsc",
     "prepare": "tsc",
     "test": "bun test",
+    "test:node": "tsc && node scripts/node-smoke.mjs",
+    "smoke:model": "bun run scripts/model-smoke.ts",
+    "eval:quality": "bun run build && bun run scripts/quality-eval.mjs --force",
+    "bench": "tsc && node scripts/bench.mjs",
     "example": "bun run examples/test-memory.ts",
     "example:document": "bun run examples/test-document.ts",
     "example:advanced": "bun run examples/test-advanced.ts",
@@ -26,7 +30,7 @@
     "vector",
     "sqlite",
     "embeddings",
-    "clip"
+    "siglip"
   ],
   "author": "Rudy H. <hrudy715@gmail.com>",
   "license": "ISC",
@@ -39,6 +43,7 @@
   },
   "devDependencies": {
     "@types/node": "^20.14.9",
+    "better-sqlite3": "^11.1.2",
     "typescript": "^5.5.2"
   },
   "peerDependencies": {

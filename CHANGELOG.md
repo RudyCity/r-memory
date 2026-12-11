@@ -4,6 +4,108 @@ All notable changes to this project will be documented in this file. The format 
 
 ---
 
+## [3.3.0] - 2026-12-11
+
+Remaining-gaps pass over v3.2. Still library-only (no CLI/MCP/HTTP surface), schema v6 migrates in place, full-export bundles move to v4 (v3 still imports).
+
+### Fixed
+* **Capture privacy**: masking now applies at capture time (strict refuses), with redacted kinds recorded; raw secrets no longer sit in the queue.
+* **Stuck extractions**: `extractQueueRun` reaps rows stuck in `extracting` past their lease (`leaseMs`, default 15m) back to pending, or to `failed` at `maxAttempts`.
+* **Skill indexing privacy**: file contents are masked/refused per policy before hashing, chunking, and embedding, with redactions recorded in document metadata.
+* **Cross-instance recall-cache freshness**: cached candidate sets are dropped when the SQLite `data_version` moves (another connection/process committed writes).
+* **Read-only recall/get paths**: access recording and cache reaping no longer attempt writes on read-only connections.
+
+### Added
+* **Unified recall** (`recallUnified`): fused memory + document rankings with `searchType`, shared `offset` pagination, and `pack`/`budgetChars` character-budget packing (also on plain `recall()`).
+* **Bulk verbs**: `forgetByTag`, `forgetCold`, `forgetAll`; `contradictions()` listing with `undoContradiction` and `undoSupersede` (restores the old memory); `feedbackHelpful`/`feedbackUnhelpful`.
+* **Document hierarchy**: `parentId` on ingest/`upsertDocument`, `listDocumentChildren`, `documentBreadcrumbs`, `documentDescendants`, cycle/depth-guarded `moveDocument` (max depth 10), plus `documentSimilar`/`documentDuplicates` over mean chunk vectors.
+* **Batch + safety APIs**: `rememberMany` (upfront validation), `readOnly` open mode with `ReadOnlyError` guards on write verbs, structured error taxonomy (`MemoryError`/`NotFoundError`/`errorCodeOf`).
+* **Full export v4**: tombstones, timeline, capture observations, and the skill registry round-trip through `exportAll`/`importAll`.
+* **Embedding cache bounds**: `maxEntries` oldest-first eviction, `ttlMs` expiry, within-batch and concurrent-call deduplication.
+* **Skill usage/approval**: `recordSkillUsage`, `approveSkill`.
+
+### Evidence
+* CI workflow (`.github/workflows/ci.yml`): strict typecheck + bun tests, Node smoke, build + examples bundle.
+* `scripts/quality-eval.mjs`: planted-paraphrase eval against the real local model — recall@1 37.5%, recall@5 100% (n=16, EN+ID).
+* All four examples executed against real models (multimodal section of `test-memory` skips by design: its fixture image is absent on this machine).
+* Node smoke now asserts the sqlite-vec extension actually loads under Node.
+* `better-sqlite3` is a devDependency: `test:node` passes from a clean `bun install`.
+
+## [3.2.0] - 2026-12-11
+
+Gap-closing pass over v3.1: correctness fixes (CRLF chunk offsets, validity windows, Indonesian polarity), the remaining library surfaces (health, room summaries, capture queue, skill library), and the missing evidence (extractor tests, bench harness, real SigLIP smoke, examples executed, clean-clone Node smoke). Still library-only: no CLI/MCP/HTTP surface.
+
+### Fixed
+* **CRLF chunk offsets**: ingestion normalizes line endings before storing, so `charStart`/`charEnd` always slice back to chunk text (previously offsets were computed on normalized text while raw CRLF text was stored).
+* **Validity windows honored**: point-in-time recall (`at`) now intersects `validFrom`/`validUntil` in addition to creation/deprecation times.
+* **Setext headings** (`===`/`---` underlines) are recognized alongside ATX headings.
+* **Indonesian polarity** in the contradiction detector (negation tokens `tidak`/`bukan`/`jangan`/`belum`/… and antonym pairs), English behavior unchanged.
+* **Broader privacy patterns**: Indonesian secret labels (`kata sandi`, `kunci api`, `token akses`, …), lowercase env-style assignments, and long mixed-case high-entropy tokens (hex digests/UUIDs unaffected).
+* **Graph expansion in recall**: `relatedDepth` (0–3) + `relatedRelation` BFS-expand from top hits at 0.75× score per hop.
+
+### Added
+* **Health**: `doctor()` (per-check ok/warn/error), `verify()` (integrity + vec/FTS drift counts), `repair()` (rebuilds vec0/FTS derivatives from the BLOB source of truth, reaps expired cache, optional `reembedMissing`).
+* **Room summaries**: deterministic type-grouped `roomSummary()` plus `saveRoomSummaryDocument()` into the document engine.
+* **Capture queue**: `capture()` / `captureStatus()` / `extractQueueRun()` with dedupe by content hash, budgeted offline extraction by default (custom extractor supported), and retry/fail attempts. Schema v5 adds `observations`/`skills` tables.
+* **Skill library**: `indexSkillDirectory()` / `listSkills()` / `getSkill()` / `searchSkills()` over `content_type='skill'` documents with SHA-256 version identity; skill chunks never surface in ordinary document search.
+* **Benchmark harness**: `bun run bench` (insert throughput + recall/search latency at 100/1k/10k; measured 3,151 inserts/s and 34.6ms avg fusion recall at 10k with the fake embedder).
+* **Runtime evidence**: real SigLIP smoke (image+text embeddings, 768d finite), PDF/DOCX/XLSX extractor tests with generated fixtures, OpenAI non-2xx tests, consolidate top-k vs reference-scan equivalence on a seeded corpus, `test-memory`/`test-document` examples executed against the real local model, and `better-sqlite3` declared as a devDependency so `test:node` passes from a clean install. `bun.lock` re-synced to `package.json` (stale pre-v2 entries dropped).
+
+## [3.1.0] - 2026-12-11
+
+Improvement pass over the v3 engine: faster recall paths, schema v4, document privacy + heading-aware chunking, deterministic maintenance, and runtime-matrix smoke tests. No breaking API changes (schema migrates in place).
+
+### Added
+* **In-memory recall candidate cache** (LRU 256, TTL 5m): repeated recalls skip embedding and store scans; boosts, strict/minScore filtering, and `explain` replay identically on warm hits. Any mutation invalidates. Config via `recallCache`, counters via `recallCacheStats()`, `clearRecallCache()`.
+* **`explain: true`** on `recall()`/`search()`: per-hit `explain` breakdown (ranks, vector/lexical/hybrid/graph contributions, salience/recency boosts, final score).
+* **Persistent embedding cache**: `embeddingCachePath` config (or `CachedEmbeddingProvider` manually) memoizes embeddings in a SQLite file keyed by provider `identity` (new optional `EmbeddingProvider.identity`, set by all built-in providers).
+* **Heading-aware document chunking**: chunks carry their markdown `heading` and exact `charStart`/`charEnd` offsets into the stored content (`chunkTextDetailed`, `chunkTextParentChildDetailed`, `splitMarkdownSections` exported).
+* **Document privacy**: the privacy policy now applies to extracted document text (and full-bundle document import) before chunking/embedding - masked with `metadata.redacted` recorded, or refused in `strict` mode.
+* **Deterministic `dream` contradict phase**: tag/token overlap + cosine band + polarity difference (negation/antonym) writes `contradicts` edges; no longer reported as skipped.
+* **`recomputeImportance()`**: importance from access signal, idle half-life (30d), and relationship degree; pinned -> 1.0; idempotent.
+* **Aging + lifecycle**: `agingPreview()` / `agingCleanup()` (aged, low-access, unpinned; per-cycle cap default 1%/min1/max50) and `lifecycleCycle()` (aging + TTL prune). `DreamOptions` gained contradict thresholds.
+* **Runtime matrix**: `bun run test:node` (Node + better-sqlite3 smoke over the built package; requires the optional peer installed) and opt-in real-model smoke (`RMEM_REAL_MODEL=1 bun run smoke:model`).
+
+### Changed
+* Schema v3 -> v4 (automatic): denormalized `tags_text` + `memory_type` join the memories FTS index (keyword search now matches content, tags, and type); chunks gain `char_start`/`char_end` and a vec0 chunk index used by `searchDocuments` (exact JS fallback unchanged).
+* Filtered native vector queries over-fetch adaptively (k grows ×3 until enough rows survive scope filters) instead of always scanning `k = total`; results remain exact.
+* `consolidate()` clusters via per-seed top-k vector queries (O(N·k)) instead of a pairwise scan, with the scan retained as a failure fallback.
+## [3.0.0] - 2026-12-11
+
+System rewrite of the engine around a layered core (store / scoring /
+privacy / documents) modeled on a reference long-term-memory architecture.
+Schema v3 migrates existing databases in place.
+
+### Breaking changes
+* Method names: `addMemory` → `remember`, `query` → `recall`, `delete` → `forget`, `getById` → `get`. `addDocument`, `count`, `clear`, `close`, cache methods, and provider names are unchanged.
+* Default recall strategy is now `fusion` (vector ranking weighted ×1.7 fused with the hybrid vector+FTS ranking ×1, Reciprocal Rank Fusion); the old opt-in hybrid is `strategy: 'hybrid'`. Strategies: `fusion | vector | fts5 | hybrid | graph`.
+* `forget` soft-deletes by default (`deprecated_at` stamped, hidden from recall/search/list/`count`, restorable via `restore`); pass `{ hard: true }` to erase. `count()` counts active memories only (`stats()` reports deprecated too).
+* Documents no longer live in the memories table: they are stored in dedicated `documents`/`document_chunks` tables and searched via `searchDocuments()` (parent-child hits carry `parentContent`). `clear()` no longer deletes documents.
+* `decayFactor` now maps onto the recency boost weight (additive, per-type decay) instead of multiplying scores.
+* Verbatim-duplicate `remember` calls without an explicit id return the existing memory id instead of inserting a duplicate row.
+* DB schema v2 → v3 (automatic in-place migration per collection, including legacy document rows).
+
+### Added
+* Typed memory model: `memoryType` with pattern-based inference (fact/procedure/preference/decision/context/note/insight/reference/event), `tags` junction filtering (ANY-match), `importance`, `pinned`, `author`/`authorType`, `source`/`sourceType`, `slug`, `validFrom`/`validUntil`, access/recall counters.
+* Dual-axis ranking: salience boost (importance/access-frequency/pinned) and per-type recency decay, on by default at weight 0.1, overridable per call or at construction.
+* Rooms with author attribution (`createRoom`, `remember({ room, author })`, room-scoped recall/list).
+* Relationship graph: typed `memory_edges`, cosine auto-linking on write (`similar_to` ≥ 0.80, `possible_duplicate` ≥ 0.92), `link`/`edgesFor`/`neighbors`, `supersede`.
+* Lifecycle: soft forget/restore/deprecate, append-only `timeline` audit (survives hard deletion), hashed tombstones for values forgotten as wrong (refused on every write path until removed).
+* Privacy filter: secret detection/masking before embedding and storage (`mask` default, `strict` refuses with `SecretDetectedError`, `off` passes through).
+* Partial `update`, `pin`/`setImportance`, `list` with ordering/pagination, `stats`.
+* Maintenance: `dream()` pipeline (lint → backlinks → dedup → contradict → orphans → compact → verify), `orphans()`, `prune()` with TTL + dry run. Expired semantic-cache rows are now reaped.
+* Portability: `exportJSONL`/`importJSONL` (duplicate/tombstone/secret skips counted) and full structural `exportAll`/`importAll` (memories, rooms, edges, documents; vectors rebuilt on import).
+* Point-in-time recall (`at`/`after`/`before`) over creation and deprecation timestamps.
+
+### Fixed
+* FTS5 external-content indexes are rebuilt during migration over populated legacy tables; previously, trigger deletes for never-indexed legacy rows surfaced as a malformed-database error.
+* Reopening a collection with a different embedding width than its existing vector table now fails with a clear error instead of obscure insert failures.
+* SigLIP provider validates output vectors for finiteness like the other providers.
+
+### Removed
+* `src/database/sqlite.ts` god-store, the `src/index.ts` god-facade, `src/types.ts` monolith, and `src/utils/document.ts` (replaced by `src/core/{store,engine,types,documents,scoring,privacy}.ts`); documents-as-memories with zero-vector parent rows.
+* Old method names listed above; examples and tests migrated to the new verbs.
+
 ## [2.0.1] - 2026-12-11
 
 ### Added
@@ -33,7 +135,7 @@ preserved; the behavioural changes below are intentional fixes.
 
 * The SQLite driver boundary is fully typed: statements return rows through generics instead of erased types and assertion casts, and the local embedding providers declare the exact transformers.js surface they use.
 * `RMemory.consolidate()` now loads all candidate embeddings once and clusters via pairwise cosine distances in memory, instead of one vector scan plus one row fetch per memory (~1580ms → ~180ms at 600 memories); supported by a new optional `DatabaseAdapter.getAllWithEmbeddings(filter?)`.
-* Local provider defaults changed: `LocalTextEmbeddingProvider` now defaults to Google's `embeddinggemma-300m` (ONNX port `onnx-community/embeddinggemma-300m-ONNX`, 768 dimensions) with `dtype: 'q4'` — measured on a Ryzen 7 6800H at ~315-380MB RAM and ~40ms per single text on CPU (batch ~31ms/text), a quality step up from the previous e5-small default. `LocalCLIPEmbeddingProvider` now defaults to `Xenova/clip-vit-base-patch16` with `dtype: 'fp32'` retained (512 dimensions; measured on a Ryzen 7 6800H CPU: ~1.16GB RAM, text ~9ms, image ~99ms. Alternatives measured: q8 ~362MB RAM but text-embedding fidelity vs fp32 drops to mean cosine 0.74 — too lossy to default; fp16 is lossless but slowest on CPU (text ~48ms, image ~159ms, RAM spikes to ~1.05GB after inference); q4 is not published for this model upstream). Local providers accept a `dimensions` config override so other models (e.g. e5-small at 384) remain selectable; collections are dimension-bound, so the previous 384-dimension text default is not interchangeable with the new 768-dimension one.
+* Local provider defaults changed: `LocalTextEmbeddingProvider` now defaults to Google's `embeddinggemma-300m` (ONNX port `onnx-community/embeddinggemma-300m-ONNX`, 768 dimensions) with `dtype: 'q4'` — measured on a Ryzen 7 6800H at ~315-380MB RAM and ~40ms per single text on CPU (batch ~31ms/text), a quality step up from the previous e5-small default. the local image provider is now `LocalSiglipEmbeddingProvider` (`Xenova/siglip-base-patch16-224`, 768 dimensions, Apache-2.0, `dtype: 'fp32'` default), replacing `LocalCLIPEmbeddingProvider` (removed). Measured on a Ryzen 7 6800H CPU at q8: ~451MB RAM and ~83ms joint text+image forward, with much better zero-shot quality than CLIP ViT-B/16; q8 fidelity vs fp32 is mean cosine 0.90, hence the fp32 default. Image collections are dimension-bound: previous 512-dimension CLIP collections are not interchangeable with the new 768-dimension SigLIP ones. Local providers accept a `dimensions` config override so other models (e.g. e5-small at 384) remain selectable; collections are dimension-bound, so the previous 384-dimension text default is not interchangeable with the new 768-dimension one.
 
 ### Performance (1000 rows × 384 dims, Bun + native vec)
 * Insert ×1000: ~4080ms → ~600ms; document ingestion (134 chunks): ~540ms → ~30ms; lexical search unchanged or faster via a two-phase FTS-only ranking.
