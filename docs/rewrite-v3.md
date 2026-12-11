@@ -290,3 +290,31 @@ Structural notes: recall pipeline extracted to `src/core/recall.ts`
 Suite after v3.1: **112 tests pass, 0 fail** (`bun test`, 9 files);
 `tsc --noEmit --noUnusedLocals --noUnusedParameters` clean; examples
 bundle-checked; forbidden-name sweep clean.
+
+## v3.2 gap-closing pass (feat/v3.2-gaps)
+
+| Gap (as listed after v3.1) | Fix | Evidence |
+|---|---|---|
+| Contradict detector English-only | Indonesian negation tokens + antonym pairs in scoring | `tests/improvements-v32.test.ts` incl. end-to-end dream flag |
+| CRLF chunk offset drift | ingest normalizes CRLF before storing/chunking; import-all normalizes + nulls stale offsets | CRLF ingest slice-back test |
+| ATX-only headings | setext `===`/`---` support in `splitMarkdownSections` (line-based parser) | setext + thematic-break tests |
+| Validity interval ignored by `at` recall | scopeWhere intersects validFrom/validUntil for `at` queries | window test (before/during/after) |
+| No graph expansion in recall | `relatedDepth`/`relatedRelation` BFS, 0.75×/hop (double-decay bug found+fixed by test) | deterministic geometry tests, incl. relation filter |
+| Narrow privacy patterns | Indonesian labels, lowercase env assignments, high-entropy tokens (hex/UUID-safe) | `tests/improvements-v32.test.ts` privacy suite |
+| No benchmark | `scripts/bench.mjs` + `bun run bench`: 10k inserts 3,151/s, fusion recall avg 34.6ms@p95 36.3ms, vector 30.4ms, search 0.42ms (fake embedder) | bench output in session |
+| SigLIP path untested | model-smoke extended (PNG fixture gen): real q8 image+text embeds 768d finite, cosine printed | `RMEM_REAL_MODEL=1 bun run smoke:model` PASS |
+| PDF/DOCX/XLSX untested | generated fixtures (hand-built PDF xref, stored-zip DOCX w/ CRC32, XLSX via lib) + end-to-end ingest | `tests/extractors.test.ts` |
+| OpenAI non-2xx untested | 429 + malformed-payload tests | `tests/providers.test.ts` |
+| Consolidate equivalence unproven | seeded-corpus reference-scan implementation compared merge-for-merge | `tests/consolidate-equivalence.test.ts` |
+| Examples never executed | `test-memory` + `test-document` run in temp dirs against real embeddinggemma (multimodal section skipped by design: fixture image absent) | example output in session |
+| `test:node` fails on clean clone | `better-sqlite3` added as devDependency; manual copies removed, `bun install` restores, `test:node` PASS from declared deps; bun.lock re-synced | session output |
+| No doctor/verify/repair | `store-health.ts`: doctor checks, verify drift counts, repair rebuilds vec0/FTS + optional reembed | `tests/health-capture-skills.test.ts` (drift injected via raw SQL, repair restores) |
+| No room summary | deterministic `roomSummary` + `saveRoomSummaryDocument` | tests |
+| No capture queue | schema v5 `observations`; capture/dedupe/status/extract with retries, custom extractor support | tests |
+| No skill library | schema v5 `skills` registry + `content_type='skill'` documents; isolated from ordinary doc search in both native and fallback paths | tests |
+
+Suite after v3.2: **143 tests pass, 0 fail** (`bun test`, 13 files);
+strict tsc clean; Node smoke PASS; real-model smokes PASS (text +
+SigLIP); bench executed; examples executed; largest src file 996 lines
+(`store.ts`, within the repo's 1000-line rule); forbidden-name sweep
+clean; no CLI/MCP/HTTP surface added (library-only constraint kept).

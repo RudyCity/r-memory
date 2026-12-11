@@ -4,6 +4,26 @@ All notable changes to this project will be documented in this file. The format 
 
 ---
 
+## [3.2.0] - 2026-12-11
+
+Gap-closing pass over v3.1: correctness fixes (CRLF chunk offsets, validity windows, Indonesian polarity), the remaining library surfaces (health, room summaries, capture queue, skill library), and the missing evidence (extractor tests, bench harness, real SigLIP smoke, examples executed, clean-clone Node smoke). Still library-only: no CLI/MCP/HTTP surface.
+
+### Fixed
+* **CRLF chunk offsets**: ingestion normalizes line endings before storing, so `charStart`/`charEnd` always slice back to chunk text (previously offsets were computed on normalized text while raw CRLF text was stored).
+* **Validity windows honored**: point-in-time recall (`at`) now intersects `validFrom`/`validUntil` in addition to creation/deprecation times.
+* **Setext headings** (`===`/`---` underlines) are recognized alongside ATX headings.
+* **Indonesian polarity** in the contradiction detector (negation tokens `tidak`/`bukan`/`jangan`/`belum`/… and antonym pairs), English behavior unchanged.
+* **Broader privacy patterns**: Indonesian secret labels (`kata sandi`, `kunci api`, `token akses`, …), lowercase env-style assignments, and long mixed-case high-entropy tokens (hex digests/UUIDs unaffected).
+* **Graph expansion in recall**: `relatedDepth` (0–3) + `relatedRelation` BFS-expand from top hits at 0.75× score per hop.
+
+### Added
+* **Health**: `doctor()` (per-check ok/warn/error), `verify()` (integrity + vec/FTS drift counts), `repair()` (rebuilds vec0/FTS derivatives from the BLOB source of truth, reaps expired cache, optional `reembedMissing`).
+* **Room summaries**: deterministic type-grouped `roomSummary()` plus `saveRoomSummaryDocument()` into the document engine.
+* **Capture queue**: `capture()` / `captureStatus()` / `extractQueueRun()` with dedupe by content hash, budgeted offline extraction by default (custom extractor supported), and retry/fail attempts. Schema v5 adds `observations`/`skills` tables.
+* **Skill library**: `indexSkillDirectory()` / `listSkills()` / `getSkill()` / `searchSkills()` over `content_type='skill'` documents with SHA-256 version identity; skill chunks never surface in ordinary document search.
+* **Benchmark harness**: `bun run bench` (insert throughput + recall/search latency at 100/1k/10k; measured 3,151 inserts/s and 34.6ms avg fusion recall at 10k with the fake embedder).
+* **Runtime evidence**: real SigLIP smoke (image+text embeddings, 768d finite), PDF/DOCX/XLSX extractor tests with generated fixtures, OpenAI non-2xx tests, consolidate top-k vs reference-scan equivalence on a seeded corpus, `test-memory`/`test-document` examples executed against the real local model, and `better-sqlite3` declared as a devDependency so `test:node` passes from a clean install. `bun.lock` re-synced to `package.json` (stale pre-v2 entries dropped).
+
 ## [3.1.0] - 2026-12-11
 
 Improvement pass over the v3 engine: faster recall paths, schema v4, document privacy + heading-aware chunking, deterministic maintenance, and runtime-matrix smoke tests. No breaking API changes (schema migrates in place).

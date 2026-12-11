@@ -111,6 +111,9 @@ findable as keywords too.
 | `listTags()` / `renameTag(a, b)` / `deleteTag(tag)` | Tag administration. |
 | `clear()` / `close()` | Clear memories+vectors+tags+edges+room links+cache (rooms, documents, timeline, and tombstones are kept); idempotent close. |
 | `recallCacheStats()` / `clearRecallCache()` | Inspect/drop the in-memory recall candidate cache. |
+| `doctor()` / `verify()` / `repair(options?)` | Health report (schema, index sync, FTS, integrity, cache), strict verification, and derivative-index rebuild (+ optional `reembedMissing`). |
+| `roomSummary(slug)` / `saveRoomSummaryDocument(slug)` | Deterministic type-grouped room digest; optionally stored as a searchable document. |
+| `capture(input)` / `captureStatus()` / `extractQueueRun(options?)` | Queue raw conversation turns, then extract them into memories later (offline sentence splitting by default, or a custom extractor) under a budget with retries. |
 
 ### Memory fields
 
@@ -140,6 +143,13 @@ memory.roomMemories('engineering');
 `remember({ room })` creates the room on first use. Room slugs are
 normalized to lowercase (`a-z0-9`, dot, underscore, hyphen; ≤64 chars).
 
+`roomSummary(slug)` builds a deterministic digest (counts, top tags,
+authors, and memories grouped by type — no LLM), and
+`saveRoomSummaryDocument(slug)` stores that digest as a searchable
+document. Recall can also widen its results along the relationship graph:
+`recall({ relatedDepth: 1..3, relatedRelation? })` BFS-expands from the top
+hits, with expanded hits scored at 0.75× their parent per hop.
+
 ## Documents
 
 Documents live in their own tables, separate from memory recall:
@@ -165,15 +175,49 @@ child chunks but returns the parent chunk's full text as context.
 `getDocument(id)`, `listDocuments()`, and `deleteDocument(id)` manage the
 corpus. Note: `clear()` does not delete documents — delete them explicitly.
 
-Chunking is heading-aware: markdown sections (`#`/`##`…) keep their heading
-on every chunk (`chunk.heading`), and every chunk records exact
-`charStart`/`charEnd` offsets into the stored document content, so
-`document.content.slice(chunk.charStart, chunk.charEnd) === chunk.content`.
+Chunking is heading-aware: markdown sections (ATX `#`/`##`… and setext
+`===`/`---` underlines) keep their heading on every chunk
+(`chunk.heading`), and every chunk records exact `charStart`/`charEnd`
+offsets into the stored document content, so
+`document.content.slice(chunk.charStart, chunk.charEnd) === chunk.content`
+(line endings are normalized to `\n` at ingest so offsets always match the
+stored text).
 The privacy policy applies to documents exactly as to memories: secrets in
 the extracted text are masked before chunking/embedding (recorded as
 `metadata.redacted` on the document), or refuse the document in `strict`
 mode. Semantic chunk search uses a vec0 chunk index when available, with
 the exact JS cosine fallback otherwise.
+
+## Skill library
+
+Index a skill directory (text files such as `SKILL.md`) so agents can find
+skill instructions semantically. Skill files are stored as documents with
+`content_type='skill'` — they are searchable via `searchSkills()` and
+never surface in ordinary `searchDocuments()` (or vice versa). The skill's
+identity is a SHA-256 over every indexed file's path, length, and content;
+re-indexing replaces the previous files.
+
+```ts
+await memory.indexSkillDirectory('./skills/harbor-deploy');
+memory.listSkills();
+memory.getSkill('harbor-deploy');
+await memory.searchSkills('deploy rollback procedure');
+```
+
+## Capture queue
+
+Queue raw conversation turns with no embedding and no LLM call, then turn
+them into memories later under a budget:
+
+```ts
+memory.capture({ sessionId: 'chat-1', role: 'user', content: '...' });
+memory.captureStatus();
+await memory.extractQueueRun({ budget: 10 }); // offline extraction by default
+```
+
+Extraction goes through `remember()`, so privacy masking, tombstones, and
+dedup apply. Pass a custom `extractor` for LLM-backed fact extraction;
+failures retry until `maxAttempts`.
 
 ## Maintenance
 
@@ -241,8 +285,10 @@ const memory = new RMemory({
 ## Privacy
 
 Secrets are masked **before** embedding and storage — known token shapes
-(private keys, AWS/GitHub/OpenAI keys, JWTs, bearer tokens) and generic
-`key = value` assignments become `[REDACTED:<kind>]`, with the kinds recorded
+(private keys, AWS/GitHub/OpenAI keys, JWTs, bearer tokens), generic
+`key = value` assignments (including Indonesian labels such as
+`kata sandi`/`kunci api` and lowercase env names), and long mixed-case
+high-entropy tokens become `[REDACTED:<kind>]`, with the kinds recorded
 in `metadata.redacted` and a timeline event. Modes via
 `privacy: 'mask' | 'strict' | 'off'` (default `mask`): `strict` refuses the
 write with `SecretDetectedError`; `off` stores text verbatim.
@@ -257,12 +303,14 @@ of the same normalized value is refused with `RejectedValueError` until
   `memories`) get their own prefixed tables inside it.
 - WAL mode with `synchronous = NORMAL`: commits are atomic without an
   fsync per transaction.
-- Schema v4 migrates v3 (and earlier) databases in place on open: a
-  denormalized `tags_text` column joins the FTS index (content + tags +
-  type become keyword-searchable), chunks gain char offsets and a vec0
-  chunk index, typed columns/tags/types are backfilled from metadata, and
-  legacy document-as-memory rows are moved into the document tables. No
-  data loss by design.
+- Schema v5 migrates earlier databases in place on open: a denormalized
+  `tags_text` column joins the FTS index (content + tags + type become
+  keyword-searchable), chunks gain char offsets and a vec0 chunk index,
+  typed columns/tags/types are backfilled from metadata, legacy
+  document-as-memory rows are moved into the document tables, and the
+  capture-queue/skill-registry tables are added. No data loss by design.
+  Point-in-time recall (`at`) also intersects each memory's
+  `validFrom`/`validUntil` interval.
 - Vector tables are a rebuildable index over the embedding BLOBs; the BLOBs
   are the source of truth, so fallback↔native mode switches lose nothing.
 
@@ -270,9 +318,10 @@ of the same normalized value is refused with `RejectedValueError` until
 
 ```bash
 bun run build           # tsc → dist/
-bun test                # 112 tests (bun:test, no model downloads)
-bun run test:node       # Node + better-sqlite3 smoke over dist/ (peer must be installed)
-RMEM_REAL_MODEL=1 bun run smoke:model   # opt-in real local model round-trip
+bun test                # 143 tests (bun:test, no model downloads)
+bun run test:node       # Node + better-sqlite3 smoke over dist/
+bun run bench           # latency/throughput harness (fake embedder, counts 100,1000,10000)
+RMEM_REAL_MODEL=1 bun run smoke:model   # opt-in real local model round-trips (text + SigLIP)
 bun run example         # text + multimodal demo (downloads models on first run)
 bun run example:document
 bun run example:advanced
