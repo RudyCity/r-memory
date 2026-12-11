@@ -201,6 +201,31 @@ tree with `listDocumentChildren()`, `documentBreadcrumbs()`, and
 `documentDescendants()`. `documentSimilar(target)` and
 `documentDuplicates()` compare mean chunk vectors.
 
+## Surfaces (CLI / MCP / HTTP)
+
+The library ships three thin wrappers over the same engine — the library
+remains the basis; every surface just decodes args and delegates:
+
+```bash
+# CLI (config via --db/--collection/--provider or RMEM_DB/RMEM_COLLECTION/RMEM_PROVIDER)
+r-memory remember "Deploy v2.1 to staging at 3pm" --tags deploy
+r-memory recall "when do we deploy?" --json
+r-memory doc search "rollback procedure"
+r-memory doctor
+
+# MCP (stdio, for Claude Code / Cursor / any MCP client)
+{ "mcpServers": { "r-memory": { "command": "r-memory-mcp" } } }
+
+# HTTP (localhost-first; set RMEM_AUTH_TOKEN to require a bearer token)
+r-memory-serve --port 8767
+curl -X POST localhost:8767/recall -d '{"query":"deploy"}' -H 'content-type: application/json'
+```
+
+MCP read tools wrap stored text in `<r-memory-stored-data>` fences (disable
+with `RMEM_MCP_FENCE=0`); `RMEM_MCP_READONLY=1` refuses write tools.
+Providers: `local` (default), `siglip`, `openai` (env `OPENAI_*`), and
+`fake` (deterministic hash embedder for tests/scripts, no downloads).
+
 ## Skill library
 
 Index a skill directory (text files such as `SKILL.md`) so agents can find
@@ -340,7 +365,7 @@ of the same normalized value is refused with `RejectedValueError` until
 
 ```bash
 bun run build           # tsc → dist/
-bun test                # 163 tests (bun:test, no model downloads)
+bun test                # 171 tests (bun:test, no model downloads)
 bun run test:node       # Node + better-sqlite3 smoke over dist/
 bun run bench           # latency/throughput harness (fake embedder, counts 100,1000,10000)
 bun run eval:quality    # paraphrase recall@1/@5 with the real local model (16 planted pairs)

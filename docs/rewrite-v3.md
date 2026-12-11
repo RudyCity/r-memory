@@ -344,3 +344,30 @@ strict tsc clean; Node smoke PASS with vec assertion; largest src file
 998 lines (`engine.ts` — hierarchy/bulk/update/write blocks extracted to
 `engine-documents.ts`/`maintenance.ts`/`store-write.ts` to stay under the
 repo limit); forbidden-name sweep clean.
+
+## v3.4 parity surfaces (feat/v3.4-surfaces)
+
+The library-only constraint from v3.2/v3.3 scoped out CLI/MCP/HTTP. Under
+the later "develop until equal" directive, the three surfaces were added
+as thin delegating wrappers (library remains the basis; engines unchanged):
+
+| Surface | Entry | Notes |
+|---|---|---|
+| CLI | `r-memory` (`src/cli.ts`) | hand-rolled arg parsing, `--json`, providers local/siglip/openai/fake via `--provider`/env |
+| MCP | `r-memory-mcp` (`src/mcp.ts`) | stdio JSON-RPC 2.0, 14 tools, stored-data fencing, read-only mode; protocol errors vs tool `isError` split |
+| HTTP | `r-memory-serve` (`src/server.ts`) | node:http, 10 routes, optional bearer auth, 10MB body cap |
+
+Evidence: `tests/surfaces.test.ts` (CLI subprocess round-trip with fake
+provider; MCP initialize/list/call/fence/read-only/protocol errors; HTTP
+auth + recall/forget/stats over real fetch). Node smoke extended with CLI
+bin checks under plain Node.
+
+Scale note (extended bench harness, 384d fake embedder, commit `f14dca7`
+landed on this branch by a parallel scaling workstream): at 100k memories
+fusion recall averaged ~400ms and `rememberMany(1000)` took ~281s, driven
+by the per-write auto-link vector scan over the brute-force vec0 index.
+ANN indexing and pagination work is tracked separately on
+`feat/scaling-pagination-indexes`; not duplicated here.
+
+Suite after v3.4 surfaces (at time of writing): **171 tests pass, 0 fail**;
+strict tsc clean; Node smoke PASS including CLI bin checks.
