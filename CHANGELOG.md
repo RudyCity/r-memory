@@ -17,9 +17,9 @@ WS3–WS7 completion pass on top of the scaling work (see `docs/scaling.md` for 
 ### Fixed
 * Fresh-database opens no longer fail in pre-v9 migration steps (`no such column: entities`): v9 columns are guaranteed before `migrateToV3` runs.
 
-## [Unreleased]
+## [3.9.0] - 2026-12-12
 
-Distribution + resilience pass: Docker image, signed releases, installers, viewer/onboard/connect/upgrade, embed fallback, server scheduler, and remaining engine specifics (ANN quantization options, code chunking, structured content, consolidation controls, timeline hash chain).
+Distribution + resilience pass: Docker image, signed releases, installers, viewer/onboard/connect/upgrade, embed fallback, server scheduler, and remaining engine specifics (ANN quantization options, code chunking, structured content, consolidation controls, timeline hash chain). Includes the WS3-WS7 completion work merged ahead of this release (recall deadlines, capture concurrency/backpressure, streaming edge iteration, store size stats).
 
 ### Added
 * **Embed fallback**: `FallbackEmbeddingProvider` degrades to a deterministic hash embedder (or a supplied provider) when the primary model fails; engine config `embeddingFallback`, surfaces honor `RMEM_EMBED_FALLBACK=hash`.
