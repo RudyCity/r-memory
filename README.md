@@ -79,6 +79,18 @@ recency boosts default to weight 0.1 each; override per call with
 and maps onto the recency weight. Every hit carries `score` (ranking),
 `distance` (cosine distance, or BM25 for pure lexical hits), and
 `similarity` (raw vector cosine when the vector leg produced the hit).
+Pass `explain: true` to attach a per-stage breakdown (`explain` field:
+ranks, per-leg contributions, salience/recency boosts, final score).
+
+Repeated recalls are served from an in-memory candidate cache (LRU, 256
+sets, 5-minute TTL by default; boosts/filters re-apply on every read, and
+any mutation invalidates it). Configure with
+`recallCache: { enabled, maxEntries, ttlMs }`, inspect with
+`recallCacheStats()`, drop with `clearRecallCache()`.
+
+Keyword search (`search()` and the lexical legs of recall) matches against
+content **plus tags plus memory type**, so tag words and type names are
+findable as keywords too.
 
 ## Core API
 
@@ -98,6 +110,7 @@ and maps onto the recency weight. Every hit carries `score` (ranking),
 | `tombstones()` / `removeTombstone(content)` | Inspect/remove rejected-value tombstones. |
 | `listTags()` / `renameTag(a, b)` / `deleteTag(tag)` | Tag administration. |
 | `clear()` / `close()` | Clear memories+vectors+tags+edges+room links+cache (rooms, documents, timeline, and tombstones are kept); idempotent close. |
+| `recallCacheStats()` / `clearRecallCache()` | Inspect/drop the in-memory recall candidate cache. |
 
 ### Memory fields
 
@@ -152,14 +165,27 @@ child chunks but returns the parent chunk's full text as context.
 `getDocument(id)`, `listDocuments()`, and `deleteDocument(id)` manage the
 corpus. Note: `clear()` does not delete documents — delete them explicitly.
 
+Chunking is heading-aware: markdown sections (`#`/`##`…) keep their heading
+on every chunk (`chunk.heading`), and every chunk records exact
+`charStart`/`charEnd` offsets into the stored document content, so
+`document.content.slice(chunk.charStart, chunk.charEnd) === chunk.content`.
+The privacy policy applies to documents exactly as to memories: secrets in
+the extracted text are masked before chunking/embedding (recorded as
+`metadata.redacted` on the document), or refuse the document in `strict`
+mode. Semantic chunk search uses a vec0 chunk index when available, with
+the exact JS cosine fallback otherwise.
+
 ## Maintenance
 
 | Method | What it does |
 |---|---|
 | `consolidate(summarizer, options?)` | Cluster near-duplicate memories and merge each cluster through your summarizer (stored before sources are deleted; failures keep sources and report via `onError`). Returns `{ clustersMerged, memoriesRemoved, memoriesAdded }`. |
-| `dream()` | Maintenance pipeline: `lint → backlinks → dedup → contradict → orphans → compact → verify`. Phase failures are recorded, never abort the run. The `contradict` phase is reported `skipped` (it needs a judgment call this engine deliberately does not fake). |
+| `dream()` | Maintenance pipeline: `lint → backlinks → dedup → contradict → orphans → compact → verify`. Phase failures are recorded, never abort the run. The `contradict` phase is deterministic (tag/token overlap + cosine band + polarity difference) and writes `contradicts` edges. |
 | `orphans(options?)` | Edgeless, unpinned, low-importance memories (default threshold 0.15) with a 0–1 orphan score. |
 | `prune(options?)` | Hard-deletes soft-deleted memories past the TTL (default 30 days); supports `dryRun`. |
+| `recomputeImportance()` | Recomputes every active memory's importance from access signal, idle time (30-day half-life), and relationship degree. Pinned memories go to 1.0. Idempotent. |
+| `agingPreview(options?)` / `agingCleanup(options?)` | Aged (default ≥90d), rarely-accessed (signal ≤3), unpinned memories, soft-deprecated under a per-cycle cap (default 1% of active, min 1, max 50), oldest first. |
+| `lifecycleCycle(options?)` | Aging deprecation plus TTL pruning of deprecated memories (default 30d) in one call. |
 
 Auto-linking runs on every `remember`: the top-20 neighbours get a
 `similar_to` edge at cosine ≥ 0.80 and a `possible_duplicate` edge at
@@ -196,7 +222,21 @@ error. Pass `dimensions` (and `modelName`) to the local providers to use
 other models (e.g. e5-small at 384).
 
 A custom provider only needs the `EmbeddingProvider` interface:
-`dimensions`, `embedText`, `embedTexts`, `embedImage`.
+`dimensions`, `embedText`, `embedTexts`, `embedImage` (plus an optional
+`identity` naming the embedding space).
+
+**Persistent embedding cache.** Set `embeddingCachePath` in the engine
+config to memoize embeddings in a standalone SQLite file across processes:
+
+```ts
+const memory = new RMemory({
+  dbPath: 'agent.db',
+  embeddingProvider: new LocalTextEmbeddingProvider(),
+  embeddingCachePath: 'embed-cache.db', // texts embedded once, ever
+});
+```
+
+`CachedEmbeddingProvider` can also wrap any provider manually.
 
 ## Privacy
 
@@ -217,10 +257,12 @@ of the same normalized value is refused with `RejectedValueError` until
   `memories`) get their own prefixed tables inside it.
 - WAL mode with `synchronous = NORMAL`: commits are atomic without an
   fsync per transaction.
-- Schema v3 migrates v2 (and pre-v2) databases in place on open: typed
-  columns are added, tags/types backfilled from metadata, legacy
-  document-as-memory rows moved into the document tables, and the FTS index
-  rebuilt over existing rows. No data loss by design.
+- Schema v4 migrates v3 (and earlier) databases in place on open: a
+  denormalized `tags_text` column joins the FTS index (content + tags +
+  type become keyword-searchable), chunks gain char offsets and a vec0
+  chunk index, typed columns/tags/types are backfilled from metadata, and
+  legacy document-as-memory rows are moved into the document tables. No
+  data loss by design.
 - Vector tables are a rebuildable index over the embedding BLOBs; the BLOBs
   are the source of truth, so fallback↔native mode switches lose nothing.
 
@@ -228,7 +270,9 @@ of the same normalized value is refused with `RejectedValueError` until
 
 ```bash
 bun run build           # tsc → dist/
-bun test                # 85 tests (bun:test, no model downloads)
+bun test                # 112 tests (bun:test, no model downloads)
+bun run test:node       # Node + better-sqlite3 smoke over dist/ (peer must be installed)
+RMEM_REAL_MODEL=1 bun run smoke:model   # opt-in real local model round-trip
 bun run example         # text + multimodal demo (downloads models on first run)
 bun run example:document
 bun run example:advanced

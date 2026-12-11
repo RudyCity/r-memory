@@ -263,3 +263,30 @@ Parity re-verified after the split (85/85).
 Rollback path unused: all hard-fail targets pass, so the branch
 `rewrite/v3` is the deliverable; bundle backup remains at the temp path
 recorded in Phase 3.
+
+## v3.1 improvements (feat/v3-improvements, library only - no CLI/MCP)
+
+Follow-up pass over the v3.0.0 commit (`2ce654b`), same gate discipline:
+baseline at branch start was 85/85 tests, tsc clean (strict flags).
+
+| Item | Change | Evidence |
+|---|---|---|
+| Document privacy | `ingestDocument` + full-bundle import apply mask/strict/off to extracted text before chunking; `metadata.redacted` recorded | `tests/documents-v4.test.ts` (mask + strict refuse, nothing stored) |
+| Recall cache | `RecallCache` (LRU 256, TTL 300s) caches raw vector+lexical candidate sets; boosts/strict/minScore/explain replay per read; invalidated on mutations (remember/update/forget/restore/deprecate/supersede/link/tags/rooms/consolidate/prune/dream/import/clear) | `tests/recall.test.ts` (embed-call counting, invalidation, access accounting) |
+| Explain | `explain: true` attaches per-stage contributions that sum to the final score (asserted in tests for fusion and fts5 search) | `tests/recall.test.ts` |
+| Schema v4 | `tags_text` denormalized column + 3-column memories FTS (content+tags+type keyword-searchable, kept in sync on upsert/update/tag rename/delete); chunk `char_start/char_end`; vec0 chunk index (`vec_chunks_*`) with BLOB source of truth | `tests/documents-v4.test.ts` (FTS tag/type, rename sync, native==fallback chunk distances, delete sync) + v2/v3 migration tests still green |
+| Heading-aware chunking | `splitMarkdownSections`/`chunkTextDetailed`/`chunkTextParentChildDetailed`: ATX sections, per-chunk heading, exact source offsets (slice-back asserted) | `tests/documents-v4.test.ts` |
+| Chunk vec search | `searchDocuments` vector leg via `queryChunksVector` (vec0 MATCH when loaded, exact JS cosine fallback) | dist equality test above |
+| Adaptive filtered vector query | native `queryVector` over-fetches k (×3 growth) until `limit` rows survive scope filters or index exhausted; exact results | existing beyond-top-k test green |
+| Consolidate top-k | per-seed vector query O(N·k) replaces pairwise O(N²) scan (scan kept as failure fallback); cluster semantics preserved (pairs merge, singletons stay, `maxNeighbors=1` disables, failure keeps sources) | `tests/engine.test.ts` consolidate suite green |
+| Dream contradict | deterministic detector (tag Jaccard ≥0.4, token Jaccard ≥0.2, cosine in [0.5, 0.99), polarity diff via negation/antonyms) writes `contradicts` edges both ways; phase status `ok` | `tests/maintenance-v31.test.ts` |
+| Importance/aging/lifecycle | `recomputeImportance` (pinned→1; access/recency-half-life/degree blend; idempotent), `agingPreview/Cleanup` (≥90d, signal ≤3, unpinned, cap 1%/min1/max50 oldest-first), `lifecycleCycle` (+TTL prune) | `tests/maintenance-v31.test.ts` |
+| Persistent embedding cache | `CachedEmbeddingProvider` (SQLite memo keyed by provider identity; `EmbeddingProvider.identity` added to all built-in providers) + `embeddingCachePath` engine config | `tests/recall.test.ts` (cross-instance reuse, engine reopen) |
+| Runtime matrix | `test:node` Node+better-sqlite3 smoke over `dist/` (11 checks PASS under Node v24); real-model smoke gated behind `RMEM_REAL_MODEL=1` (skips cleanly by default) | command output in session |
+
+Structural notes: recall pipeline extracted to `src/core/recall.ts`
+(+`recall-cache.ts`), validators to `src/core/validate.ts`; `engine.ts`
+960 -> ~737 lines at extraction, all src files remain ≤1000 lines.
+Suite after v3.1: **112 tests pass, 0 fail** (`bun test`, 9 files);
+`tsc --noEmit --noUnusedLocals --noUnusedParameters` clean; examples
+bundle-checked; forbidden-name sweep clean.

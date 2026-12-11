@@ -4,6 +4,25 @@ All notable changes to this project will be documented in this file. The format 
 
 ---
 
+## [3.1.0] - 2026-12-11
+
+Improvement pass over the v3 engine: faster recall paths, schema v4, document privacy + heading-aware chunking, deterministic maintenance, and runtime-matrix smoke tests. No breaking API changes (schema migrates in place).
+
+### Added
+* **In-memory recall candidate cache** (LRU 256, TTL 5m): repeated recalls skip embedding and store scans; boosts, strict/minScore filtering, and `explain` replay identically on warm hits. Any mutation invalidates. Config via `recallCache`, counters via `recallCacheStats()`, `clearRecallCache()`.
+* **`explain: true`** on `recall()`/`search()`: per-hit `explain` breakdown (ranks, vector/lexical/hybrid/graph contributions, salience/recency boosts, final score).
+* **Persistent embedding cache**: `embeddingCachePath` config (or `CachedEmbeddingProvider` manually) memoizes embeddings in a SQLite file keyed by provider `identity` (new optional `EmbeddingProvider.identity`, set by all built-in providers).
+* **Heading-aware document chunking**: chunks carry their markdown `heading` and exact `charStart`/`charEnd` offsets into the stored content (`chunkTextDetailed`, `chunkTextParentChildDetailed`, `splitMarkdownSections` exported).
+* **Document privacy**: the privacy policy now applies to extracted document text (and full-bundle document import) before chunking/embedding - masked with `metadata.redacted` recorded, or refused in `strict` mode.
+* **Deterministic `dream` contradict phase**: tag/token overlap + cosine band + polarity difference (negation/antonym) writes `contradicts` edges; no longer reported as skipped.
+* **`recomputeImportance()`**: importance from access signal, idle half-life (30d), and relationship degree; pinned -> 1.0; idempotent.
+* **Aging + lifecycle**: `agingPreview()` / `agingCleanup()` (aged, low-access, unpinned; per-cycle cap default 1%/min1/max50) and `lifecycleCycle()` (aging + TTL prune). `DreamOptions` gained contradict thresholds.
+* **Runtime matrix**: `bun run test:node` (Node + better-sqlite3 smoke over the built package; requires the optional peer installed) and opt-in real-model smoke (`RMEM_REAL_MODEL=1 bun run smoke:model`).
+
+### Changed
+* Schema v3 -> v4 (automatic): denormalized `tags_text` + `memory_type` join the memories FTS index (keyword search now matches content, tags, and type); chunks gain `char_start`/`char_end` and a vec0 chunk index used by `searchDocuments` (exact JS fallback unchanged).
+* Filtered native vector queries over-fetch adaptively (k grows ×3 until enough rows survive scope filters) instead of always scanning `k = total`; results remain exact.
+* `consolidate()` clusters via per-seed top-k vector queries (O(N·k)) instead of a pairwise scan, with the scan retained as a failure fallback.
 ## [3.0.0] - 2026-12-11
 
 System rewrite of the engine around a layered core (store / scoring /
