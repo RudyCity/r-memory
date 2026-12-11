@@ -113,6 +113,7 @@ describe('cosine + graph boost', () => {
     expect(isMemoryType(42)).toBe(false);
     expect(isMemoryType(undefined)).toBe(false);
     expect(cosineDistance([0, 0], [0, 0])).toBe(1);
+    expect(cosineDistance([1, 0], [0, 0])).toBe(1);
     expect(Number.isFinite(cosineDistance([0, 0], [1, 0]))).toBe(true);
     expect(jaccard(new Set(), new Set())).toBe(0);
     expect(jaccard(new Set(['a']), new Set())).toBe(0);
