@@ -1095,6 +1095,15 @@ export class SQLiteStore {
     return this.graph.listAllEdges(limit);
   }
 
+  hasEdge(sourceId: string, targetId: string, relation: EdgeRelation): boolean {
+    return this.graph.hasEdge(sourceId, targetId, relation);
+  }
+
+  /** Streaming edge scan in PK order (see GraphStore.iterateEdges). */
+  *iterateEdges(batchSize = 500): Generator<MemoryEdge> {
+    yield* this.graph.iterateEdges(batchSize);
+  }
+
   edgeCounts(ids: string[]): Map<string, { incoming: number; outgoing: number }> {
     return this.graph.edgeCounts(ids);
   }

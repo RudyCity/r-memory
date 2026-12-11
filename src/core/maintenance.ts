@@ -356,15 +356,14 @@ function assertLimit(limit: number): void {
     });
 
     runPhase('backlinks', () => {
-      const edges = store.listAllEdges(MAX_LIMIT);
-      const present = new Set(edges.map((e) => `${e.sourceId}|${e.targetId}|${e.relation}`));
+      // Streaming: per-edge existence check instead of materializing
+      // every edge key. Reverse edges inserted mid-scan are seen by
+      // later hasEdge checks (writes are immediate), so no duplicates.
       let added = 0;
-      for (const edge of edges) {
+      for (const edge of store.iterateEdges(500)) {
         if (edge.relation !== 'similar_to' && edge.relation !== 'possible_duplicate') continue;
-        const reverse = `${edge.targetId}|${edge.sourceId}|${edge.relation}`;
-        if (!present.has(reverse)) {
+        if (!store.hasEdge(edge.targetId, edge.sourceId, edge.relation)) {
           store.addEdge(edge.targetId, edge.sourceId, edge.relation);
-          present.add(reverse);
           added++;
         }
       }
@@ -372,11 +371,14 @@ function assertLimit(limit: number): void {
     });
 
     runPhase('dedup', () => {
-      const pairs = store
-        .listAllEdges(MAX_LIMIT)
-        .filter((e) => e.relation === 'possible_duplicate')
-        .map((e) => ({ sourceId: e.sourceId, targetId: e.targetId }));
-      return { possibleDuplicates: pairs.length, sample: pairs.slice(0, 20) };
+      let possibleDuplicates = 0;
+      const sample: Array<{ sourceId: string; targetId: string }> = [];
+      for (const edge of store.iterateEdges(500)) {
+        if (edge.relation !== 'possible_duplicate') continue;
+        possibleDuplicates++;
+        if (sample.length < 20) sample.push({ sourceId: edge.sourceId, targetId: edge.targetId });
+      }
+      return { possibleDuplicates, sample };
     });
 
     runPhase('contradict', () => {
@@ -448,20 +450,43 @@ function assertLimit(limit: number): void {
       if (items.length >= maxMemories) break;
     }
 
-    const pairs: ContradictionPair[] = [];
-    for (let i = 0; i < items.length; i++) {
-      for (let j = i + 1; j < items.length; j++) {
-        const a = items[i];
-        const b = items[j];
-        const tagJ = jaccard(a.tags, b.tags);
-        if (tagJ < tagJaccardMin) continue;
-        const tokenJ = jaccard(a.tokens, b.tokens);
-        if (tokenJ < 0.2) continue;
-        const similarity = 1 - cosineDistance(a.vector, b.vector);
-        if (similarity < similarityThreshold || similarity >= 0.99) continue;
-        if (!hasPolarityDifference(a.tokens, b.tokens)) continue;
-        pairs.push({ aId: a.memory.id, bId: b.memory.id, similarity, tagJaccard: tagJ, tokenJaccard: tokenJ });
+    // Blocking (exact-preserving): pairs passing the tag-Jaccard gate
+    // must share at least one tag, so candidate pairs come from tag
+    // postings instead of the full O(N^2) cross product. Keys encode
+    // i*N+j, whose numeric order is the old (i, j) loop order, so the
+    // output sequence is unchanged. Worst case (one tag on everything)
+    // degenerates to the old pairwise scan with a dedupe set.
+    const n = items.length;
+    const postings = new Map<string, number[]>();
+    items.forEach((item, idx) => {
+      for (const tag of item.tags) {
+        const list = postings.get(tag);
+        if (list) list.push(idx);
+        else postings.set(tag, [idx]);
       }
+    });
+    const candidateKeys = new Set<number>();
+    for (const list of postings.values()) {
+      for (let a = 0; a < list.length; a++) {
+        for (let b = a + 1; b < list.length; b++) {
+          candidateKeys.add(list[a] * n + list[b]);
+        }
+      }
+    }
+    const pairs: ContradictionPair[] = [];
+    for (const key of [...candidateKeys].sort((x, y) => x - y)) {
+      const i = Math.floor(key / n);
+      const j = key % n;
+      const a = items[i];
+      const b = items[j];
+      const tagJ = jaccard(a.tags, b.tags);
+      if (tagJ < tagJaccardMin) continue;
+      const tokenJ = jaccard(a.tokens, b.tokens);
+      if (tokenJ < 0.2) continue;
+      const similarity = 1 - cosineDistance(a.vector, b.vector);
+      if (similarity < similarityThreshold || similarity >= 0.99) continue;
+      if (!hasPolarityDifference(a.tokens, b.tokens)) continue;
+      pairs.push({ aId: a.memory.id, bId: b.memory.id, similarity, tagJaccard: tagJ, tokenJaccard: tokenJ });
     }
     return pairs;
   }
@@ -798,7 +823,7 @@ function assertLimit(limit: number): void {
   export function contradictionsOf(store: SQLiteStore): ContradictionPairInfo[] {
     const seen = new Set<string>();
     const out: ContradictionPairInfo[] = [];
-    for (const edge of store.listAllEdges(MAX_LIMIT)) {
+    for (const edge of store.iterateEdges(500)) {
       if (edge.relation !== 'contradicts') continue;
       const [aId, bId] = [edge.sourceId, edge.targetId].sort();
       const key = `${aId}|${bId}`;

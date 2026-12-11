@@ -72,6 +72,46 @@ export class GraphStore {
       .map((r) => ({ sourceId: r.source_id, targetId: r.target_id, relation: r.relation as EdgeRelation, createdAt: r.created_at }));
   }
 
+  hasEdge(sourceId: string, targetId: string, relation: EdgeRelation): boolean {
+    const row = this.stmt(
+      `SELECT 1 AS one FROM ${this.t.edges} WHERE source_id = ? AND target_id = ? AND relation = ? LIMIT 1`,
+    ).get<{ one: number }>(sourceId, targetId, relation);
+    return row !== undefined;
+  }
+
+  /**
+   * Streaming edge scan in (source_id, target_id, relation) PK order via
+   * keyset pages — bounded memory at any edge count, unlike
+   * `listAllEdges(limit)`. Edges inserted mid-iteration may or may not
+   * appear (each page is its own query).
+   */
+  *iterateEdges(batchSize = 500): Generator<MemoryEdge> {
+    if (!Number.isSafeInteger(batchSize) || batchSize < 1 || batchSize > 10000) {
+      throw new RangeError('batchSize must be an integer between 1 and 10000');
+    }
+    let afterSource = '';
+    let afterTarget = '';
+    let afterRelation = '';
+    for (;;) {
+      const rows = this.stmt(
+        `SELECT source_id, target_id, relation, created_at FROM ${this.t.edges}
+         WHERE (source_id > ? OR (source_id = ? AND target_id > ?) OR (source_id = ? AND target_id = ? AND relation > ?))
+         ORDER BY source_id ASC, target_id ASC, relation ASC LIMIT ?`,
+      ).all<{ source_id: string; target_id: string; relation: string; created_at: number }>(
+        afterSource, afterSource, afterTarget, afterSource, afterTarget, afterRelation, batchSize,
+      );
+      if (rows.length === 0) return;
+      for (const r of rows) {
+        yield { sourceId: r.source_id, targetId: r.target_id, relation: r.relation as EdgeRelation, createdAt: r.created_at };
+      }
+      const last = rows[rows.length - 1];
+      afterSource = last.source_id;
+      afterTarget = last.target_id;
+      afterRelation = last.relation;
+      if (rows.length < batchSize) return;
+    }
+  }
+
   listAllEdges(limit = 10000): MemoryEdge[] {
     this.requireLimit(limit);
     return this.stmt(
