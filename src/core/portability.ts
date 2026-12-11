@@ -45,6 +45,24 @@ function applyPrivacyToImportedText(text: string, mode: PrivacyMode): { text: st
   }
 
   /**
+   * Streaming JSONL export: yields one line per entry from a batched
+   * keyset scan, so peak memory stays bounded by `batchSize` instead of
+   * the whole active set. This is the scalable export path; the string
+   * form above remains for compatibility.
+   */
+  export async function* exportMemoriesJSONLStream(
+    deps: PortabilityDeps,
+    options: { withEmbeddings?: boolean; batchSize?: number } = {},
+  ): AsyncGenerator<string> {
+    for (const entry of deps.store.iterateExportEntries({
+      withEmbeddings: options.withEmbeddings === true,
+      batchSize: options.batchSize ?? 500,
+    })) {
+      yield JSON.stringify(entry) + '\n';
+    }
+  }
+
+  /**
    * Imports JSONL rows produced by `exportJSONL`. Tombstoned values,
    * verbatim duplicates, and (in strict mode) secret rows are skipped and
    * counted separately; malformed lines are collected in `errors`.
@@ -53,31 +71,55 @@ function applyPrivacyToImportedText(text: string, mode: PrivacyMode): { text: st
     const result: ImportResult = { imported: 0, skippedDuplicates: 0, skippedTombstoned: 0, skippedSecrets: 0, errors: [] };
     const lines = text.split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {
-      const line = lines[i].trim();
-      if (!line) continue;
+      await importJSONLLine(deps, lines[i], i + 1, result);
+    }
+    return result;
+  }
+
+  /**
+   * Streaming JSONL import: consumes lines from any sync/async iterable
+   * (file stream, HTTP body) without materializing the whole text.
+   * Per-line accounting is identical to `importMemoriesJSONL`.
+   */
+  export async function importMemoriesJSONLStream(
+    deps: PortabilityDeps,
+    lines: Iterable<string> | AsyncIterable<string>,
+  ): Promise<ImportResult> {
+    const result: ImportResult = { imported: 0, skippedDuplicates: 0, skippedTombstoned: 0, skippedSecrets: 0, errors: [] };
+    let lineNo = 0;
+    for await (const raw of lines) {
+      lineNo++;
+      await importJSONLLine(deps, raw, lineNo, result);
+    }
+    return result;
+  }
+
+  async function importJSONLLine(deps: PortabilityDeps, rawLine: string, lineNo: number, result: ImportResult): Promise<void> {
+      const line = rawLine.trim();
+      if (!line) return;
       let entry: Partial<ExportEntry>;
       try {
         entry = JSON.parse(line) as Partial<ExportEntry>;
       } catch {
-        result.errors.push(`line ${i + 1}: invalid JSON`);
-        continue;
+        result.errors.push(`line ${lineNo}: invalid JSON`);
+        return;
       }
       if (typeof entry.content !== 'string' || entry.content.trim().length === 0) {
-        result.errors.push(`line ${i + 1}: missing content`);
-        continue;
+        result.errors.push(`line ${lineNo}: missing content`);
+        return;
       }
       const content = entry.content;
       if (deps.store.hasTombstone(contentValueHash(content))) {
         result.skippedTombstoned++;
-        continue;
+        return;
       }
       if (typeof entry.id === 'string' && entry.id && deps.store.getMemory(entry.id)) {
         result.skippedDuplicates++;
-        continue;
+        return;
       }
       if (!entry.id && deps.store.findIdByContentHash(contentValueHash(content))) {
         result.skippedDuplicates++;
-        continue;
+        return;
       }
       const embedding =
         Array.isArray(entry.embedding) &&
@@ -104,15 +146,16 @@ function applyPrivacyToImportedText(text: string, mode: PrivacyMode): { text: st
           validFrom: entry.validFrom ?? null,
           validUntil: entry.validUntil ?? null,
           createdAt: typeof entry.createdAt === 'number' ? entry.createdAt : undefined,
+          // Imports skip per-row neighbour scans (O(corpus) each); rebuild
+          // links afterwards with autoLinkSimilar() when wanted.
+          autoLink: false,
         });
         result.imported++;
       } catch (error) {
         if (error instanceof SecretDetectedError) result.skippedSecrets++;
         else if (error instanceof RejectedValueError) result.skippedTombstoned++;
-        else result.errors.push(`line ${i + 1}: ${error instanceof Error ? error.message : String(error)}`);
+        else result.errors.push(`line ${lineNo}: ${error instanceof Error ? error.message : String(error)}`);
       }
-    }
-    return result;
   }
 
   /** Structural bundle: memories + rooms + edges + documents (vectors rebuilt on import). */

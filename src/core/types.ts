@@ -208,6 +208,22 @@ export interface RememberInput {
   validUntil?: number | null;
   /** Backfill/import support: explicit creation time in epoch ms. */
   createdAt?: number;
+  /**
+   * Cosine auto-linking against the existing corpus (default: true).
+   * Set false for bulk imports where the per-write neighbour scan would
+   * dominate; rebuild links later with `autoLinkSimilar()`.
+   */
+  autoLink?: boolean;
+}
+
+export interface RememberManyOptions {
+  /**
+   * Auto-link strategy for the batch:
+   * - `'batch'` (default): link only within the batch (pairwise cosine)
+   * - `'full'`: per-item corpus neighbour scan (same as single `remember`)
+   * - `false`: no auto-linking (fastest; rebuild later with `autoLinkSimilar()`)
+   */
+  autoLink?: boolean | 'batch' | 'full';
 }
 
 /** Options for `recall()`. */
@@ -392,6 +408,32 @@ export interface ListOptions {
   memoryType?: MemoryType;
   filter?: Record<string, unknown>;
   includeDeprecated?: boolean;
+}
+
+/**
+ * Cursor (keyset) pagination options. Unlike `offset`, page cost stays
+ * flat at any depth: pass the previous page's `nextCursor` back in.
+ * Cursors are opaque and bound to the `order` they were minted with.
+ */
+export interface ListPageOptions {
+  /** Opaque cursor from a previous `ListPageResult.nextCursor`; null/undefined starts at the first page. */
+  cursor?: string | null;
+  /** Page size (1..10000, default 100). */
+  limit?: number;
+  order?: ListOrder;
+  room?: string;
+  tags?: string[];
+  type?: MemoryType;
+  memoryType?: MemoryType;
+  filter?: Record<string, unknown>;
+  includeDeprecated?: boolean;
+}
+
+export interface ListPageResult {
+  items: Memory[];
+  /** Cursor for the next page, or null when this is the last page. */
+  nextCursor: string | null;
+  hasMore: boolean;
 }
 
 /** A named shared-memory space that memories are filed into with author attribution. */

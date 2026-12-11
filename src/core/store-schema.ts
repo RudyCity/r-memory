@@ -1,5 +1,5 @@
 ﻿/**
- * Schema creation and migration for the SQLite store (schema v6).
+ * Schema creation and migration for the SQLite store (schema v7).
  *
  * Owns every DDL statement: table creation, per-collection schema
  * versioning, column backfills for legacy databases, the v2 -> v3 data
@@ -202,6 +202,43 @@ export function buildStoreTables(collectionName: string): StoreTables {
         INSERT INTO ${t.chunksFts}(rowid, content) VALUES (new.rowid, coalesce(new.heading, '') || ' ' || new.content);
       END;
     `);
+  }
+
+  /**
+   * Scale indexes (v7): composite indexes matching the measured hot
+   * paths. Baseline EXPLAIN showed the previous single-column indexes
+   * forced a TEMP B-TREE sort over the whole active set on every list
+   * page. Trade-off: three more indexes (~tens of bytes/row each) and
+   * slightly slower writes, in exchange for index-ordered pages that
+   * stop at LIMIT and covering counts.
+   *
+   * - (deprecated_at, created_at DESC, rowid DESC): serves recent and
+   *   oldest list walks plus keyset continuations (the deprecated_at
+   *   IS NULL / equality prefix is constant within a walk) and
+   *   deprecated-range lifecycle scans. Supersedes the old
+   *   single-column deprecated_at index (dropped in migrateToV7).
+   * - (memory_type, created_at DESC, rowid DESC) WHERE active: serves
+   *   type-filtered recent pages and active type counts.
+   * - (pinned, importance, created_at, rowid) WHERE active: serves
+   *   importance-ordered pages with no sort step.
+   */
+  export function createScaleIndexes(db: SqliteDriver, t: StoreTables): void {
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_${t.memories}_dep_created ON ${t.memories}(deprecated_at, created_at DESC, rowid DESC);
+      CREATE INDEX IF NOT EXISTS idx_${t.memories}_type_recent ON ${t.memories}(memory_type, created_at DESC, rowid DESC) WHERE deprecated_at IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_${t.memories}_active_importance ON ${t.memories}(pinned DESC, importance DESC, created_at DESC, rowid DESC) WHERE deprecated_at IS NULL;
+    `);
+  }
+
+  /**
+   * v6 -> v7: scale indexes plus a one-time ANALYZE so the planner has
+   * real cardinality stats for the new composite indexes. Index
+   * creation is transactional DDL in SQLite; no rows are rewritten.
+   */
+  export function migrateToV7(db: SqliteDriver, t: StoreTables): void {
+    createScaleIndexes(db, t);
+    db.exec(`DROP INDEX IF EXISTS idx_${t.memories}_deprecated`);
+    db.exec('ANALYZE');
   }
 
   /**

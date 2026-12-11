@@ -31,6 +31,7 @@ import type {
   PruneOptions,
   PruneResult,
   RememberInput,
+  RememberManyOptions,
   RepairOptions,
   RepairReport,
   RoomSummary,
@@ -38,6 +39,8 @@ import type {
 import { randomUUID } from 'node:crypto';
 import { type MemoryPatch, type SQLiteStore } from './store.js';
 import {
+  DUPLICATE_THRESHOLD,
+  SIMILAR_THRESHOLD,
   accessSignal,
   cosineDistance,
   hasPolarityDifference,
@@ -550,7 +553,11 @@ function assertLimit(limit: number): void {
    * malformed row fails before anything is written. Runtime policy
    * failures (strict privacy, tombstones) can still stop mid-batch.
    */
-  export async function rememberManyOf(deps: EngineDeps, inputs: RememberInput[]): Promise<string[]> {
+  export async function rememberManyOf(
+    deps: EngineDeps,
+    inputs: RememberInput[],
+    options: RememberManyOptions = {},
+  ): Promise<string[]> {
     if (!Array.isArray(inputs)) throw new TypeError('rememberMany expects an array of remember inputs');
     for (const input of inputs) {
       const content = validateContent(input.content);
@@ -562,9 +569,73 @@ function assertLimit(limit: number): void {
       resolveMemoryType(input.memoryType ?? input.type, content);
       if (input.room !== undefined) validateRoomSlug(input.room);
     }
+    const mode = options.autoLink === undefined ? 'batch' : options.autoLink === true ? 'full' : options.autoLink === false ? 'none' : options.autoLink;
+    if (mode !== 'batch' && mode !== 'full' && mode !== 'none') {
+      throw new TypeError(`Invalid autoLink mode '${String(options.autoLink)}'. Valid values: batch, full, false`);
+    }
+    if (mode === 'batch' && inputs.length > 2000) {
+      throw new RangeError('rememberMany batch auto-linking supports at most 2000 inputs per call; split the batch or pass autoLink: false');
+    }
     const ids: string[] = [];
-    for (const input of inputs) ids.push(await deps.remember(input));
+    for (const input of inputs) {
+      ids.push(await deps.remember({ ...input, autoLink: mode === 'full' }));
+    }
+    if (mode === 'batch' && ids.length > 1) {
+      linkBatchInternally(deps, ids);
+    }
     return ids;
+  }
+
+  /** Pairwise cosine linking restricted to memories inserted by one batch. */
+  function linkBatchInternally(deps: EngineDeps, ids: string[]): void {
+    const vectors: Array<{ id: string; vector: number[] }> = [];
+    for (const id of ids) {
+      const memory = deps.store.getMemory(id, { withEmbedding: true });
+      if (memory?.embedding && memory.embedding.length === deps.provider.dimensions) {
+        vectors.push({ id, vector: normalizeVector(memory.embedding) });
+      }
+    }
+    for (let i = 0; i < vectors.length; i++) {
+      for (let j = i + 1; j < vectors.length; j++) {
+        const similarity = 1 - cosineDistance(vectors[i].vector, vectors[j].vector);
+        if (similarity >= DUPLICATE_THRESHOLD) {
+          deps.store.addEdge(vectors[i].id, vectors[j].id, 'possible_duplicate');
+          deps.store.addEdge(vectors[j].id, vectors[i].id, 'possible_duplicate');
+        } else if (similarity >= SIMILAR_THRESHOLD) {
+          deps.store.addEdge(vectors[i].id, vectors[j].id, 'similar_to');
+          deps.store.addEdge(vectors[j].id, vectors[i].id, 'similar_to');
+        }
+      }
+    }
+  }
+
+  /**
+   * Rebuilds cosine auto-link edges across the whole active corpus:
+   * one neighbour query per memory. Opt-in maintenance for corpora
+   * imported with auto-linking disabled. Returns edges added.
+   */
+  export function autoLinkSimilarOf(deps: EngineDeps): { edgesAdded: number; considered: number } {
+    const items = deps.store.getAllWithEmbeddings();
+    let edgesAdded = 0;
+    const existing = new Set(
+      deps.store.listAllEdges(MAX_LIMIT).map((e) => `${e.sourceId}|${e.targetId}|${e.relation}`),
+    );
+    for (const memory of items) {
+      if (!memory.embedding) continue;
+      const neighbours = deps.store.queryVector(memory.embedding, 21, {});
+      for (const hit of neighbours) {
+        if (hit.memory.id === memory.id || hit.similarity === undefined) continue;
+        const relation = hit.similarity >= DUPLICATE_THRESHOLD ? 'possible_duplicate' : hit.similarity >= SIMILAR_THRESHOLD ? 'similar_to' : null;
+        if (!relation) continue;
+        const key = `${memory.id}|${hit.memory.id}|${relation}`;
+        if (!existing.has(key)) {
+          deps.store.addEdge(memory.id, hit.memory.id, relation);
+          existing.add(key);
+          edgesAdded++;
+        }
+      }
+    }
+    return { edgesAdded, considered: items.length };
   }
 
   /** Soft-deletes (or hard-erases with `hard: true`) every active memory carrying a tag. */

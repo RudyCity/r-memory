@@ -14,6 +14,7 @@ import type {
   AgingOptions,
   AgingPreview,
   BulkForgetOptions,
+  RememberManyOptions,
   BulkForgetResult,
   CaptureStatus,
   CaptureTurnInput,
@@ -38,6 +39,8 @@ import type {
   LifecycleOptions,
   LifecycleResult,
   ListOptions,
+  ListPageOptions,
+  ListPageResult,
   Memory,
   MemoryEdge,
   OrphanInfo,
@@ -127,6 +130,7 @@ import {
   forgetColdOf,
   contradictionsOf,
   feedbackOf,
+  autoLinkSimilarOf,
   rememberManyOf,
   undoContradictionOf,
   undoSupersedeOf,
@@ -149,7 +153,9 @@ import {
   applyFullImport,
   buildFullExport,
   exportMemoriesJSONL,
+  exportMemoriesJSONLStream,
   importMemoriesJSONL,
+  importMemoriesJSONLStream,
   type PortabilityDeps,
 } from './portability.js';
 
@@ -292,6 +298,8 @@ export class RMemory {
     validFrom?: number | null;
     validUntil?: number | null;
     createdAt?: number;
+    /** Cosine auto-linking against the corpus (default: true). Set false for bulk imports. */
+    autoLink?: boolean;
   }): Promise<string> {
     const validated = validateContent(input.content);
     this.assertWritable('store a memory');
@@ -363,18 +371,20 @@ export class RMemory {
       this.store.linkMemoryToRoom(room.slug, id, author);
     }
 
-    try {
-      const neighbours = this.store.queryVector(embedding, 21, {});
-      for (const hit of neighbours) {
-        if (hit.memory.id === id || hit.similarity === undefined) continue;
-        if (hit.similarity >= DUPLICATE_THRESHOLD) {
-          this.store.addEdge(id, hit.memory.id, 'possible_duplicate');
-        } else if (hit.similarity >= SIMILAR_THRESHOLD) {
-          this.store.addEdge(id, hit.memory.id, 'similar_to');
+    if (input.autoLink !== false) {
+      try {
+        const neighbours = this.store.queryVector(embedding, 21, {});
+        for (const hit of neighbours) {
+          if (hit.memory.id === id || hit.similarity === undefined) continue;
+          if (hit.similarity >= DUPLICATE_THRESHOLD) {
+            this.store.addEdge(id, hit.memory.id, 'possible_duplicate');
+          } else if (hit.similarity >= SIMILAR_THRESHOLD) {
+            this.store.addEdge(id, hit.memory.id, 'similar_to');
+          }
         }
+      } catch {
+        /* auto-linking is best-effort and must never fail a write */
       }
-    } catch {
-      /* auto-linking is best-effort and must never fail a write */
     }
 
     return id;
@@ -429,6 +439,58 @@ export class RMemory {
   /** Counts active memories, optionally narrowed by a metadata filter. */
   count(filter?: Record<string, unknown>): number {
     return this.store.countMemories({ filter });
+  }
+
+  /**
+   * Cursor (keyset) page over the same scope/order contract as `list()`.
+   * Page cost stays flat at any depth; feed `nextCursor` back in for the
+   * following page. Identical result sequence to offset-walking `list()`.
+   */
+  listPage(options: ListPageOptions = {}): ListPageResult {
+    const limit = options.limit ?? 100;
+    assertLimit(limit);
+    return this.store.listPageMemories(
+      {
+        filter: options.filter,
+        room: options.room !== undefined ? validateRoomSlug(options.room) : undefined,
+        tags: options.tags !== undefined ? validateTags(options.tags) : undefined,
+        type: options.memoryType ?? options.type,
+        includeDeprecated: options.includeDeprecated === true,
+        order: options.order,
+      },
+      { cursor: options.cursor ?? null, limit },
+    );
+  }
+
+  /**
+   * Streaming iteration over a scope (one keyset page at a time);
+   * peak memory stays bounded by `batchSize` at any collection size.
+   */
+  async *iterateMemories(options: Omit<ListOptions, 'limit' | 'offset'> & { batchSize?: number } = {}): AsyncGenerator<Memory> {
+    const scope = {
+      filter: options.filter,
+      room: options.room !== undefined ? validateRoomSlug(options.room) : undefined,
+      tags: options.tags !== undefined ? validateTags(options.tags) : undefined,
+      type: options.memoryType ?? options.type,
+      includeDeprecated: options.includeDeprecated === true,
+      order: options.order,
+    };
+    for (const memory of this.store.iterateMemories(scope, options.batchSize ?? 500)) {
+      yield memory;
+    }
+  }
+
+  /**
+   * Streaming batched embeddings scan (active memories, rowid order) for
+   * maintenance jobs that must not load the whole vector set into RAM.
+   */
+  async *iterateWithEmbeddings(
+    filter?: Record<string, unknown>,
+    batchSize = 500,
+  ): AsyncGenerator<Memory[]> {
+    for (const batch of this.store.iterateWithEmbeddings(filter, batchSize)) {
+      yield batch;
+    }
   }
 
   /** Store-wide counters (active + deprecated memories, tags, edges, rooms, documents, cache). */
@@ -823,9 +885,21 @@ export class RMemory {
   // ------------------------------------------------------- batch & bulk verbs
 
   /** Stores many memories after validating every input up front. See `rememberManyOf`. */
-  async rememberMany(inputs: RememberInput[]): Promise<string[]> {
+  async rememberMany(inputs: RememberInput[], options: RememberManyOptions = {}): Promise<string[]> {
     this.assertWritable('store memories in batch');
-    return rememberManyOf(this.engineDeps(), inputs);
+    return rememberManyOf(this.engineDeps(), inputs, options);
+  }
+
+  /**
+   * Rebuilds cosine auto-link edges across the active corpus (one
+   * neighbour query per memory). Use after bulk imports made with
+   * auto-linking disabled. Returns how many edges were added.
+   */
+  autoLinkSimilar(): { edgesAdded: number; considered: number } {
+    this.assertWritable('rebuild auto-link edges');
+    const result = autoLinkSimilarOf(this.engineDeps());
+    if (result.edgesAdded > 0) this.invalidateRecallCache();
+    return result;
   }
 
   /** Soft-deletes (or hard-erases) every active memory carrying a tag. */
@@ -941,6 +1015,24 @@ export class RMemory {
 
   exportJSONL(options: { withEmbeddings?: boolean } = {}): string {
     return exportMemoriesJSONL(this.portabilityDeps(), options);
+  }
+
+  /**
+   * Streaming JSONL export: yields one line at a time from a batched
+   * scan; peak memory stays bounded by `batchSize` (default 500).
+   */
+  async *exportJSONLStream(
+    options: { withEmbeddings?: boolean; batchSize?: number } = {},
+  ): AsyncGenerator<string> {
+    yield* exportMemoriesJSONLStream(this.portabilityDeps(), options);
+  }
+
+  /** Streaming JSONL import from any sync/async line iterable (see portability layer). */
+  async importJSONLStream(lines: Iterable<string> | AsyncIterable<string>): Promise<ImportResult> {
+    this.assertWritable('import memories');
+    const result = await importMemoriesJSONLStream(this.portabilityDeps(), lines);
+    if (result.imported > 0) this.invalidateRecallCache();
+    return result;
   }
 
   async importJSONL(text: string): Promise<ImportResult> {

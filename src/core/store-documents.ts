@@ -284,7 +284,7 @@ export class DocumentStore {
              d.created_at AS doc_created, d.updated_at AS doc_updated,
              bm25(${t.chunksFts}) AS score
       FROM ${t.chunksFts} f
-      JOIN ${t.chunks} c ON c.rowid = f.rowid
+      CROSS JOIN ${t.chunks} c NOT INDEXED ON c.rowid = f.rowid
       JOIN ${t.documents} d ON d.id = c.document_id
       WHERE f.content MATCH ? AND c.is_parent = 0${typeClause}
       ORDER BY score ASC LIMIT ?
@@ -346,7 +346,7 @@ export class DocumentStore {
                d.created_at AS doc_created, d.updated_at AS doc_updated,
                v.distance
         FROM ${t.vecChunks} v
-        JOIN ${t.chunks} c ON c.rowid = v.rowid
+        CROSS JOIN ${t.chunks} c NOT INDEXED ON c.rowid = v.rowid
         JOIN ${t.documents} d ON d.id = c.document_id
         WHERE v.embedding MATCH ? AND k = ? AND c.is_parent = 0${typeClause}
         ORDER BY v.distance ASC
