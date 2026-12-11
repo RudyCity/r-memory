@@ -57,7 +57,7 @@ export interface LocalEmbeddingConfig {
   modelName?: string;
   device?: 'cpu' | 'gpu' | 'webgpu';
   dtype?: 'fp32' | 'fp16' | 'q8' | 'q4';
-  /** Embedding size of the chosen model (defaults: 768 text / 512 image). */
+  /** Embedding size of the chosen model (defaults: 768 text / 768 image). */
   dimensions?: number;
 }
 

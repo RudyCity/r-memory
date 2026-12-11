@@ -33,7 +33,7 @@ export type {
 
 export {
   LocalTextEmbeddingProvider,
-  LocalCLIPEmbeddingProvider,
+  LocalSiglipEmbeddingProvider,
 } from './embeddings/local.js';
 
 import { OpenAIEmbeddingProvider } from './embeddings/openai.js';

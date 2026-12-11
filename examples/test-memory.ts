@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { RMemory, LocalTextEmbeddingProvider, LocalCLIPEmbeddingProvider } from '../dist/index.js';
+import { RMemory, LocalTextEmbeddingProvider, LocalSiglipEmbeddingProvider } from '../dist/index.js';
 
 // Absolute path to the generated test image
 const testImagePath = 'C:\\Users\\USER\\.gemini\\antigravity\\brain\\7cec3376-7042-453d-8698-c89f42468bcf\\cat_sleeping_1783775572959.png';
@@ -74,15 +74,15 @@ async function runTextMemoryDemo() {
 }
 
 async function runMultimodalDemo() {
-  console.log('\n--- 2. DEMO MEMORI MULTIMODAL LOKAL (clip-vit-base-patch16) ---');
+  console.log('\n--- 2. DEMO MEMORI MULTIMODAL LOKAL (siglip-base-patch16-224) ---');
 
   if (!existsSync(testImagePath)) {
     console.log(`[WARNING] File gambar uji tidak ditemukan di: ${testImagePath}. Demo multimodal dilewati.`);
     return;
   }
 
-  const provider = new LocalCLIPEmbeddingProvider();
-  console.log(`Menginisialisasi model CLIP. Dimensi embedding: ${provider.dimensions}`);
+  const provider = new LocalSiglipEmbeddingProvider();
+  console.log(`Menginisialisasi model SigLIP. Dimensi embedding: ${provider.dimensions}`);
 
   const memory = new RMemory({
     dbPath: 'multimodal_memories.db',

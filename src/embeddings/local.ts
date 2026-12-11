@@ -4,10 +4,20 @@ import { normalizeVector, splitBatchEmbeddings, assertFiniteVector } from './sha
 /** Minimal structural view of the transformers.js surface used below. */
 interface FeatureExtractionOutput { data: Float32Array }
 type FeatureExtractor = (input: string[], options: { pooling: 'mean'; normalize: true }) => Promise<FeatureExtractionOutput>;
-type TokenizerFn = (texts: string[], options: { padding: true; truncation: true }) => unknown;
-type TextModelFn = (inputs: unknown) => Promise<{ text_embeds: { data: Float32Array } }>;
-type ProcessorFn = (image: unknown) => Promise<unknown>;
-type VisionModelFn = (inputs: unknown) => Promise<{ image_embeds: { data: Float32Array } }>;
+type TokenizerFn = (
+  texts: string[],
+  options: { padding: boolean | 'max_length'; truncation: boolean }
+) => { input_ids: unknown; attention_mask: unknown };
+type ProcessorFn = (image: unknown) => Promise<{ pixel_values: unknown }>;
+interface SiglipOutputs {
+  text_embeds: { data: Float32Array };
+  image_embeds: { data: Float32Array };
+}
+type SiglipModelFn = (inputs: {
+  input_ids: unknown;
+  attention_mask: unknown;
+  pixel_values: unknown;
+}) => Promise<SiglipOutputs>;
 interface Pretrained<T> {
   from_pretrained(model: string, options?: { device: string; dtype: string }): Promise<T>;
 }
@@ -15,9 +25,12 @@ interface TransformersModule {
   pipeline(task: 'feature-extraction', model: string, options: { device: string; dtype: string }): Promise<FeatureExtractor>;
   AutoTokenizer: Pretrained<TokenizerFn>;
   AutoProcessor: Pretrained<ProcessorFn>;
-  CLIPTextModelWithProjection: Pretrained<TextModelFn>;
-  CLIPVisionModelWithProjection: Pretrained<VisionModelFn>;
-  RawImage: { read(input: string | Blob): Promise<unknown> };
+  SiglipModel: Pretrained<SiglipModelFn>;
+  RawImage: {
+    read(input: string | Blob): Promise<unknown>;
+    create?(width: number, height: number): Promise<unknown>;
+    new (data: Float32Array, width: number, height: number, channels: number): unknown;
+  };
 }
 
 // Loaded on first use so text-only consumers never pay the import cost.
@@ -90,58 +103,58 @@ export class LocalTextEmbeddingProvider implements EmbeddingProvider {
   }
 
   async embedImage(image: string | Buffer | Uint8Array): Promise<number[]> {
-    throw new Error('LocalTextEmbeddingProvider does not support image embeddings. Use LocalCLIPEmbeddingProvider for multimodal memories.');
+    throw new Error('LocalTextEmbeddingProvider does not support image embeddings. Use LocalSiglipEmbeddingProvider for multimodal memories.');
   }
 }
 
-export class LocalCLIPEmbeddingProvider implements EmbeddingProvider {
+interface SiglipRuntime {
+  tokenizer: TokenizerFn;
+  processor: ProcessorFn;
+  model: SiglipModelFn;
+  dummyPixelValues: unknown;
+  dummyTextInputs: { input_ids: unknown; attention_mask: unknown };
+  RawImage: TransformersModule['RawImage'];
+}
+
+export class LocalSiglipEmbeddingProvider implements EmbeddingProvider {
   readonly dimensions: number;
   private modelId: string;
   private device: string;
   private dtype: string;
-  private textInitPromise: Promise<{ tokenizer: TokenizerFn; textModel: TextModelFn }> | null = null;
-  private visionInitPromise: Promise<{ processor: ProcessorFn; visionModel: VisionModelFn }> | null = null;
+  private initPromise: Promise<SiglipRuntime> | null = null;
 
   constructor(config: LocalEmbeddingConfig = {}) {
-    this.modelId = config.modelName || 'Xenova/clip-vit-base-patch16';
+    this.modelId = config.modelName || 'Xenova/siglip-base-patch16-224';
     this.device = config.device || 'cpu';
     this.dtype = config.dtype || 'fp32';
-    this.dimensions = config.dimensions ?? 512;
+    this.dimensions = config.dimensions ?? 768;
     if (!Number.isSafeInteger(this.dimensions) || this.dimensions < 1) {
       throw new RangeError('dimensions must be a positive integer');
     }
   }
 
-  private initTextModel(): Promise<{ tokenizer: TokenizerFn; textModel: TextModelFn }> {
-    if (!this.textInitPromise) {
-      this.textInitPromise = (async () => {
-        const { AutoTokenizer, CLIPTextModelWithProjection } = await getTransformers();
+  private init(): Promise<SiglipRuntime> {
+    if (!this.initPromise) {
+      this.initPromise = (async () => {
+        const { AutoTokenizer, AutoProcessor, SiglipModel, RawImage } = await getTransformers();
         const tokenizer = await AutoTokenizer.from_pretrained(this.modelId);
-        const textModel = await CLIPTextModelWithProjection.from_pretrained(this.modelId, {
-          device: this.device,
-          dtype: this.dtype,
-        });
-        return { tokenizer, textModel };
-      })();
-      this.textInitPromise.catch(() => { this.textInitPromise = null; });
-    }
-    return this.textInitPromise;
-  }
-
-  private initVisionModel(): Promise<{ processor: ProcessorFn; visionModel: VisionModelFn }> {
-    if (!this.visionInitPromise) {
-      this.visionInitPromise = (async () => {
-        const { AutoProcessor, CLIPVisionModelWithProjection } = await getTransformers();
         const processor = await AutoProcessor.from_pretrained(this.modelId);
-        const visionModel = await CLIPVisionModelWithProjection.from_pretrained(this.modelId, {
+        const model = await SiglipModel.from_pretrained(this.modelId, {
           device: this.device,
           dtype: this.dtype,
         });
-        return { processor, visionModel };
+        // SiglipModel requires both towers in every call in this runtime,
+        // so cache dummy counterpart inputs for single-modality embeds.
+        const dummyImage = typeof RawImage.create === 'function'
+          ? await RawImage.create(224, 224)
+          : new RawImage(new Float32Array(224 * 224 * 3), 224, 224, 3);
+        const { pixel_values: dummyPixelValues } = await processor(dummyImage);
+        const dummyTextInputs = tokenizer(['image'], { padding: 'max_length', truncation: true });
+        return { tokenizer, processor, model, dummyPixelValues, dummyTextInputs, RawImage };
       })();
-      this.visionInitPromise.catch(() => { this.visionInitPromise = null; });
+      this.initPromise.catch(() => { this.initPromise = null; });
     }
-    return this.visionInitPromise;
+    return this.initPromise;
   }
 
   async embedText(text: string, context?: 'query' | 'passage'): Promise<number[]> {
@@ -151,26 +164,31 @@ export class LocalCLIPEmbeddingProvider implements EmbeddingProvider {
 
   async embedTexts(texts: string[], context?: 'query' | 'passage'): Promise<number[][]> {
     if (texts.length === 0) return [];
-    const { tokenizer, textModel } = await this.initTextModel();
-    const textInputs = tokenizer(texts, { padding: true, truncation: true });
-    const { text_embeds } = await textModel(textInputs);
-    return splitBatchEmbeddings(text_embeds.data, this.dimensions, texts.length)
+    const { tokenizer, model, dummyPixelValues } = await this.init();
+    const inputs = tokenizer(texts, { padding: 'max_length', truncation: true });
+    const out = await model({
+      input_ids: inputs.input_ids,
+      attention_mask: inputs.attention_mask,
+      pixel_values: dummyPixelValues,
+    });
+    return splitBatchEmbeddings(out.text_embeds.data, this.dimensions, texts.length)
       .map((vector) => normalizeVector(vector));
   }
 
   async embedImage(imageInput: string | Buffer | Uint8Array): Promise<number[]> {
-    const { processor, visionModel } = await this.initVisionModel();
-    const { RawImage } = await getTransformers();
-
+    const { processor, model, dummyTextInputs, RawImage } = await this.init();
     let rawImage: unknown;
     if (typeof imageInput === 'string') {
       rawImage = await RawImage.read(imageInput);
     } else {
       rawImage = await RawImage.read(new Blob([imageInput]));
     }
-
-    const imageInputs = await processor(rawImage);
-    const { image_embeds } = await visionModel(imageInputs);
-    return normalizeVector(image_embeds.data);
+    const { pixel_values } = await processor(rawImage);
+    const out = await model({
+      input_ids: dummyTextInputs.input_ids,
+      attention_mask: dummyTextInputs.attention_mask,
+      pixel_values,
+    });
+    return normalizeVector(out.image_embeds.data);
   }
 }

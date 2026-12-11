@@ -57,7 +57,7 @@ export class OpenAIEmbeddingProvider implements EmbeddingProvider {
   }
 
   async embedImage(image: string | Buffer | Uint8Array): Promise<number[]> {
-    throw new Error('OpenAIEmbeddingProvider does not support image embeddings natively. Please use LocalCLIPEmbeddingProvider or a custom multimodal provider for image data.');
+    throw new Error('OpenAIEmbeddingProvider does not support image embeddings natively. Please use LocalSiglipEmbeddingProvider or a custom multimodal provider for image data.');
   }
 
   private async requestEmbeddings(inputs: string[]): Promise<number[][]> {
