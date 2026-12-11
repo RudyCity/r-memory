@@ -79,7 +79,7 @@ export class CacheStore {
       const totalRow = this.stmt(`SELECT COUNT(*) AS c FROM ${t.cache}`).get<{ c: number }>();
       const rows = this.stmt(`
         SELECT c.response_text, v.distance
-        FROM ${t.vecCache} v JOIN ${t.cache} c ON c.rowid = v.rowid
+        FROM ${t.vecCache} v CROSS JOIN ${t.cache} c NOT INDEXED ON c.rowid = v.rowid
         WHERE v.embedding MATCH ? AND k = ? AND (c.created_at + c.ttl_seconds > ?)
       `).all<{ response_text: string; distance: number }>(buffer, totalRow?.c ?? 0, now);
       rows.sort((a, b) => a.distance - b.distance);
