@@ -3,9 +3,15 @@
  * r-memory HTTP server (localhost-first, no dependencies).
  *
  * Routes: GET /health, POST /remember, /recall, /search, /list,
- * GET /memory?id=, PUT /memory, POST /forget, GET /stats, POST /doctor.
- * When RMEM_AUTH_TOKEN is set, every route except /health requires
- * `Authorization: Bearer <token>`. Bind host/port from --host/--port
+ * GET /memory?id=, PUT /memory, POST /forget, GET /stats, POST /doctor,
+ * plus /verify, /repair, MCP Streamable HTTP at POST /mcp, capture,
+ * graph, lifecycle, prune/orphans, feedback, tags, doc similar/
+ * duplicates, room search/rename, embed-pending, import-dir, and
+ * provenance (see GET /routes for the full list; all routes also
+ * answer under the /api/v1 prefix).
+ * When RMEM_AUTH_TOKEN / RMEM_READONLY_TOKEN are set, every route
+ * except /health requires `Authorization: Bearer <token>` (the
+ * read-only token gets 403 on writes). Bind host/port from --host/--port
  * flags or RMEM_HOST/RMEM_PORT (default 127.0.0.1:8767).
  */
 
