@@ -472,3 +472,51 @@ is still per-corpus manual configuration; the bench harness
   exercises the JS-fallback paths (doctor correctly reports `warn`);
   native-vec0 fixtures now skip capability-aware there, and the two
   Windows timing-sensitive tests use CI-realistic budgets/timeouts.
+
+## v3.8 parity pass (items 1/3/4/5)
+
+Gap analysis against a reference implementation found the engine
+core already at parity; the gaps were evidence, distribution surfaces,
+and a few engine specifics. This pass closes:
+
+- **Provenance/trust + entities (item 5)**: schema v9 adds
+  `entities`/`category` first-class columns, `trust_score` assigned at
+  write from source/author/pinned (tiers high >= 0.8, medium >= 0.5),
+  and `source_hash`, a SHA-256 over the canonical provenance payload.
+  `provenance(id)` reports stored vs recomputed hash (direct store
+  tampering is detected by test), wikilinks, timeline, edges, rooms.
+  `recall({ minTrust, entities, category, enrich })` filters/attaches
+  accordingly; `[[doc-slug]]` wikilinks resolve at write time.
+  Privacy masking extended from content/tags to metadata values,
+  author, and source.
+- **Batch import + defer-embed (item 4)**: `importDirectory()` routes
+  `.md`/pdf/docx/xlsx to the document engine, `.txt` through the
+  offline sentence extractor, `.jsonl` through the importer, with
+  dry-run plans and per-file errors. `deferEmbed` stores
+  embedding-less rows (keyword-searchable immediately) filled in
+  portions by `embedPending()`; doctor reports the pending count.
+- **Surfaces (item 3)**: MCP Streamable HTTP (`POST /mcp`) reusing the
+  JSON-RPC handler; +18 MCP tools and 20+ HTTP routes covering
+  capture/extract, verify/repair, graph, lifecycle, prune/orphans,
+  feedback, tags, doc similar/duplicates, room search/rename,
+  provenance, embed-pending, import-dir; dual bearer tokens (admin +
+  read-only with 403 writes and filtered MCP tools), loopback
+  Host-header guard, unknown-field rejection on writes, `/api/v1`
+  prefix, `GET /routes`. Room rename keeps the old slug as a resolving
+  alias. CLI gains `import-dir`, `embed-pending`, `provenance`,
+  `room rename`, and entity/category/trust flags.
+- **LongMemEval-S harness (item 1)**: `scripts/longmemeval.ts`
+  mirrors the published session-as-one-memory methodology (fresh
+  store per question, fusion limit 50, boosts off, zero LLM calls),
+  resumable raw JSONL + summary (recall_any/recall_all/coverage @5/@10,
+  miss@50, per-type). Pilot result: see
+  `benchmarks/longmemeval/results/pilot-5/summary.json` (subset pilot;
+  full-500 figures are not claimed from it).
+
+Suite: 227 tests pass (15 new in `tests/parity-v38.test.ts` covering
+the above, including HTTP Streamable MCP, read-only token, host
+guard, tamper detection, defer-embed portions, and batch routing);
+strict tsc clean; Node smoke PASS. One real bug caught by the new
+tests: the recall candidate-cache key omitted the new scope fields,
+so a `minTrust`/`entities` recall could be served another scope's
+cached candidates — fixed in the cache key.
