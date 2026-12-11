@@ -22,6 +22,7 @@ import type {
   ConsolidateResult,
   ContradictionPairInfo,
   DoctorReport,
+  EmbedPendingResult,
   DocumentDuplicatePair,
   DocumentIngestOptions,
   DocumentSearchResult,
@@ -35,6 +36,8 @@ import type {
   ForgetOptions,
   FullExport,
   FullImportResult,
+  ImportDirectoryOptions,
+  ImportDirectoryResult,
   ImportResult,
   LifecycleOptions,
   LifecycleResult,
@@ -46,6 +49,7 @@ import type {
   OrphanInfo,
   OrphanOptions,
   PrivacyMode,
+  ProvenanceReport,
   PruneOptions,
   PruneResult,
   QueryResult,
@@ -70,6 +74,7 @@ import type {
   UpdateInput,
   UpsertDocumentInput,
   VerifyReport,
+  WikilinkRef,
 } from './types.js';
 import type { AuthorType, MemoryType } from './types.js';
 import { SQLiteStore, contentValueHash } from './store.js';
@@ -90,7 +95,9 @@ import {
   validateSourceType,
   validateTags,
 } from './validate.js';
-import { executeRecall, executeSearch, executeUnifiedRecall, type RecallDeps } from './recall.js';
+import { executeRecall, executeSearch, executeUnifiedRecall, validateEntities, type RecallDeps } from './recall.js';
+import { parseWikilinks, slugifyTitle, sourceHashFor } from './store-support.js';
+import { importDirectoryOf } from './batch-import.js';
 import { RecallCache } from './recall-cache.js';
 import { CachedEmbeddingProvider } from '../embeddings/cached.js';
 import { detectSecretKinds, maskSecrets } from './privacy.js';
@@ -168,6 +175,8 @@ export class RMemory {
   private recallCache: RecallCache;
   private embeddingCache: CachedEmbeddingProvider | null = null;
   private readOnlyFlag = false;
+  private dedupeOnInsert = false;
+  private dedupeThreshold = 0.95;
 
   constructor(config: RMemoryConfig) {
     if (!config || !config.embeddingProvider) throw new TypeError('RMemory requires an embeddingProvider');
@@ -181,6 +190,12 @@ export class RMemory {
       this.provider = this.embeddingCache;
     }
     this.readOnlyFlag = config.readOnly === true;
+    this.dedupeOnInsert = config.dedupeOnInsert === true;
+    if (config.dedupeThreshold !== undefined) {
+      const t = config.dedupeThreshold;
+      if (typeof t !== 'number' || Number.isNaN(t) || t < 0 || t > 1) throw new RangeError('dedupeThreshold must be in [0, 1]');
+      this.dedupeThreshold = t;
+    }
     this.store = new SQLiteStore(config.dbPath, this.collectionName, this.provider.dimensions, {
       readOnly: this.readOnlyFlag,
       ann: config.ann ?? 'auto',
@@ -264,8 +279,40 @@ export class RMemory {
   }
 
   private ensureRoom(slugInput: string, title?: string): Room {
-    const slug = validateRoomSlug(slugInput);
+    const slug = this.store.resolveRoomSlug(validateRoomSlug(slugInput));
     return this.store.createRoom(slug, title ?? slug, null);
+  }
+
+  /** Recursively masks secret-looking strings inside metadata values. */
+  private maskMetadataValues(value: unknown, depth = 0): unknown {
+    if (typeof value === 'string') return this.applyPrivacy(value).text;
+    if (Array.isArray(value)) {
+      return depth >= 5 ? value : value.map((v) => this.maskMetadataValues(v, depth + 1));
+    }
+    if (value !== null && typeof value === 'object') {
+      if (depth >= 5) return value;
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        out[k] = this.maskMetadataValues(v, depth + 1);
+      }
+      return out;
+    }
+    return value;
+  }
+
+  /** Resolves `[[target]]` wikilinks in content against document ids/titles/slugs. */
+  private resolveWikilinks(content: string): WikilinkRef[] {
+    const targets = parseWikilinks(content);
+    if (targets.length === 0) return [];
+    const docs = this.listDocuments({ limit: 1000 });
+    return targets.map((target) => {
+      const wanted = slugifyTitle(target);
+      const hit =
+        docs.find((d) => d.id === target) ??
+        docs.find((d) => slugifyTitle(d.title) === wanted) ??
+        docs.find((d) => d.title === target);
+      return { target, documentId: hit?.id ?? null, title: hit?.title ?? null };
+    });
   }
 
   /**
@@ -301,6 +348,9 @@ export class RMemory {
     room?: string;
     validFrom?: number | null;
     validUntil?: number | null;
+    entities?: string[];
+    category?: string;
+    deferEmbed?: boolean;
     createdAt?: number;
     /** Cosine auto-linking against the corpus (default: true). Set false for bulk imports. */
     autoLink?: boolean;
@@ -314,9 +364,20 @@ export class RMemory {
     const tags = validateTags(input.tags).map((tag) => this.applyPrivacy(tag).text);
     const memoryType = resolveMemoryType(input.memoryType ?? input.type, content);
     const importance = input.importance === undefined ? 0.5 : validateImportance(input.importance);
-    const author = input.author === undefined ? null : validateAuthor(input.author);
+    const author =
+      input.author === undefined ? null : this.applyPrivacy(validateAuthor(input.author)).text;
     const authorType = validateAuthorType(input.authorType, 'agent');
     const sourceType = validateSourceType(input.sourceType, 'user');
+    const source = input.source === undefined ? null : this.applyPrivacy(input.source).text;
+    const entities = input.entities !== undefined ? validateEntities(input.entities) : [];
+    let category: string | null = null;
+    if (input.category !== undefined) {
+      if (typeof input.category !== 'string' || input.category.trim().length === 0) {
+        throw new TypeError('category must be a non-empty string');
+      }
+      if (input.category.length > 128) throw new RangeError('category must be at most 128 characters');
+      category = input.category.trim();
+    }
 
     const hash = contentValueHash(content);
     if (!input.id) {
@@ -332,19 +393,44 @@ export class RMemory {
     }
 
     const id = input.id || randomUUID();
-    const metadata: Record<string, unknown> = { ...(input.metadata ?? {}) };
+    const metadata = this.maskMetadataValues(input.metadata ?? {}) as Record<string, unknown>;
     if (privacy.kinds.length > 0) {
       metadata.redacted = { kinds: privacy.kinds };
     }
+    const wikilinks = this.resolveWikilinks(content);
+    if (wikilinks.length > 0) {
+      metadata.wikilinks = wikilinks;
+    }
 
-    let embedding: number[];
-    if (input.embedding) {
+    const deferEmbed = input.deferEmbed === true && !input.embedding && !input.image;
+    let embedding: number[] | null;
+    if (deferEmbed) {
+      embedding = null;
+      metadata.deferredEmbedding = true;
+    } else if (input.embedding) {
       embedding = input.embedding;
     } else if (input.image) {
       embedding = await this.provider.embedImage(input.image);
       metadata._hasImage = true;
     } else {
       embedding = await this.provider.embedText(content, 'passage');
+    }
+
+    if (embedding !== null && this.dedupeOnInsert && !input.id) {
+      try {
+        const top = this.store.queryVector(embedding, 1, {})[0];
+        if (top && top.similarity !== undefined && top.similarity >= this.dedupeThreshold && !top.memory.pinned) {
+          if (input.room) {
+            const room = this.ensureRoom(input.room);
+            this.store.linkMemoryToRoom(room.slug, top.memory.id, author);
+            this.invalidateRecallCache();
+          }
+          this.store.appendTimeline(top.memory.id, 'deduped', { similarity: top.similarity });
+          return top.memory.id;
+        }
+      } catch {
+        /* dedupe is best-effort and must never fail a write */
+      }
     }
 
     this.store.insertMemory({
@@ -358,8 +444,10 @@ export class RMemory {
       pinned: input.pinned === true,
       author,
       authorType,
-      source: input.source ?? null,
+      source,
       sourceType,
+      entities,
+      category,
       slug: input.slug ?? null,
       validFrom: input.validFrom ?? null,
       validUntil: input.validUntil ?? null,
@@ -369,13 +457,20 @@ export class RMemory {
     this.invalidateRecallCache();
     this.store.appendTimeline(id, 'created', { memoryType });
     if (privacy.kinds.length > 0) this.store.appendTimeline(id, 'redacted', { kinds: privacy.kinds });
+    if (deferEmbed) this.store.appendTimeline(id, 'embed_deferred', {});
+    if (wikilinks.length > 0) {
+      this.store.appendTimeline(id, 'wikilinks', {
+        count: wikilinks.length,
+        documentIds: wikilinks.map((w) => w.documentId).filter((v): v is string => v !== null),
+      });
+    }
 
     if (input.room) {
       const room = this.ensureRoom(input.room);
       this.store.linkMemoryToRoom(room.slug, id, author);
     }
 
-    if (input.autoLink !== false) {
+    if (embedding !== null && input.autoLink !== false) {
       try {
         const neighbours = this.store.queryVector(embedding, 21, {});
         for (const hit of neighbours) {
@@ -402,7 +497,25 @@ export class RMemory {
    * @throws RangeError on an out-of-range limit or decayFactor
    */
   async recall(options: RecallOptions): Promise<QueryResult[]> {
-    return executeRecall(this.recallDeps(), options);
+    const hits = await executeRecall(this.recallDeps(), options);
+    if (options.enrich === true) this.attachEnrichedDocuments(hits);
+    return hits;
+  }
+
+  /** Attaches wikilinked document excerpts to hits that carry resolved wikilinks. */
+  private attachEnrichedDocuments(hits: QueryResult[]): void {
+    for (const hit of hits) {
+      const refs = hit.memory.metadata.wikilinks;
+      if (!Array.isArray(refs)) continue;
+      const enriched: QueryResult['enrichedDocuments'] = [];
+      for (const ref of refs as WikilinkRef[]) {
+        if (!ref || typeof ref !== 'object' || !ref.documentId) continue;
+        const doc = this.getDocument(ref.documentId);
+        if (!doc) continue;
+        enriched.push({ documentId: doc.id, title: doc.title, excerpt: doc.content.slice(0, 800) });
+      }
+      if (enriched.length > 0) hit.enrichedDocuments = enriched;
+    }
   }
 
   /**
@@ -523,6 +636,7 @@ export class RMemory {
         applyPrivacy: (text) => this.applyPrivacy(text),
         assertNotTombstoned: (content) => this.assertNotTombstoned(content),
         invalidateRecallCache: () => this.invalidateRecallCache(),
+        resolveWikilinks: (content) => this.resolveWikilinks(content),
       },
       id,
       input,
@@ -683,6 +797,18 @@ export class RMemory {
   updateRoom(slug: string, patch: { title?: string; description?: string | null }): boolean {
     this.assertWritable('update a room');
     return updateRoomOf(this.store, slug, patch);
+  }
+
+  /**
+   * Renames a room slug. The old slug becomes an alias that keeps
+   * resolving to the room (recall/list/remember with the old slug still
+   * work). Returns false when the room is unknown.
+   */
+  renameRoom(oldSlug: string, newSlug: string): boolean {
+    this.assertWritable('rename a room');
+    const renamed = this.store.renameRoom(validateRoomSlug(oldSlug), validateRoomSlug(newSlug));
+    if (renamed) this.invalidateRecallCache();
+    return renamed;
   }
 
   /** Deletes a room and its links; the memories themselves are kept. */
@@ -1033,18 +1159,92 @@ export class RMemory {
   }
 
   /** Streaming JSONL import from any sync/async line iterable (see portability layer). */
-  async importJSONLStream(lines: Iterable<string> | AsyncIterable<string>): Promise<ImportResult> {
+  async importJSONLStream(
+    lines: Iterable<string> | AsyncIterable<string>,
+    options: { deferEmbed?: boolean } = {},
+  ): Promise<ImportResult> {
     this.assertWritable('import memories');
-    const result = await importMemoriesJSONLStream(this.portabilityDeps(), lines);
+    const result = await importMemoriesJSONLStream(this.portabilityDeps(), lines, options);
     if (result.imported > 0) this.invalidateRecallCache();
     return result;
   }
 
-  async importJSONL(text: string): Promise<ImportResult> {
-
-    this.assertWritable('import memories');    const result = await importMemoriesJSONL(this.portabilityDeps(), text);
+  async importJSONL(text: string, options: { deferEmbed?: boolean } = {}): Promise<ImportResult> {
+    this.assertWritable('import memories');
+    const result = await importMemoriesJSONL(this.portabilityDeps(), text, options);
     if (result.imported > 0) this.invalidateRecallCache();
     return result;
+  }
+
+  /**
+   * Embeds memories stored without embeddings (deferred import),
+   * oldest first, up to `limit` rows. Returns how many were embedded in
+   * this call and how many remain pending.
+   */
+  async embedPending(limit = 100): Promise<EmbedPendingResult> {
+    this.assertWritable('embed pending memories');
+    const bounded = Math.max(1, Math.min(10000, Math.floor(limit) || 100));
+    const rows = this.store.fetchPendingEmbeddings(bounded);
+    if (rows.length === 0) return { embedded: 0, remaining: 0 };
+    const embeddings = await this.provider.embedTexts(
+      rows.map((r) => r.content),
+      'passage',
+    );
+    rows.forEach((row, i) => {
+      const memory = this.store.getMemory(row.id);
+      if (!memory) return;
+      const metadata = { ...memory.metadata };
+      delete metadata.deferredEmbedding;
+      this.store.updateMemory(row.id, { embedding: embeddings[i], metadata });
+      this.store.appendTimeline(row.id, 'embedded', {});
+    });
+    this.invalidateRecallCache();
+    return { embedded: rows.length, remaining: this.store.countPendingEmbeddings() };
+  }
+
+  /**
+   * Batch-imports a directory tree: `.md`/`.pdf`/`.docx`/`.xlsx` become
+   * documents, `.txt` is split into sentences and stored as memories,
+   * `.jsonl` goes through the JSONL importer. See `ImportDirectoryOptions`.
+   */
+  async importDirectory(dirPath: string, options: ImportDirectoryOptions = {}): Promise<ImportDirectoryResult> {
+    this.assertWritable('import a directory');
+    const result = await importDirectoryOf(this, dirPath, options);
+    if (result.memoriesCreated > 0 || result.documents > 0) this.invalidateRecallCache();
+    return result;
+  }
+
+  /**
+   * Tamper-evidence report for one memory: stored provenance hash vs the
+   * hash recomputed from current fields, wikilinks, timeline, edges, and
+   * rooms. Returns null when the id is unknown.
+   */
+  provenance(id: string): ProvenanceReport | null {
+    const memory = this.store.getMemory(id);
+    if (!memory) return null;
+    const expectedSourceHash = sourceHashFor({
+      content: memory.content,
+      author: memory.author,
+      authorType: memory.authorType,
+      source: memory.source,
+      sourceType: memory.sourceType,
+      createdAt: memory.createdAt,
+      memoryType: memory.memoryType,
+    });
+    const storedRefs = memory.metadata.wikilinks;
+    const wikilinks: WikilinkRef[] = Array.isArray(storedRefs)
+      ? (storedRefs as WikilinkRef[])
+      : this.resolveWikilinks(memory.content);
+    return {
+      memory,
+      sourceHash: memory.sourceHash,
+      expectedSourceHash,
+      hashMatches: memory.sourceHash !== null && memory.sourceHash === expectedSourceHash,
+      wikilinks,
+      timeline: this.timeline(id, 200),
+      edges: this.edgesFor(id),
+      rooms: this.store.roomsForMemory(id),
+    };
   }
 
   exportAll(): FullExport {

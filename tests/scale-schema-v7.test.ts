@@ -71,8 +71,8 @@ function schemaVersion(db: Database): number {
 }
 
 describe('schema v7 scale indexes', () => {
-  it('fresh databases land on v8 (through v7) with the composite indexes and without the superseded one', () => {
-    expect(SCHEMA_VERSION).toBe(8);
+  it('fresh databases land on the current schema (through v7) with the composite indexes and without the superseded one', () => {
+    expect(SCHEMA_VERSION).toBe(9);
     const dir = makeDir();
     const dbPath = join(dir, 'test.db');
     try {
@@ -82,7 +82,7 @@ describe('schema v7 scale indexes', () => {
 
       const db = rawDb(dbPath);
       try {
-        expect(schemaVersion(db)).toBe(8);
+        expect(schemaVersion(db)).toBe(9);
         const indexes = indexNames(db);
         expect(indexes).toContain(`idx_${MEM_TABLE}_dep_created`);
         expect(indexes).toContain(`idx_${MEM_TABLE}_type_recent`);
@@ -129,8 +129,8 @@ describe('schema v7 scale indexes', () => {
 
       const after = rawDb(dbPath);
       try {
-        // v6-shaped fixture migrates through v6 -> v7 (indexes) -> v8 (quantized shadow).
-        expect(schemaVersion(after)).toBe(8);
+        // v6-shaped fixture migrates through v6 -> v7 (indexes) -> v8 (quantized shadow) -> v9 (provenance).
+        expect(schemaVersion(after)).toBe(9);
         const indexes = indexNames(after);
         expect(indexes).toContain(`idx_${MEM_TABLE}_dep_created`);
         expect(indexes).not.toContain(`idx_${MEM_TABLE}_deprecated`);

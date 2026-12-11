@@ -92,9 +92,15 @@ function scopeFrom(options: {
   after?: number;
   before?: number;
   excludeIds?: string[];
+  minTrust?: number;
+  entities?: string[];
+  category?: string;
 }): MemoryScope {
   const type = options.memoryType ?? options.type;
   if (type !== undefined && !isMemoryType(type)) throw new TypeError(`Invalid memory type '${String(type)}'`);
+  if (options.minTrust !== undefined && (typeof options.minTrust !== 'number' || Number.isNaN(options.minTrust) || options.minTrust < 0 || options.minTrust > 1)) {
+    throw new RangeError('minTrust must be a number in [0, 1]');
+  }
   return {
     filter: options.filter,
     room: options.room !== undefined ? validateRoomSlug(options.room) : undefined,
@@ -104,7 +110,22 @@ function scopeFrom(options: {
     after: validateEpochMs(options.after, 'after'),
     before: validateEpochMs(options.before, 'before'),
     excludeIds: options.excludeIds,
+    minTrust: options.minTrust,
+    entities: options.entities !== undefined ? validateEntities(options.entities) : undefined,
+    category: options.category,
   };
+}
+
+export function validateEntities(entities: string[]): string[] {
+  if (!Array.isArray(entities)) throw new TypeError('entities must be an array of strings');
+  const out: string[] = [];
+  for (const e of entities) {
+    if (typeof e !== 'string' || e.trim().length === 0) throw new TypeError('Each entity must be a non-empty string');
+    if (e.length > 128) throw new RangeError('Each entity must be at most 128 characters');
+    if (!out.includes(e)) out.push(e);
+  }
+  if (out.length > 32) throw new RangeError('At most 32 entities are allowed');
+  return out;
 }
 
 function stableStringify(value: unknown): string {
@@ -142,6 +163,9 @@ function cacheKeyFor(
       before: scope.before ?? null,
       excludeIds: scope.excludeIds ? [...scope.excludeIds] : null,
       includeDeprecated: scope.includeDeprecated === true,
+      minTrust: scope.minTrust ?? null,
+      entities: scope.entities ? [...scope.entities].sort() : null,
+      category: scope.category ?? null,
     }),
   ].join('\n');
   return createHash('sha256').update(material).digest('hex');
@@ -187,30 +211,39 @@ export async function executeRecall(deps: RecallDeps, options: RecallOptions): P
 
   const needsVector = strategy !== 'fts5';
   const needsLexical = strategy !== 'vector' && isTextQuery;
+  if (options.deadlineMs !== undefined && (!Number.isFinite(options.deadlineMs) || options.deadlineMs <= 0)) {
+    throw new RangeError('deadlineMs must be a finite number > 0');
+  }
+  const deadlineAt = options.deadlineMs !== undefined ? Date.now() + options.deadlineMs : Number.POSITIVE_INFINITY;
+  const pastDeadline = () => Date.now() >= deadlineAt;
   if (deps.getDataVersion) deps.cache.syncDataVersion(deps.getDataVersion());
   // ANN (HNSW) takes precedence over the quantized shadow index when both
   // are configured: queryVector already dispatches to ANN, which has the
   // better latency/quality trade-off at scale.
   const useQuantized = options.quantized === true && !deps.store.getIsAnnEnabled();
   const quantizedMode = useQuantized ? `quantized:${options.quantizedCandidates ?? 'default'}` : '';
-  const key = cacheKeyFor(strategy, totalWanted, options.query, scope, quantizedMode);
+  // Deadline-truncated candidate sets must not poison the untruncated cache (or vice versa).
+  const modeKey = quantizedMode + (options.deadlineMs !== undefined ? '|deadline' : '');
+  const key = cacheKeyFor(strategy, totalWanted, options.query, scope, modeKey);
 
   let candidateSet = deps.cache.get(key);
   if (!candidateSet) {
     let queryEmbedding: number[] | undefined;
-    if (needsVector) {
+    if (needsVector && !pastDeadline()) {
       queryEmbedding = isTextQuery
         ? await deps.provider.embedText(options.query as string, 'query')
         : await deps.provider.embedImage(options.query as Buffer | Uint8Array);
     }
-    const vectorHits: CachedHit[] = needsVector && queryEmbedding
+    const vectorHits: CachedHit[] = needsVector && queryEmbedding && !pastDeadline()
       ? (useQuantized
           ? deps.store.queryVectorQuantized(queryEmbedding, candidateLimit, scope, { candidateK: options.quantizedCandidates })
           : deps.store.queryVector(queryEmbedding, candidateLimit, scope)).map(toCachedHit)
       : [];
-    const lexicalHits: CachedHit[] = needsLexical ? deps.store.queryLexical(options.query as string, candidateLimit, scope, 'and').map(toCachedHit) : [];
+    const lexicalHits: CachedHit[] = needsLexical && !pastDeadline() ? deps.store.queryLexical(options.query as string, candidateLimit, scope, 'and').map(toCachedHit) : [];
     candidateSet = { vectorHits, lexicalHits };
-    deps.cache.set(key, candidateSet);
+    // Never cache a deadline-truncated set: it is incomplete by
+    // construction and would poison later identical-mode calls.
+    if (!pastDeadline()) deps.cache.set(key, candidateSet);
   }
 
   const candidates = new Map<string, Candidate>();
@@ -490,6 +523,7 @@ export async function executeUnifiedRecall(deps: RecallDeps, options: UnifiedRec
       memoryType: options.memoryType,
       filter: options.filter,
       explain: options.explain,
+      deadlineMs: options.deadlineMs,
       relatedDepth: options.relatedDepth,
       relatedRelation: options.relatedRelation,
       pack: false,

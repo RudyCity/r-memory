@@ -24,8 +24,8 @@ Global flags: --db <path>  --collection <name>  --provider <local|siglip|openai|
 Env: RMEM_DB, RMEM_COLLECTION, RMEM_PROVIDER, RMEM_FAKE_DIMS
 
 Memory:
-  remember <content...> [--tags a,b] [--type T] [--room R] [--author A] [--pinned] [--importance N]
-  recall <query...> [--limit N] [--strategy fusion|vector|fts5|hybrid|graph] [--room R] [--tags a,b] [--explain]
+  remember <content...> [--tags a,b] [--type T] [--room R] [--author A] [--pinned] [--importance N] [--entities a,b] [--category C] [--defer-embed]
+  recall <query...> [--limit N] [--strategy fusion|vector|fts5|hybrid|graph] [--room R] [--tags a,b] [--explain] [--min-trust N] [--entity a,b] [--category C] [--enrich]
   search <query...> [--limit N]
   list [--limit N] [--tag T] [--include-deprecated]
   get <id>
@@ -33,11 +33,11 @@ Memory:
   forget <id> [--hard] [--reason wrong]
   restore <id>
   pin <id> | unpin <id>
-  stats | count | timeline <id>
+  stats | count | timeline <id> | provenance <id>
   tags [list] | tag rename <a> <b> | tag delete <t>
 
 Rooms:
-  room create <slug> [title...] | room list | room recall <slug> <query...>
+  room create <slug> [title...] | room list | room recall <slug> <query...> | room rename <old> <new>
 
 Documents:
   doc add <path> [--type pdf|docx|xlsx|txt] [--parent <id>]
@@ -59,6 +59,8 @@ Maintenance:
 Portability:
   export [--out <file>]   (JSONL)
   import <file>           (JSONL)
+  import-dir <dir> [--no-recursive] [--dry-run] [--defer-embed] [--as-doc|--as-memory]
+  embed-pending [--limit N]
 `;
 
 interface ParsedArgs {
@@ -114,6 +116,16 @@ function flagTags(parsed: ParsedArgs): string[] | undefined {
   return raw ? raw.split(',').map((t) => t.trim()).filter(Boolean) : undefined;
 }
 
+function flagEntities(parsed: ParsedArgs): string[] | undefined {
+  const raw = flagStr(parsed, 'entities') ?? flagStr(parsed, 'entity');
+  return raw ? raw.split(',').map((t) => t.trim()).filter(Boolean) : undefined;
+}
+
+function flagNum(parsed: ParsedArgs, name: string): number | undefined {
+  const v = flagStr(parsed, name);
+  return v === undefined ? undefined : Number(v);
+}
+
 function inferDocType(path: string): 'pdf' | 'docx' | 'xlsx' | 'txt' {
   const ext = extname(path).toLowerCase();
   if (ext === '.pdf') return 'pdf';
@@ -150,6 +162,9 @@ async function main(argv: string[]): Promise<number> {
           pinned: flagBool(parsed, 'pinned') || undefined,
           importance: (() => { const v = flagStr(parsed, 'importance'); return v === undefined ? undefined : Number(v); })(),
           sourceType: flagStr(parsed, 'source-type') as SourceType | undefined,
+          entities: flagEntities(parsed),
+          category: flagStr(parsed, 'category'),
+          deferEmbed: flagBool(parsed, 'defer-embed') || undefined,
         });
         out({ id }, `remembered: ${id}`);
         return 0;
@@ -165,6 +180,10 @@ async function main(argv: string[]): Promise<number> {
           tags: flagTags(parsed),
           explain: flagBool(parsed, 'explain') || undefined,
           relatedDepth: flagInt(parsed, 'related-depth'),
+          minTrust: flagNum(parsed, 'min-trust'),
+          entities: flagEntities(parsed),
+          category: flagStr(parsed, 'category'),
+          enrich: flagBool(parsed, 'enrich') || undefined,
         });
         out(hits, hits.map((h, i) => `[${i + 1}] score=${h.score?.toFixed(4)} ${h.memory.content}`).join('\n') || '(no results)');
         return 0;
@@ -201,6 +220,8 @@ async function main(argv: string[]): Promise<number> {
           pinned: flagBool(parsed, 'pinned') ? true : flagBool(parsed, 'unpin') ? false : undefined,
           importance: (() => { const v = flagStr(parsed, 'importance'); return v === undefined ? undefined : Number(v); })(),
           type: parseMemoryType(flagStr(parsed, 'type')),
+          entities: flagEntities(parsed),
+          category: flagStr(parsed, 'category'),
         });
         if (!updated) throw new Error(`Memory not found: ${id}`);
         out(updated, `updated: ${updated.id}`);
@@ -274,8 +295,12 @@ async function main(argv: string[]): Promise<number> {
           const query = parsed.positional.slice(3).join(' ');
           const hits = await mem.recall({ query, room: slug, limit: flagInt(parsed, 'limit', 5) });
           out(hits, hits.map((h, i) => `[${i + 1}] ${h.memory.content}`).join('\n') || '(no results)');
+        } else if (sub === 'rename') {
+          const from = requireArg(parsed, 2, 'room rename <old> <new>');
+          const to = requireArg(parsed, 3, 'room rename <old> <new>');
+          out({ renamed: mem.renameRoom(from, to) }, `renamed room ${from} -> ${to} (old slug kept as alias)`);
         } else {
-          throw new Error('Usage: room create <slug> | room list | room recall <slug> <query>');
+          throw new Error('Usage: room create <slug> | room list | room recall <slug> <query> | room rename <old> <new>');
         }
         return 0;
       }
@@ -391,8 +416,40 @@ async function main(argv: string[]): Promise<number> {
       case 'import': {
         const file = requireArg(parsed, 1, 'import <file>');
         const text = await readFile(file, 'utf8');
-        const result = await mem.importJSONL(text);
+        const result = await mem.importJSONL(text, { deferEmbed: flagBool(parsed, 'defer-embed') || undefined });
         out(result, `imported=${result.imported} skippedDuplicates=${result.skippedDuplicates} skippedTombstoned=${result.skippedTombstoned} errors=${result.errors.length}`);
+        return 0;
+      }
+      case 'import-dir': {
+        const dir = requireArg(parsed, 1, 'import-dir <dir>');
+        const result = await mem.importDirectory(dir, {
+          recursive: !flagBool(parsed, 'no-recursive'),
+          dryRun: flagBool(parsed, 'dry-run') || undefined,
+          deferEmbed: flagBool(parsed, 'defer-embed') || undefined,
+          asDoc: flagBool(parsed, 'as-doc') || undefined,
+          asMemory: flagBool(parsed, 'as-memory') || undefined,
+          room: flagStr(parsed, 'room'),
+          author: flagStr(parsed, 'author'),
+        });
+        out(
+          result,
+          `documents=${result.documents} memoryFiles=${result.memoryFiles} memoriesCreated=${result.memoriesCreated} deferred=${result.deferredEmbeddings} skipped=${result.skipped} errors=${result.errors.length}`,
+        );
+        return 0;
+      }
+      case 'embed-pending': {
+        const result = await mem.embedPending(flagInt(parsed, 'limit', 100));
+        out(result, `embedded=${result.embedded} remaining=${result.remaining}`);
+        return 0;
+      }
+      case 'provenance': {
+        const id = requireArg(parsed, 1, 'provenance <id>');
+        const report = mem.provenance(id);
+        if (!report) throw new Error(`Memory not found: ${id}`);
+        out(
+          report,
+          `hashMatches=${report.hashMatches} trust=${report.memory.trustTier} (${report.memory.trustScore}) wikilinks=${report.wikilinks.length} rooms=[${report.rooms.join(',')}]`,
+        );
         return 0;
       }
       default:

@@ -4,6 +4,26 @@ All notable changes to this project will be documented in this file. The format 
 
 ---
 
+## [3.8.0] - 2026-12-12
+
+Parity pass: provenance/trust + entities, wikilinks, defer-embed and batch import, wider MCP/HTTP surfaces, and a LongMemEval-S harness. Schema v9 migrates in place.
+
+### Added
+* **Provenance and trust (schema v9)**: `entities`/`category` first-class fields with recall filters; `trustScore`/`trustTier` assigned at write from source/author/pinned; `sourceHash` tamper-evident SHA-256 over the canonical provenance payload; `provenance(id)` reports stored vs recomputed hash, wikilinks, timeline, edges, and rooms. `recall({ minTrust, entities, category })` filters on all three.
+* **Wikilinks**: `[[doc-slug]]` references in memory content resolve to documents at write time (stored in metadata, timeline-logged); `recall({ enrich: true })` attaches linked document excerpts to hits.
+* **Room rename with aliases**: `renameRoom(old, new)` keeps the old slug resolving everywhere (recall, list, remember, getRoom).
+* **Defer-embed + batch import**: `remember({ deferEmbed: true })` and `importJSONL(text, { deferEmbed: true })` store embedding-less rows (keyword-searchable immediately); `embedPending(limit)` fills them in portions. `importDirectory(dir, options)` walks a tree routing `.md`/`.pdf`/`.docx`/`.xlsx` to documents, `.txt` to offline sentence extraction, `.jsonl` to the importer, with `dryRun`, `asDoc`/`asMemory`, and per-file errors.
+* **Surfaces**: MCP Streamable HTTP (`POST /mcp` on the HTTP server, also under `/api/v1`) with read-only-token tool filtering; 18 new MCP tools (capture, extract, verify, repair, dream, prune, lifecycle, graph neighbors/edges, timeline, provenance, tags, documents, room search/rename, feedback, embed-pending, import-dir, skills, forget-by-tag); HTTP routes for verify/repair, capture, graph, lifecycle, prune/orphans, feedback, tags, doc similar/duplicates, room search/rename, embed-pending, import-dir, provenance, and `GET /routes`.
+* **HTTP hardening**: dual tokens (`RMEM_AUTH_TOKEN` admin + `RMEM_READONLY_TOKEN` read-only, 403 on writes), loopback Host-header guard, unknown-field rejection on write routes, optional `/api/v1` prefix on every route.
+* **LongMemEval-S harness** (`bun run eval:longmemeval`): session-as-one-memory retrieval eval mirroring the published methodology (fusion, limit 50, boosts off), resumable raw JSONL + summary with recall_any/recall_all/coverage and miss@50.
+
+### Changed
+* Privacy masking now also covers metadata values, `author`, and `source` (previously content/tags only).
+* Opt-in `dedupeOnInsert` config: near-identical writes (cosine >= threshold, default 0.95) return the existing id; pinned memories are never deduplicated against.
+
+### Fixed
+* Recall candidate-cache key now includes `minTrust`/`entities`/`category` scope (previously a filtered recall could be served another scope's cached candidates).
+
 ## [3.7.1] - 2026-12-11
 
 ANN default decision + multi-process staleness guard + CI matrix.

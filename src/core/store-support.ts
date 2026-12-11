@@ -6,6 +6,7 @@
 
 import { createHash } from 'node:crypto';
 import type { SqlParam } from '../database/driver.js';
+import type { AuthorType, SourceType, TrustTier } from './types.js';
 
 /** Normalized value form used for verbatim dedup and tombstone hashing. */
 export function normalizeContentValue(content: string): string {
@@ -15,6 +16,82 @@ export function normalizeContentValue(content: string): string {
 /** SHA-256 of the normalized content - the dedup/tombstone key. */
 export function contentValueHash(content: string): string {
   return createHash('sha256').update(normalizeContentValue(content)).digest('hex');
+}
+
+/**
+ * Deterministic provenance trust score in [0, 1] assigned at write time
+ * from the declared source and author kind. Pinned memories are treated
+ * as high-trust (they are explicitly protected from aging). This is a
+ * declaration-based signal, not a verification: it records how much the
+ * writer's stated provenance should be weighted during recall.
+ */
+export function trustScoreFor(sourceType: SourceType, authorType: AuthorType, pinned: boolean): number {
+  const base: Record<SourceType, number> = {
+    system: 1.0,
+    user: 0.85,
+    import: 0.75,
+    file: 0.65,
+    url: 0.55,
+    derived: 0.45,
+    unknown: 0.35,
+  };
+  let score = base[sourceType] ?? 0.35;
+  if (authorType === 'human') score += 0.05;
+  if (pinned) score = Math.max(score, 0.9);
+  return Math.min(1, Math.round(score * 10000) / 10000);
+}
+
+export function trustTierFor(score: number): TrustTier {
+  if (score >= 0.8) return 'high';
+  if (score >= 0.5) return 'medium';
+  return 'low';
+}
+
+/**
+ * SHA-256 over the canonical provenance payload of a memory. Tampering
+ * with content/author/source columns after write changes the recomputed
+ * hash, which `provenance()` reports as a mismatch.
+ */
+export function sourceHashFor(parts: {
+  content: string;
+  author: string | null;
+  authorType: AuthorType;
+  source: string | null;
+  sourceType: SourceType;
+  createdAt: number;
+  memoryType: string;
+}): string {
+  const canonical = JSON.stringify([
+    parts.content,
+    parts.author,
+    parts.authorType,
+    parts.source,
+    parts.sourceType,
+    parts.createdAt,
+    parts.memoryType,
+  ]);
+  return createHash('sha256').update(canonical).digest('hex');
+}
+
+/** `[[target]]` wikilink references inside memory content (deduplicated, in order). */
+export function parseWikilinks(content: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const match of content.matchAll(/\[\[([^\[\]\n]{1,200})\]\]/g)) {
+    const target = match[1].trim();
+    if (target.length === 0 || seen.has(target)) continue;
+    seen.add(target);
+    out.push(target);
+  }
+  return out;
+}
+
+/** Slug form used to resolve `[[doc-slug]]` wikilinks against document titles. */
+export function slugifyTitle(title: string): string {
+  return title
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, '-')
+    .replace(/^-+|-+$/g, '');
 }
 
 /** Restrict collection and JSON-filter identifiers before assembling SQLite statements. */

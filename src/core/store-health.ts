@@ -158,6 +158,17 @@ export class HealthStore {
       status: expired === 0 ? 'ok' : 'warn',
       detail: `${expired} expired cache row(s) pending reap`,
     });
+    const pendingEmbeddings = this.count(
+      `SELECT COUNT(*) AS c FROM ${t.memories} WHERE embedding IS NULL AND deprecated_at IS NULL`,
+    );
+    checks.push({
+      name: 'pending_embeddings',
+      status: pendingEmbeddings === 0 ? 'ok' : 'warn',
+      detail:
+        pendingEmbeddings === 0
+          ? 'no deferred-embed memories waiting'
+          : `${pendingEmbeddings} memory(ies) stored without embeddings; run embedPending()`,
+    });
     checks.push({
       name: 'row_counts',
       status: 'ok',

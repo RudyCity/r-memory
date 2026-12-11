@@ -120,6 +120,8 @@ findable as keywords too.
 | `recordSkillUsage(slug)` / `approveSkill(slug)` | Skill usage counter and approval flag. |
 | `roomSummary(slug)` / `saveRoomSummaryDocument(slug)` | Deterministic type-grouped room digest; optionally stored as a searchable document. |
 | `capture(input)` / `captureStatus()` / `extractQueueRun(options?)` | Queue raw conversation turns, then extract them into memories later (offline sentence splitting by default, or a custom extractor) under a budget with retries. |
+| `provenance(id)` | Tamper-evidence report: stored `sourceHash` vs recomputed, wikilinks, timeline, edges, rooms. |
+| `embedPending(limit?)` / `importDirectory(dir, options?)` | Fill deferred embeddings in portions; batch-import a directory tree (`.md`/pdf/docx/xlsx → documents, `.txt` → sentence extraction, `.jsonl` → importer) with `dryRun`/`asDoc`/`asMemory`/`deferEmbed`. |
 
 ### Memory fields
 
@@ -129,7 +131,12 @@ findable as keywords too.
 `importance` (0–1, default 0.5), `pinned`, `author`, `authorType`
 (`human` \| `agent`), `source`, `sourceType` (`user`, `url`, `file`,
 `import`, `derived`, `system`, `unknown`), `slug`, `accessCount`,
-`recallCount`, `lastAccessedAt`, `deprecatedAt`, `validFrom`, `validUntil`.
+`recallCount`, `lastAccessedAt`, `deprecatedAt`, `validFrom`, `validUntil`,
+`entities` (string[], filterable), `category` (string | null, filterable),
+`trustScore`/`trustTier` (provenance trust assigned at write; filter with
+`recall({ minTrust })`), `sourceHash` (tamper-evident; see `provenance()`).
+Content may carry `[[doc-slug]]` wikilinks, resolved to documents at write
+time and attached to hits with `recall({ enrich: true })`.
 
 Validation: content must be a non-empty string (≤100k chars), ≤20 tags
 (≤50 chars each), importance within [0, 1].
@@ -220,6 +227,14 @@ r-memory doctor
 r-memory-serve --port 8767
 curl -X POST localhost:8767/recall -d '{"query":"deploy"}' -H 'content-type: application/json'
 ```
+
+The HTTP server also speaks **MCP Streamable HTTP** (`POST /mcp`, JSON-RPC
+2025-06-18) and accepts an optional `/api/v1` prefix on every route;
+`GET /routes` lists the surface. Set `RMEM_READONLY_TOKEN` for a second
+bearer token that may only read (write routes return 403; MCP write tools
+are filtered out). On loopback binds, non-loopback `Host` headers are
+rejected (DNS-rebinding guard), and write routes reject unknown fields.
+See `docs/http-tls.md` for putting TLS in front of it.
 
 MCP read tools wrap stored text in `<r-memory-stored-data>` fences (disable
 with `RMEM_MCP_FENCE=0`); `RMEM_MCP_READONLY=1` refuses write tools.
@@ -344,15 +359,16 @@ of the same normalized value is refused with `RejectedValueError` until
   `memories`) get their own prefixed tables inside it.
 - WAL mode with `synchronous = NORMAL`: commits are atomic without an
   fsync per transaction.
-- Schema v8 migrates earlier databases in place on open: a denormalized
+- Schema v9 migrates earlier databases in place on open: a denormalized
   `tags_text` column joins the FTS index (content + tags + type become
   keyword-searchable), chunks gain char offsets and a vec0 chunk index,
   typed columns/tags/types are backfilled from metadata, legacy
   document-as-memory rows are moved into the document tables, the
   capture-queue/skill-registry/document-hierarchy columns are added,
   composite scale indexes serve list/count walks without sorting, and an
-  int8-quantized shadow index backs quantized recall. No data loss by
-  design. Point-in-time recall (`at`) also intersects each memory's
+  int8-quantized shadow index backs quantized recall, and (v9) entities,
+  category, trust score, and source hash columns are backfilled from
+  metadata/provenance fields. No data loss by design. Point-in-time recall (`at`) also intersects each memory's
   `validFrom`/`validUntil` interval. Full export bundles (v4) carry
   tombstones, timeline, capture queue, and the skill registry alongside
   memories/documents; v3 bundles still import.
@@ -371,10 +387,11 @@ of the same normalized value is refused with `RejectedValueError` until
 
 ```bash
 bun run build           # tsc → dist/
-bun test                # 205 tests (bun:test, no model downloads)
+bun test                # 227 tests (bun:test, no model downloads)
 bun run test:node       # Node + better-sqlite3 smoke over dist/
 bun run bench           # latency/throughput harness (fake embedder, counts 100,1000,10000)
-bun run eval:quality    # paraphrase recall@1/@5 with the real local model (16 planted pairs)
+bun run eval:quality    # paraphrase recall@1/@5 with the real local model (52 planted pairs)
+bun run eval:longmemeval # LongMemEval-S retrieval harness (see benchmarks/longmemeval/)
 RMEM_REAL_MODEL=1 bun run smoke:model   # opt-in real local model round-trips (text + SigLIP)
 bun run example         # text + multimodal demo (downloads models on first run)
 bun run example:document

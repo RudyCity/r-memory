@@ -9,7 +9,8 @@
  */
 
 import type { SqliteDriver } from '../database/driver.js';
-import { contentValueHash, toRowid } from './store-support.js';
+import { contentValueHash, sourceHashFor, toRowid, trustScoreFor } from './store-support.js';
+import type { AuthorType, SourceType } from './types.js';
 
 /** Per-collection table names (legacy naming kept for on-disk compatibility). */
 export interface StoreTables {
@@ -25,6 +26,7 @@ export interface StoreTables {
   edges: string;
   rooms: string;
   roomMemories: string;
+  roomAliases: string;
   timeline: string;
   tombstones: string;
   documents: string;
@@ -58,10 +60,14 @@ export interface MemoryRow {
   valid_from: number | null;
   valid_until: number | null;
   content_hash: string | null;
+  entities: string;
+  category: string | null;
+  source_hash: string | null;
+  trust_score: number;
 }
 
 export const MEMORY_COLUMNS =
-  'id, content, metadata, created_at, updated_at, memory_type, importance, pinned, author, author_type, source, source_type, slug, access_count, recall_count, last_accessed_at, deprecated_at, valid_from, valid_until, content_hash';
+  'id, content, metadata, created_at, updated_at, memory_type, importance, pinned, author, author_type, source, source_type, slug, access_count, recall_count, last_accessed_at, deprecated_at, valid_from, valid_until, content_hash, entities, category, source_hash, trust_score';
 
 export function buildStoreTables(collectionName: string): StoreTables {
   return {
@@ -76,6 +82,7 @@ export function buildStoreTables(collectionName: string): StoreTables {
     edges: `memory_edges_${collectionName}`,
     rooms: `rooms_${collectionName}`,
     roomMemories: `room_memories_${collectionName}`,
+    roomAliases: `room_aliases_${collectionName}`,
     timeline: `timeline_${collectionName}`,
     tombstones: `rejected_values_${collectionName}`,
     documents: `documents_${collectionName}`,
@@ -136,6 +143,10 @@ export function buildStoreTables(collectionName: string): StoreTables {
         room_slug TEXT NOT NULL, memory_id TEXT NOT NULL, author TEXT,
         created_at INTEGER NOT NULL,
         PRIMARY KEY (room_slug, memory_id)
+      );
+      CREATE TABLE IF NOT EXISTS ${t.roomAliases} (
+        alias TEXT PRIMARY KEY, room_slug TEXT NOT NULL,
+        created_at INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS ${t.timeline} (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -296,6 +307,75 @@ export function buildStoreTables(collectionName: string): StoreTables {
     if (!vecLoaded) return;
     ensureQuantizedVecTable(db, t, dimensions);
     backfillQuantizedIndex(db, t);
+  }
+
+  /**
+   * v8 -> v9: first-class entities/category columns, provenance trust
+   * score + source hash, and the room-alias table (renamed rooms keep
+   * their old slug working). Entities/category are backfilled from
+   * metadata when present; trust and hash are computed from the stored
+   * provenance fields. Additive only.
+   */
+  export function migrateToV9(db: SqliteDriver, t: StoreTables): void {
+    ensureColumn(db, t.memories, 'entities', "TEXT NOT NULL DEFAULT '[]'");
+    ensureColumn(db, t.memories, 'category', 'TEXT');
+    ensureColumn(db, t.memories, 'source_hash', 'TEXT');
+    ensureColumn(db, t.memories, 'trust_score', 'REAL NOT NULL DEFAULT 0.5');
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS ${t.roomAliases} (
+        alias TEXT PRIMARY KEY, room_slug TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+    `);
+    const rows = db
+      .prepare(
+        `SELECT rowid, content, metadata, author, author_type, source, source_type, memory_type, pinned, created_at FROM ${t.memories}`,
+      )
+      .all<{
+        rowid: number | bigint;
+        content: string;
+        metadata: string;
+        author: string | null;
+        author_type: string;
+        source: string | null;
+        source_type: string;
+        memory_type: string;
+        pinned: number;
+        created_at: number;
+      }>();
+    if (rows.length === 0) return;
+    const update = db.prepare(
+      `UPDATE ${t.memories} SET entities = ?, category = ?, trust_score = ?, source_hash = ? WHERE rowid = ?`,
+    );
+    const runTx = db.transaction(() => {
+      for (const row of rows) {
+        let entities: string[] = [];
+        let category: string | null = null;
+        try {
+          const meta = JSON.parse(row.metadata) as Record<string, unknown>;
+          if (Array.isArray(meta.entities)) {
+            entities = meta.entities.filter((v): v is string => typeof v === 'string');
+          }
+          if (typeof meta.category === 'string') category = meta.category;
+        } catch {
+          /* keep defaults */
+        }
+        const authorType = (row.author_type === 'human' ? 'human' : 'agent') as AuthorType;
+        const sourceType = row.source_type as SourceType;
+        const trust = trustScoreFor(sourceType, authorType, row.pinned === 1);
+        const hash = sourceHashFor({
+          content: row.content,
+          author: row.author,
+          authorType,
+          source: row.source,
+          sourceType,
+          createdAt: row.created_at,
+          memoryType: row.memory_type,
+        });
+        update.run(JSON.stringify(entities), category, trust, hash, toRowid(row.rowid));
+      }
+    });
+    runTx();
   }
 
   /**

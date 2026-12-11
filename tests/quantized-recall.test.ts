@@ -102,8 +102,8 @@ function seedStore() {
 }
 
 describe('quantized vector search (store)', () => {
-  it('schema is v8 and the shadow index is populated on write', () => {
-    expect(SCHEMA_VERSION).toBe(8);
+  it('schema is v9 (through v8) and the shadow index is populated on write', () => {
+    expect(SCHEMA_VERSION).toBe(9);
     const { store, dir, dbPath, rows } = seedStore();
     try {
       const counts = store.verifyCounts();
