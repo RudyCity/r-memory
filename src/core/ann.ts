@@ -9,7 +9,7 @@
  * vec0/JS paths — ANN is strictly opt-in via store/engine config.
  */
 
-import { existsSync, renameSync, unlinkSync } from 'node:fs';
+import { existsSync, renameSync, statSync, unlinkSync } from 'node:fs';
 
 interface UsearchIndex {
   add(key: bigint | number, vector: Float32Array): void;
@@ -68,6 +68,18 @@ export class AnnIndex {
       let loaded = false;
       if (options.readOnly && !options.filePath) return null;
       if (options.filePath && existsSync(options.filePath)) {
+        // Sanity-guard before handing bytes to the native loader: tiny or
+        // implausibly large files are treated as corrupt and rebuilt,
+        // never parsed natively (a garbage file must not crash the host).
+        let plausible = false;
+        try {
+          const size = statSync(options.filePath).size;
+          const maxBytes = options.expectedCount * (options.dimensions + 1024) + 1_000_000;
+          plausible = size >= 256 && size <= maxBytes;
+        } catch {
+          plausible = false;
+        }
+        if (plausible) {
         try {
           const candidate = new module.Index({ dimensions: options.dimensions, metric: 'cos', quantization: 'i8', efConstruction: 128 });
           candidate.load(options.filePath);
@@ -77,6 +89,7 @@ export class AnnIndex {
           }
         } catch {
           loaded = false;
+        }
         }
       }
       if (!loaded) {
