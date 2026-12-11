@@ -23,6 +23,7 @@
     "test:node": "tsc && node scripts/node-smoke.mjs",
     "smoke:model": "bun run scripts/model-smoke.ts",
     "eval:quality": "bun run build && bun run scripts/quality-eval.mjs --force",
+    "eval:longmemeval": "bun run scripts/longmemeval.ts",
     "bench": "tsc && node scripts/bench.mjs",
     "example": "bun run examples/test-memory.ts",
     "example:document": "bun run examples/test-document.ts",
