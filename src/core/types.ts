@@ -227,6 +227,15 @@ export interface RMemoryConfig {
   ann?: boolean | 'auto';
   /** Row threshold for `ann: 'auto'` (default: 20000 embedded memories). */
   annAutoThreshold?: number;
+  /**
+   * Refuse/store-as-duplicate near-identical writes: when the closest
+   * existing memory has cosine >= `dedupeThreshold`, `remember` returns
+   * the existing id instead of inserting (pinned memories are never
+   * treated as duplicates). Default false (verbatim-hash dedup only).
+   */
+  dedupeOnInsert?: boolean;
+  /** Cosine threshold for `dedupeOnInsert` (default: 0.95). */
+  dedupeThreshold?: number;
 }
 
 /** Input for `remember()`. Omitted fields get typed defaults (type is inferred). */
@@ -836,6 +845,8 @@ export interface ExportEntry {
   room: string | null;
   validFrom: number | null;
   validUntil: number | null;
+  entities?: string[];
+  category?: string | null;
   createdAt: number;
   updatedAt: number;
   embedding?: number[];

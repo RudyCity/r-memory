@@ -6,7 +6,7 @@
 
 import type { MemoryInsert } from './types.js';
 import type { PreparedStatement, SqlParam, SqliteDriver } from '../database/driver.js';
-import { assertEmbeddingDimensions, contentValueHash, encodeVector, toRowid } from './store-support.js';
+import { assertEmbeddingDimensions, contentValueHash, encodeVector, sourceHashFor, toRowid, trustScoreFor } from './store-support.js';
 import type { MemoryPatch } from './store.js';
 import type { StoreTables } from './store-schema.js';
 import type { AnnIndex } from './ann.js';
@@ -35,7 +35,8 @@ insertMemory(row: MemoryInsert): void {
     for (const row of rows) {
       if (typeof row.id !== 'string' || row.id.length === 0) throw new TypeError('Memory id must be a non-empty string');
       if (typeof row.content !== 'string') throw new TypeError('Memory content must be a string');
-      assertEmbeddingDimensions(this.dimensions, row.embedding);
+      // Null embedding = deferred-embed row; embedded later by embedPending().
+      if (row.embedding !== null) assertEmbeddingDimensions(this.dimensions, row.embedding);
     }
     const now = Date.now();
     const runTx = this.db.transaction(() => {
@@ -46,10 +47,25 @@ insertMemory(row: MemoryInsert): void {
 
   private upsertOne(row: MemoryInsert, now: number): void {
     const t = this.t;
-    const buffer = encodeVector(row.embedding);
+    const buffer = row.embedding !== null ? encodeVector(row.embedding) : null;
     const metadataStr = JSON.stringify(row.metadata ?? {});
     const createdAt = row.createdAt ?? now;
     const updatedAt = row.updatedAt ?? now;
+    const authorType = row.authorType ?? 'agent';
+    const sourceType = row.sourceType ?? 'user';
+    const memoryType = row.memoryType ?? 'fact';
+    const trustScore = row.trustScore ?? trustScoreFor(sourceType, authorType, row.pinned === true);
+    const sourceHash =
+      row.sourceHash ??
+      sourceHashFor({
+        content: row.content,
+        author: row.author ?? null,
+        authorType,
+        source: row.source ?? null,
+        sourceType,
+        createdAt,
+        memoryType,
+      });
 
     if (this.vecLoaded()) {
       const existing = this.stmt(`SELECT rowid FROM ${t.memories} WHERE id = ?`).get<{ rowid: number | bigint }>(row.id);
@@ -62,8 +78,8 @@ insertMemory(row: MemoryInsert): void {
     this.stmt(`
       INSERT INTO ${t.memories} (id, content, metadata, embedding, created_at, updated_at, memory_type, importance, pinned,
         author, author_type, source, source_type, slug, access_count, recall_count, last_accessed_at, deprecated_at,
-        valid_from, valid_until, content_hash, tags_text)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, NULL, NULL, ?, ?, ?, ?)
+        valid_from, valid_until, content_hash, tags_text, entities, category, source_hash, trust_score)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         content = excluded.content,
         metadata = excluded.metadata,
@@ -82,7 +98,11 @@ insertMemory(row: MemoryInsert): void {
         valid_from = excluded.valid_from,
         valid_until = excluded.valid_until,
         content_hash = excluded.content_hash,
-        tags_text = excluded.tags_text
+        tags_text = excluded.tags_text,
+        entities = excluded.entities,
+        category = excluded.category,
+        source_hash = excluded.source_hash,
+        trust_score = excluded.trust_score
     `).run(
       row.id,
       row.content,
@@ -90,29 +110,33 @@ insertMemory(row: MemoryInsert): void {
       buffer,
       createdAt,
       updatedAt,
-      row.memoryType ?? 'fact',
+      memoryType,
       row.importance ?? 0.5,
       row.pinned ? 1 : 0,
       row.author ?? null,
-      row.authorType ?? 'agent',
+      authorType,
       row.source ?? null,
-      row.sourceType ?? 'user',
+      sourceType,
       row.slug ?? null,
       row.validFrom ?? null,
       row.validUntil ?? null,
       contentValueHash(row.content),
       (row.tags ?? []).join(' '),
+      JSON.stringify(row.entities ?? []),
+      row.category ?? null,
+      sourceHash,
+      trustScore,
     );
 
     let actualRowid: number | bigint | null = null;
-    if (this.vecLoaded()) {
+    if (buffer !== null && this.vecLoaded()) {
       const actual = this.stmt(`SELECT rowid FROM ${t.memories} WHERE id = ?`).get<{ rowid: number | bigint }>(row.id);
       if (!actual) throw new Error('Failed to resolve memory rowid after upsert');
       actualRowid = actual.rowid;
       this.stmt(`INSERT INTO ${t.vec} (rowid, embedding) VALUES (?, ?)`).run(toRowid(actual.rowid), buffer);
       this.stmt(`INSERT INTO ${t.vecQuantized} (rowid, embedding) SELECT ?, vec_quantize_int8(?, 'unit')`).run(toRowid(actual.rowid), buffer);
     }
-    if (this.annRef.current) {
+    if (buffer !== null && row.embedding !== null && this.annRef.current) {
       const rowid = actualRowid ?? this.stmt(`SELECT rowid FROM ${t.memories} WHERE id = ?`).get<{ rowid: number | bigint }>(row.id)?.rowid;
       if (rowid !== undefined && rowid !== null) {
         this.annRef.current.add(BigInt(rowid), new Float32Array(row.embedding));
@@ -189,6 +213,22 @@ insertMemory(row: MemoryInsert): void {
     if (patch.validUntil !== undefined) {
       sets.push('valid_until = ?');
       params.push(patch.validUntil);
+    }
+    if (patch.entities !== undefined) {
+      sets.push('entities = ?');
+      params.push(JSON.stringify(patch.entities));
+    }
+    if (patch.category !== undefined) {
+      sets.push('category = ?');
+      params.push(patch.category);
+    }
+    if (patch.trustScore !== undefined) {
+      sets.push('trust_score = ?');
+      params.push(patch.trustScore);
+    }
+    if (patch.sourceHash !== undefined) {
+      sets.push('source_hash = ?');
+      params.push(patch.sourceHash);
     }
     if (patch.tags !== undefined) {
       sets.push('tags_text = ?');

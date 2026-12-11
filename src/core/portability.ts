@@ -67,11 +67,15 @@ function applyPrivacyToImportedText(text: string, mode: PrivacyMode): { text: st
    * verbatim duplicates, and (in strict mode) secret rows are skipped and
    * counted separately; malformed lines are collected in `errors`.
    */
-  export async function importMemoriesJSONL(deps: PortabilityDeps, text: string): Promise<ImportResult> {
+  export async function importMemoriesJSONL(
+    deps: PortabilityDeps,
+    text: string,
+    options: { deferEmbed?: boolean } = {},
+  ): Promise<ImportResult> {
     const result: ImportResult = { imported: 0, skippedDuplicates: 0, skippedTombstoned: 0, skippedSecrets: 0, errors: [] };
     const lines = text.split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {
-      await importJSONLLine(deps, lines[i], i + 1, result);
+      await importJSONLLine(deps, lines[i], i + 1, result, options.deferEmbed === true);
     }
     return result;
   }
@@ -84,17 +88,24 @@ function applyPrivacyToImportedText(text: string, mode: PrivacyMode): { text: st
   export async function importMemoriesJSONLStream(
     deps: PortabilityDeps,
     lines: Iterable<string> | AsyncIterable<string>,
+    options: { deferEmbed?: boolean } = {},
   ): Promise<ImportResult> {
     const result: ImportResult = { imported: 0, skippedDuplicates: 0, skippedTombstoned: 0, skippedSecrets: 0, errors: [] };
     let lineNo = 0;
     for await (const raw of lines) {
       lineNo++;
-      await importJSONLLine(deps, raw, lineNo, result);
+      await importJSONLLine(deps, raw, lineNo, result, options.deferEmbed === true);
     }
     return result;
   }
 
-  async function importJSONLLine(deps: PortabilityDeps, rawLine: string, lineNo: number, result: ImportResult): Promise<void> {
+  async function importJSONLLine(
+    deps: PortabilityDeps,
+    rawLine: string,
+    lineNo: number,
+    result: ImportResult,
+    deferEmbed = false,
+  ): Promise<void> {
       const line = rawLine.trim();
       if (!line) return;
       let entry: Partial<ExportEntry>;
@@ -145,6 +156,11 @@ function applyPrivacyToImportedText(text: string, mode: PrivacyMode): { text: st
           room: entry.room ?? undefined,
           validFrom: entry.validFrom ?? null,
           validUntil: entry.validUntil ?? null,
+          entities: Array.isArray(entry.entities)
+            ? entry.entities.filter((e): e is string => typeof e === 'string')
+            : undefined,
+          category: typeof entry.category === 'string' ? entry.category : undefined,
+          deferEmbed: deferEmbed && embedding === undefined,
           createdAt: typeof entry.createdAt === 'number' ? entry.createdAt : undefined,
           // Imports skip per-row neighbour scans (O(corpus) each); rebuild
           // links afterwards with autoLinkSimilar() when wanted.
