@@ -490,8 +490,9 @@ export class RMemory {
   async *iterateWithEmbeddings(
     filter?: Record<string, unknown>,
     batchSize = 500,
+    options: { afterRowid?: number; onRowids?: (rowids: number[]) => void } = {},
   ): AsyncGenerator<Memory[]> {
-    for (const batch of this.store.iterateWithEmbeddings(filter, batchSize)) {
+    for (const batch of this.store.iterateWithEmbeddings(filter, batchSize, options)) {
       yield batch;
     }
   }

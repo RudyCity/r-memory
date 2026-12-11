@@ -1,0 +1,250 @@
+# Scaling r-memory toward 1M+ memories: design notes & evidence
+
+Status: **Workstreams 1–6 implemented** (this document records the baseline,
+the decisions, and measured before/after numbers). Workstream 4 landed
+concurrently in v3.5. Remaining open items are the 1M bench gate run
+numbers, real-embedding quantized-recall evaluation before any default
+flip, an edge iterator for dream phases, and hot/cold tiering. Nothing in
+this pass changes the public API contract: all new surface is additive,
+and schema v6 → v7 → v8 is a lossless in-place migration chain.
+
+Methodology for every number below: `scripts/bench.mjs` (deterministic
+fake embedder, 384-dim hash vectors, no model inference counted anywhere).
+Corpus: spread `created_at` with same-ms groups (rowid tie-breaks),
+cycling `memoryType`, tags, pseudo-random importance, ~0.1% pinned,
+~10% deprecated. Storage timings exclude embedding-provider time.
+
+## Baseline (Tahap 0, schema v6, before WS1/WS2)
+
+Measured at 100k memories (`node scripts/bench.mjs 100,10000,100000`):
+
+| Operation | @10k | @100k |
+|---|---:|---:|
+| `list` page 1000 @ offset 0 | 79 ms p95 | **766 ms p95** |
+| `list` page 1000 @ offset 10k | — | 631 ms p95 |
+| `count(type)` | 1.3 ms | **119 ms** |
+| `recall` (hybrid, limit 5) avg | 35 ms | 316 ms |
+| `recall` vector leg avg | 28 ms | 279 ms |
+| `remember` single p95 | 33 ms | 352 ms |
+| `rememberMany` 1000 items | 31 s | 297 s |
+| DB size per memory (@384d) | 4.0 KB | 4.0 KB |
+| Bulk insert (`insertMemories`) | 3,452/s | 2,584/s |
+
+`EXPLAIN QUERY PLAN` (v6) for the hot shapes:
+
+- list recent: `SEARCH ... USING INDEX idx_deprecated (deprecated_at=?) | USE TEMP B-TREE FOR ORDER BY` — every page filtered ~90k rows and sorted them, then discarded all but 1000.
+- list type+recent, list importance: same pattern (single-column index + temp sort).
+- count active: covering via the deprecated index (fine). count type: 20k scattered lookups (slow).
+
+Top bottlenecks, ranked: (1) list/count plan shape — no index provides the
+requested order, so every page pays a full active-set sort; (2) exact
+vector scan is linear (28 ms @10k → 279 ms @100k) and dominates recall and
+per-item auto-linking; (3) `rememberMany` paid one full-corpus neighbour
+scan per item; (4) embeddings are stored twice (BLOB column + vec0 copy),
+~4 KB/memory all-in at 384 dims ⇒ ~4 GB at 1M.
+
+## Workstream 1 — pagination & streaming (implemented)
+
+- `listPage({ cursor, limit, order, ...filters }) → { items, nextCursor, hasMore }`
+  on the engine, `listPageMemories(scope, { cursor, limit })` on the store.
+  Keyset continuation on the full sort key plus `rowid` tie-breaker for
+  `recent`/`oldest` (`created_at, rowid`) and `importance`
+  (`pinned, importance, created_at, rowid`). Cursor is opaque base64url
+  JSON, bound to its order (mismatch ⇒ `RangeError`, garbage ⇒ `TypeError`).
+  `hasMore` comes from a `limit+1` probe — no `COUNT(*)` per page.
+  Importance order gained an explicit `rowid DESC` final tie-breaker in
+  `list()` too (previously unspecified among exact ties), which is what
+  makes cursor walks and offset walks byte-identical.
+- `iterateMemories(scope, batchSize)` — sync generator (store) / async
+  generator (engine) paging by cursor; bounded memory.
+- `iterateWithEmbeddings(filter, batchSize)` — batched replacement for
+  `getAllWithEmbeddings()` (which is kept unchanged); rowid-ordered pages.
+- `exportJSONLStream({ withEmbeddings, batchSize })` yields one JSONL line
+  per entry from a batched scan (`store.iterateExportEntries`);
+  `importJSONLStream(lines)` consumes any sync/async line iterable with
+  per-line accounting identical to `importJSONL`. The materialized
+  `exportAll`/`importAll` bundle shape is unchanged (inherently a
+  snapshot object); the JSONL stream is the scalable path.
+- Tests: `tests/scale-pagination.test.ts` proves cursor walks ≡ offset
+  walks for all orders at page sizes 1/37/250, under type/tag/metadata
+  filters, deprecated visibility, invalid/cross-order cursors, iterator
+  and export-stream equivalence, and a stream→import round-trip.
+
+## Workstream 2 — indexes & query plans (implemented, schema v7)
+
+New composite indexes (migration `migrateToV7`, plus one-time `ANALYZE`;
+the superseded single-column `idx_..._deprecated` is dropped — the new
+composite covers it by prefix):
+
+- `(deprecated_at, created_at DESC, rowid DESC)` — recent/oldest walks and
+  keyset continuations (the `deprecated_at` prefix is constant per walk),
+  plus deprecated-range lifecycle scans.
+- `(memory_type, created_at DESC, rowid DESC) WHERE deprecated_at IS NULL`
+  — type-filtered pages and active type counts.
+- `(pinned DESC, importance DESC, created_at DESC, rowid DESC) WHERE deprecated_at IS NULL`
+  — importance pages without a sort step (picked once planner stats
+  reflect the data; after a fresh bulk load, run `ANALYZE` — migration-time
+  stats describe the pre-existing rows, which is the common case).
+
+After (@100k, same harness/generator):
+
+| Operation | Before | After |
+|---|---:|---:|
+| `list` page 1000 @0 | 766 ms | **12 ms** |
+| `list` page 1000 @10k | 631 ms | 12 ms |
+| `list` page 1000 @80k (offset) | — | 20 ms |
+| `listPage` @80k depth (cursor) | n/a | 33 ms |
+| `count(type=fact)` | 119 ms | **1.1 ms** |
+| `count(all active)` | 5 ms | 11–16 ms (same covering-index class) |
+| Bulk insert | 3,452/s @10k | 2,308/s @10k (index maintenance cost) |
+
+Plans are now `SEARCH ... USING INDEX idx_dep_created/type_recent` with
+no `USE TEMP B-TREE` on the measured shapes. `count(filter)` shares
+`scopeWhere` with `list(filter)`, so counts use the same indexes.
+
+### Planner trap found & fixed (important)
+
+Adding `idx_dep_created` + `ANALYZE` made the query planner drive the
+vector join from `memories_memories` and rescan the vec0 table **per row**
+(`SCAN v VIRTUAL TABLE` inside the memories loop): 8.5 s vs 33 ms for
+100 MATCH queries at only 300 rows — a ~250× regression on `recall`,
+`remember` auto-linking, and consolidation. Fix, applied to every
+MATCH-driven join (`queryVector`, `queryLexical`, cache lookup, document
+vec/FTS search): `CROSS JOIN ... NOT INDEXED ON rowid = rowid` pins the
+vec/FTS table as the driving side and forces a rowid PK lookup into the
+base table. Semantics are unchanged; the plan is now planner-proof
+regardless of future indexes/statistics. Measured after the fix:
+`remember` ×300 = 728 ms (vs 591 ms pre-v7 — the honest index-write cost),
+consolidate = 709 ms (vs 704 ms).
+
+## Workstream 3 — vector search: int8 candidate generation (implemented, opt-in)
+
+Exact sqlite-vec (`vec0`, brute-force cosine; the installed extension
+v0.1.9 exposes no IVF/HNSW) measured: 28 ms @10k, 279 ms @100k (limit 5,
+384d). The curve is linear ⇒ ~2.8 s projected at 1M, versus the 300 ms
+SLO. Implemented in schema v8 (additive):
+
+- `vec_quantized_memories_<collection>`: a `vec0` shadow table of
+  `int8[dim]` vectors (1 byte/dim), dual-written on insert/update/delete
+  and backfilled on open/migration via `vec_quantize_int8(blob, 'unit')`.
+  Backfill is a batched JS loop — vec0 rejects table-sourced
+  `INSERT...SELECT` into an int8 column, while the parameterized form
+  (also used on the write path) is accepted.
+- `store.queryVectorQuantized(query, limit, scope, { candidateK })`:
+  MATCH against the shadow index (adaptive widening for filtered scopes,
+  same `CROSS JOIN ... NOT INDEXED` planner pinning as the exact path),
+  then exact float32 rescoring of the candidate pool. Returned distances
+  are exact; only candidate generation is approximate. Falls back to the
+  exact path when the extension/shadow is unavailable.
+- `recall({ quantized: true, quantizedCandidates })` opts the recall
+  vector leg in; default remains exact search. The recall cache key
+  includes the quantized mode.
+
+Quality gate (`tests/quantized-recall.test.ts`, clustered fixture,
+600×64d, 30 queries): **recall@10 = 1.000 and top-1 30/30** at the default
+candidate pool and down to candidateK=100; at candidateK ≥ corpus size
+the ranking and distances reproduce the exact search precisely. Caveat:
+well-separated clusters are an easy fixture — int8 error is small
+relative to inter-cluster gaps. Real-embedding loss must be measured
+with `scripts/quality-eval.mjs` before quantized mode is made default;
+it stays opt-in until then. Note the shadow costs +1 byte/dim/row on top
+of the float32 BLOB + float vec0 copies (the BLOB remains the source of
+truth for rescoring); its payoff is candidate-scan bytes/time, not
+storage. Still future: partition-scoped candidate caps, `deadlineMs`
+budgets, per-leg `explain` output.
+
+## Workstream 4 — write path (landed in v3.5, `c1e88d7`)
+
+Batch-aware auto-linking: `remember({ autoLink })` /
+`rememberMany(inputs, { autoLink })` with `'batch'` (intra-batch, new
+default), `'full'`, `false`; `autoLinkSimilar()` rebuilds edges on demand;
+JSONL import skips per-row scans. Measured in that change and re-measured
+here: `rememberMany(1000)` @10k corpus 34.3 s → 6.6 s (4.8 s in this
+session's bench run). Single `remember` still pays one exact neighbour
+search (31.6 ms p95 @10k with the fake embedder) — acceptable today,
+bounded by the WS3 work above. Capture-queue concurrency/backpressure
+metrics remain future work.
+
+## Workstream 5 — maintenance at scale (streaming + resumable consolidate)
+
+Implemented: `consolidate`, `orphans`, `pruneDeprecated`,
+`recomputeImportance`, `agingPreview/Cleanup`, `findContradictions`
+(first-N cap streamed), dream `lint` phase, `repairStore` re-embed,
+`autoLinkSimilar`, `forgetByTag`/`forgetAll`, and `buildRoomSummary` all
+stream in bounded batches (500/page) via the WS1 iterators instead of
+materializing the corpus or a `MAX_LIMIT` window. Result/order semantics
+are preserved (existing equivalence + maintenance suites green); the one
+documented nuance is aging candidate tie-order among equal `created_at`
+(streamed oldest-first by `(created_at, rowid)`).
+
+`consolidate` additionally supports:
+
+- `onProgress` per batch, cooperative `AbortSignal` cancellation, and
+  `batchSize` control.
+- Checkpoint/resume: with `checkpointJob` set, the last completed rowid
+  is persisted to `rmemory_maintenance_checkpoints` after each batch
+  (and before an abort throws); `resume: true` continues after it and
+  the checkpoint is cleared on success. Re-entry is idempotent — merged
+  sources are already deleted, summaries are skipped by their
+  `_isConsolidated` flag, and at most one interrupted batch is
+  re-examined. Proven by `tests/maintenance-streaming.test.ts`
+  (abort mid-run → resume → identical totals to an uninterrupted run).
+
+Still open: dream `backlinks`/`dedup` and `contradictionsOf` still page
+edges through `listAllEdges(MAX_LIMIT)` (needs an edge iterator to stream
+past 10k edges), and duplicate-candidate blocking (tag/room/time-window
+prefiltering, LSH/MinHash) for the pairwise phases is future work —
+`findContradictions` remains capped by `contradictMaxMemories` by design.
+
+## Workstream 6 — storage & tuning notes
+
+- Size: ~4.1 KB/memory @384d float32 (BLOB 1.5 KB + vec0 copy 1.5 KB +
+  content/metadata/indexes; the int8 shadow adds ~0.4 KB). Dual storage
+  is the price of rebuildable vec indexes; quantized-at-rest primaries
+  would roughly halve it but rescoring needs the float BLOBs, which stay
+  the source of truth. Hot/cold tiering (deprecated rows keep BLOBs
+  today) is future work — the partial indexes already keep cold rows out
+  of hot paths.
+- **Page-cache cliff (fixed)**: with SQLite's default ~2MB cache, bulk
+  insert throughput collapsed superlinearly — measured per-10k-chunk
+  rates decayed 929/s → 97/s by 100k rows (and the first 1M bench run
+  stalled at ~120/s around 230k rows). The working set (id/type/hash/
+  session indexes + v7 composites + vec/vecq shadows + FTS) thrashes a
+  2MB cache; intermediate sizes only move the cliff (16MB cliffs at
+  ~30k rows, 32MB at ~50k; `mmap_size` does not fix the write-side
+  cliff). Default is now `cache_size = -64000` (64MB ceiling/connection,
+  grown on demand so small DBs are unaffected): re-measured curve
+  2164/s → 1529/s at 100k with no cliff.
+- Pragmas today: WAL, `synchronous=NORMAL`, `busy_timeout=5000`,
+  `cache_size=-64000`. `page_size`/`mmap_size` changes remain unmeasured
+  and unchanged.
+- `stats()` exposes counts incl. deprecated/tags/edges/rooms/documents;
+  DB/index byte sizes per collection are a worthwhile addition alongside
+  a future maintenance pass (not done here).
+
+## Workstream 7 — gates
+
+- Full suite: 201 tests green (`bun test`), including the scale tests
+  (pagination/streaming equivalence, v6→v7→v8 fixture migration incl.
+  read-only open of a v6 file and newer-schema refusal, quantized
+  recall@10 gate, consolidate abort/checkpoint/resume equivalence).
+- The 1M bench gate is **prepared but not yet run**: the harness accepts
+  it directly (`node scripts/bench.mjs 1000000`), but at ~4 GB corpus and
+  multi-minute inserts it was not executed in this pass. Treat the 100k
+  numbers above (plus the linear vector projection) as the evidence
+  until that run exists; do not quote 1M support without it.
+- Regression budget: no core operation may regress >20% without written
+  justification. Recorded exceptions in this pass: bulk insert −33%
+  (three indexes maintained per row; buys 64× list / 100× count-type),
+  `count(all)` within noise of the same covering-index class.
+
+## Compatibility & migration
+
+- Additive only: `list({ offset })`, `getAllWithEmbeddings()`,
+  `exportJSONL()`, `importJSONL()`, `exportAll()` behavior unchanged.
+- Schema v7 migration is in-place and lossless (DDL only + `ANALYZE`);
+  v6 fixture test in `tests/scale-schema-v7.test.ts`. Older binaries
+  refuse v7 databases (existing newer-schema guard) — upgrade path is
+  one-way, as with previous versions.
+- One ordering clarification: `importance` list order now has an explicit
+  `rowid DESC` tie-breaker (previously unspecified among exact ties).

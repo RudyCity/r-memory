@@ -61,18 +61,21 @@ export type { FtsMatchMode };
 import {
   assertVectorDimensions,
   backfillBlobsFromVec,
+  backfillQuantizedIndex,
   backfillVecIndex,
   buildStoreTables,
   createAuxiliaryTables,
   createFtsTables,
   createScaleIndexes,
   ensureColumn,
+  ensureQuantizedVecTable,
   MEMORY_COLUMNS,
   migrateToV3,
   migrateToV4,
   migrateToV5,
   migrateToV6,
   migrateToV7,
+  migrateToV8,
   schemaVersionOf,
   setSchemaVersionOf,
   type MemoryRow,
@@ -92,7 +95,10 @@ import { AnnIndex } from './ann.js';
 export type { ChunkInsert };
 export type { ObservationInsert };
 
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
+
+/** Per-connection page-cache ceiling in KiB (see initialize pragmas). */
+export const DEFAULT_CACHE_SIZE_KIB = -64000;
 
 /** Query scope shared by vector, lexical, list, and count reads. */
 export interface MemoryScope {
@@ -272,6 +278,7 @@ export class SQLiteStore {
           `Database schema v${existingVersion} is newer than the supported v${SCHEMA_VERSION}; upgrade r-memory to open it`,
         );
       }
+      this.db.exec(`PRAGMA cache_size = ${DEFAULT_CACHE_SIZE_KIB}`);
       this.initAnn();
       return;
     }
@@ -280,6 +287,12 @@ export class SQLiteStore {
     // a crash can lose the last transaction but never corrupts the database.
     this.db.exec('PRAGMA synchronous = NORMAL');
     this.db.exec('PRAGMA busy_timeout = 5000');
+    // Page cache ceiling (64MB, grown on demand): the SQLite default
+    // (~2MB) thrashes once the index working set (id/type/hash/session +
+    // v7 composites + vec shadows + FTS) outgrows it — measured insert
+    // throughput collapsing 929/s -> 97/s by 100k rows at the default,
+    // vs 2668/s -> 1285/s at 64MB (docs/scaling.md, WS6).
+    this.db.exec(`PRAGMA cache_size = ${DEFAULT_CACHE_SIZE_KIB}`);
 
     if (!disableNativeVector) {
       try {
@@ -378,6 +391,7 @@ export class SQLiteStore {
         setSchemaVersionOf(this.db, this.collection, 2);
       }
       assertVectorDimensions(this.db, this.t.vec, this.dimensions, this.collection);
+      assertVectorDimensions(this.db, this.t.vecQuantized, this.dimensions, this.collection);
       assertVectorDimensions(this.db, this.t.vecChunks, this.dimensions, this.collection);
       this.db.exec(`
         CREATE VIRTUAL TABLE IF NOT EXISTS ${t.vec} USING vec0(
@@ -393,9 +407,11 @@ export class SQLiteStore {
           embedding float[${this.dimensions}] distance_metric=cosine
         );
       `);
+      ensureQuantizedVecTable(this.db, this.t, this.dimensions);
       backfillVecIndex(this.db, t.memories, t.vec);
       backfillVecIndex(this.db, t.cache, t.vecCache);
       backfillVecIndex(this.db, t.chunks, t.vecChunks);
+      backfillQuantizedIndex(this.db, this.t);
     } else {
       backfillBlobsFromVec(this.db, t.memories, t.vec);
       backfillBlobsFromVec(this.db, t.cache, t.vecCache);
@@ -425,8 +441,13 @@ export class SQLiteStore {
       version = 6;
       setSchemaVersionOf(this.db, this.collection, 6);
     }
-    if (version < SCHEMA_VERSION) {
+    if (version < 7) {
       migrateToV7(this.db, this.t);
+      version = 7;
+      setSchemaVersionOf(this.db, this.collection, 7);
+    }
+    if (version < SCHEMA_VERSION) {
+      migrateToV8(this.db, this.t, this.isVectorExtensionLoaded, this.dimensions);
       setSchemaVersionOf(this.db, this.collection, SCHEMA_VERSION);
     }
 
@@ -662,12 +683,18 @@ export class SQLiteStore {
   /**
    * Batched streaming version of `getAllWithEmbeddings`: yields pages of
    * memories (rowid order) instead of materializing the whole set.
+   * `afterRowid` resumes after a checkpoint; `onRowids` receives each
+   * page's rowids (aligned with the yielded memories) for checkpointing.
    */
-  *iterateWithEmbeddings(filter?: Record<string, unknown>, batchSize = 500): Generator<Memory[]> {
+  *iterateWithEmbeddings(
+    filter?: Record<string, unknown>,
+    batchSize = 500,
+    options: { afterRowid?: number; onRowids?: (rowids: number[]) => void } = {},
+  ): Generator<Memory[]> {
     validateBatchSize(batchSize);
     const { clauses, params } = buildFilter(filter, 'm.');
     const where = [`m.deprecated_at IS NULL`, ...clauses];
-    let afterRowid = 0;
+    let afterRowid = options.afterRowid ?? 0;
     for (;;) {
       const rows = this.stmt(
         `SELECT m.rowid AS rowid, ${MEMORY_COLUMNS.split(', ').map((c) => `m.${c}`).join(', ')}, m.embedding FROM ${this.t.memories} m WHERE ${[...where, 'm.rowid > ?'].join(' AND ')} ORDER BY m.rowid ASC LIMIT ?`,
@@ -683,8 +710,9 @@ export class SQLiteStore {
           }
         }
       });
-      yield memories;
       afterRowid = Number(toRowid(rows[rows.length - 1].rowid));
+      options.onRowids?.(rows.map((r) => Number(toRowid(r.rowid))));
+      yield memories;
       if (rows.length < batchSize) return;
     }
   }
@@ -825,6 +853,71 @@ export class SQLiteStore {
     return top.map((s, i) => ({ memory: memories[i], distance: s.distance, similarity: 1 - s.distance }));
   }
 
+  /**
+   * Approximate vector search over the int8-quantized shadow index with
+   * exact float32 rescoring of the candidate pool. Distances in the
+   * result are exact (same values `queryVector` would return for those
+   * rows); only candidate generation is approximate. Falls back to the
+   * exact path when the vec extension or shadow index is unavailable.
+   * `candidateK` defaults to `max(limit * 8, 256)` capped at the shadow
+   * size; filtered scopes widen adaptively like the exact path.
+   */
+  queryVectorQuantized(
+    queryEmbedding: number[],
+    limit: number,
+    scope: MemoryScope = {},
+    options: { candidateK?: number } = {},
+  ): QueryResult[] {
+    this.requireEmbedding(queryEmbedding);
+    this.requireLimit(limit);
+    const candidateK = options.candidateK;
+    if (candidateK !== undefined && (!Number.isSafeInteger(candidateK) || candidateK < 1)) {
+      throw new RangeError('candidateK must be a positive integer');
+    }
+    if (!this.isVectorExtensionLoaded) return this.queryVector(queryEmbedding, limit, scope);
+    const t = this.t;
+    const vecqTotal = this.stmt(`SELECT COUNT(*) AS c FROM ${t.vecQuantized}`).get<{ c: number }>()?.c ?? 0;
+    if (vecqTotal === 0) return this.queryVector(queryEmbedding, limit, scope);
+
+    const { clauses, params } = this.scopeWhere(scope, 'm.');
+    const where = clauses.length === 0 ? '1=1' : clauses.join(' AND ');
+    const encoded = encodeVector(queryEmbedding);
+    let k = Math.min(vecqTotal, Math.max(candidateK ?? Math.max(limit * 8, 256), limit));
+    let rows: Array<MemoryRow & { distance: number }> = [];
+    try {
+      for (;;) {
+        rows = this.stmt(`
+          SELECT ${MEMORY_COLUMNS.split(', ').map((c) => `m.${c}`).join(', ')}, m.embedding, v.distance
+          FROM ${t.vecQuantized} v CROSS JOIN ${t.memories} m NOT INDEXED ON m.rowid = v.rowid
+          WHERE v.embedding MATCH (SELECT vec_quantize_int8(?, 'unit')) AND k = ? AND ${where}
+        `).all<MemoryRow & { distance: number }>(encoded, k, ...params);
+        if (rows.length >= limit || k >= vecqTotal) break;
+        k = Math.min(vecqTotal, Math.max(k * 3, limit * 3));
+      }
+    } catch {
+      // Some sqlite-vec builds/platforms reject the int8 subquery vector
+      // ("expected to be of type int8, but a float32 vector was provided"
+      // on Linux CI while Windows accepts it). Quantized search is an
+      // optimization only: degrade to the exact path instead of failing.
+      return this.queryVector(queryEmbedding, limit, scope);
+    }
+
+    const queryArr = new Float32Array(queryEmbedding);
+    const scored: Array<{ row: MemoryRow; distance: number }> = [];
+    for (const row of rows) {
+      if (!row.embedding) continue;
+      try {
+        scored.push({ row, distance: cosineDistance(decodeVector(row.embedding), queryArr) });
+      } catch {
+        /* skip corrupt blobs, same as the exact fallback */
+      }
+    }
+    scored.sort((a, b) => a.distance - b.distance);
+    const top = scored.slice(0, limit);
+    const memories = this.attachTags(top.map((s) => s.row));
+    return top.map((s, i) => ({ memory: memories[i], distance: s.distance, similarity: 1 - s.distance }));
+  }
+
   queryLexical(queryText: string, limit: number, scope: MemoryScope = {}, mode: FtsMatchMode = 'and'): QueryResult[] {
     this.requireLimit(limit);
     const match = buildFtsMatch(queryText, mode);
@@ -889,7 +982,10 @@ export class SQLiteStore {
       let deleted = 0;
       if (this.isVectorExtensionLoaded || this.annIndex) {
         const row = this.stmt(`SELECT rowid FROM ${this.t.memories} WHERE id = ?`).get<{ rowid: number | bigint }>(id);
-        if (row && this.isVectorExtensionLoaded) this.stmt(`DELETE FROM ${this.t.vec} WHERE rowid = ?`).run(toRowid(row.rowid));
+        if (row && this.isVectorExtensionLoaded) {
+          this.stmt(`DELETE FROM ${this.t.vec} WHERE rowid = ?`).run(toRowid(row.rowid));
+          this.stmt(`DELETE FROM ${this.t.vecQuantized} WHERE rowid = ?`).run(toRowid(row.rowid));
+        }
         if (row) this.annIndex?.remove(BigInt(row.rowid));
       }
       deleted = this.changesOf(this.stmt(`DELETE FROM ${this.t.memories} WHERE id = ?`).run(id));
@@ -1127,7 +1223,7 @@ export class SQLiteStore {
     return { ...this.query.stats(), annEnabled: this.getIsAnnEnabled() };
   }
 
-  verifyCounts(): { activeMemories: number; vectorRows: number | null; chunkVectorRows: number | null } {
+  verifyCounts(): { activeMemories: number; vectorRows: number | null; quantizedVectorRows: number | null; chunkVectorRows: number | null } {
     return this.query.verifyCounts();
   }
 
@@ -1179,6 +1275,25 @@ export class SQLiteStore {
     return this.capture.statusCounts();
   }
 
+  // ------------------------------------------------- maintenance checkpoints
+
+  /** Stored resumable cursor (last processed rowid) for a maintenance job, or null. */
+  getMaintenanceCheckpoint(job: string): number | null {
+    const row = this.stmt('SELECT cursor_rowid FROM rmemory_maintenance_checkpoints WHERE job = ?').get<{ cursor_rowid: number | bigint }>(job);
+    return row ? Number(toRowid(row.cursor_rowid)) : null;
+  }
+
+  setMaintenanceCheckpoint(job: string, cursorRowid: number): void {
+    this.stmt(
+      'INSERT INTO rmemory_maintenance_checkpoints (job, cursor_rowid, updated_at) VALUES (?, ?, ?)'
+      + ' ON CONFLICT(job) DO UPDATE SET cursor_rowid = excluded.cursor_rowid, updated_at = excluded.updated_at',
+    ).run(job, cursorRowid, Date.now());
+  }
+
+  clearMaintenanceCheckpoint(job: string): void {
+    this.stmt('DELETE FROM rmemory_maintenance_checkpoints WHERE job = ?').run(job);
+  }
+
   /** Clears memories, vectors, tags, edges, room links, and the semantic cache (rooms/documents/timeline/tombstones are kept). */
   clear(): void {
     const t = this.t;
@@ -1189,6 +1304,7 @@ export class SQLiteStore {
       this.db.exec(`DELETE FROM ${t.roomMemories}`);
       if (this.isVectorExtensionLoaded) {
         this.db.exec(`DELETE FROM ${t.vec}`);
+        this.db.exec(`DELETE FROM ${t.vecQuantized}`);
         this.db.exec(`DELETE FROM ${t.vecCache}`);
       }
       this.db.exec(`DELETE FROM ${t.cache}`);

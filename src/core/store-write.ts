@@ -55,6 +55,7 @@ insertMemory(row: MemoryInsert): void {
       const existing = this.stmt(`SELECT rowid FROM ${t.memories} WHERE id = ?`).get<{ rowid: number | bigint }>(row.id);
       if (existing) {
         this.stmt(`DELETE FROM ${t.vec} WHERE rowid = ?`).run(toRowid(existing.rowid));
+        this.stmt(`DELETE FROM ${t.vecQuantized} WHERE rowid = ?`).run(toRowid(existing.rowid));
       }
     }
 
@@ -109,6 +110,7 @@ insertMemory(row: MemoryInsert): void {
       if (!actual) throw new Error('Failed to resolve memory rowid after upsert');
       actualRowid = actual.rowid;
       this.stmt(`INSERT INTO ${t.vec} (rowid, embedding) VALUES (?, ?)`).run(toRowid(actual.rowid), buffer);
+      this.stmt(`INSERT INTO ${t.vecQuantized} (rowid, embedding) SELECT ?, vec_quantize_int8(?, 'unit')`).run(toRowid(actual.rowid), buffer);
     }
     if (this.annRef.current) {
       const rowid = actualRowid ?? this.stmt(`SELECT rowid FROM ${t.memories} WHERE id = ?`).get<{ rowid: number | bigint }>(row.id)?.rowid;
@@ -196,10 +198,13 @@ insertMemory(row: MemoryInsert): void {
     const runTx = this.db.transaction(() => {
       if (patch.embedding !== undefined && this.vecLoaded()) {
         this.stmt(`DELETE FROM ${this.t.vec} WHERE rowid = ?`).run(toRowid(existing.rowid));
+        this.stmt(`DELETE FROM ${this.t.vecQuantized} WHERE rowid = ?`).run(toRowid(existing.rowid));
       }
       this.stmt(`UPDATE ${this.t.memories} SET ${sets.join(', ')} WHERE id = ?`).run(...params, id);
       if (patch.embedding !== undefined && this.vecLoaded()) {
-        this.stmt(`INSERT INTO ${this.t.vec} (rowid, embedding) VALUES (?, ?)`).run(toRowid(existing.rowid), encodeVector(patch.embedding));
+        const encoded = encodeVector(patch.embedding);
+        this.stmt(`INSERT INTO ${this.t.vec} (rowid, embedding) VALUES (?, ?)`).run(toRowid(existing.rowid), encoded);
+        this.stmt(`INSERT INTO ${this.t.vecQuantized} (rowid, embedding) SELECT ?, vec_quantize_int8(?, 'unit')`).run(toRowid(existing.rowid), encoded);
       }
       if (patch.embedding !== undefined) {
         this.annRef.current?.add(BigInt(existing.rowid), new Float32Array(patch.embedding));

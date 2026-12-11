@@ -21,6 +21,9 @@ ANN backend for large corpora. Small additive change; exact search remains the d
 Scaling + evidence pass: schema-v7 composite indexes, batch-aware auto-linking, expanded quality evaluation. No CLI/MCP/HTTP changes from 3.4.0.
 
 ### Added
+* **Quantized recall (opt-in)**: schema-v8 int8 shadow vec index with exact float32 rescoring (`recall({ quantized: true })`, default exact); recall@10 = 1.000 vs exact on the clustered gate fixture (`tests/quantized-recall.test.ts`).
+* **Streaming maintenance**: `consolidate` streams seeds in bounded batches with `onProgress`, `AbortSignal`, and checkpoint/resume (`checkpointJob`/`resume`); orphans/prune/aging/recompute/contradictions/repair/auto-link/bulk-forget/room-summary jobs stream instead of loading the corpus. See `docs/scaling.md`.
+* **Cursor pagination + streaming iterators**: `listPage({ cursor, limit, order, ...filters })` keyset-paginates with an opaque rowid-tie-broken cursor (flat page cost at any depth; identical sequences to offset `list()`), plus `iterateMemories`, batched `iterateWithEmbeddings`, `exportJSONLStream`/`importJSONLStream`, and store-level `iterateExportEntries`. Legacy `list({ offset })` and `getAllWithEmbeddings()` are unchanged. See `docs/scaling.md`.
 * **Schema v7 scale indexes**: composite indexes for recent/oldest list walks, type-filtered pages/counts, and importance-ordered pages (superseded single-column deprecated index dropped; one-time `ANALYZE`). List/count query plans are now index-ordered without TEMP B-TREE sorts on the measured shapes.
 * **Batch-aware auto-linking**: `remember({ autoLink })` and `rememberMany(inputs, { autoLink })` with `'batch'` (intra-batch only, default), `'full'`, and `false` modes; `autoLinkSimilar()` rebuilds corpus edges on demand. JSONL import no longer pays a neighbour scan per row.
 * **Release workflow**: tag pushes run the full verification suite and create a GitHub Release with generated notes.

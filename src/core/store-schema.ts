@@ -1,5 +1,5 @@
 ﻿/**
- * Schema creation and migration for the SQLite store (schema v7).
+ * Schema creation and migration for the SQLite store (schema v8).
  *
  * Owns every DDL statement: table creation, per-collection schema
  * versioning, column backfills for legacy databases, the v2 -> v3 data
@@ -15,6 +15,8 @@ import { contentValueHash, toRowid } from './store-support.js';
 export interface StoreTables {
   memories: string;
   vec: string;
+  /** int8-quantized shadow of `vec` for approximate candidate generation (v8). */
+  vecQuantized: string;
   vecChunks: string;
   fts: string;
   cache: string;
@@ -65,6 +67,7 @@ export function buildStoreTables(collectionName: string): StoreTables {
   return {
     memories: `memories_${collectionName}`,
     vec: `vec_memories_${collectionName}`,
+    vecQuantized: `vec_quantized_memories_${collectionName}`,
     vecChunks: `vec_chunks_${collectionName}`,
     fts: `fts_${collectionName}`,
     cache: `cache_memories_${collectionName}`,
@@ -106,7 +109,7 @@ export function buildStoreTables(collectionName: string): StoreTables {
     const row = db
       .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?")
       .get<{ sql: string | null }>(vecTable);
-    const match = row?.sql?.match(/float\[(\d+)\]/);
+    const match = row?.sql?.match(/(?:float|int8)\[(\d+)\]/);
     if (match && Number(match[1]) !== dimensions) {
       throw new RangeError(
         `Collection "${collection}" was created with ${match[1]}-dimension vectors; refusing to reopen with ${dimensions} dimensions`,
@@ -169,6 +172,9 @@ export function buildStoreTables(collectionName: string): StoreTables {
         content_hash TEXT NOT NULL, file_count INTEGER NOT NULL, total_bytes INTEGER NOT NULL,
         usage_count INTEGER NOT NULL DEFAULT 0, approved INTEGER NOT NULL DEFAULT 0,
         indexed_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS rmemory_maintenance_checkpoints (
+        job TEXT PRIMARY KEY, cursor_rowid INTEGER NOT NULL, updated_at INTEGER NOT NULL
       );
     `);
   }
@@ -239,6 +245,57 @@ export function buildStoreTables(collectionName: string): StoreTables {
     createScaleIndexes(db, t);
     db.exec(`DROP INDEX IF EXISTS idx_${t.memories}_deprecated`);
     db.exec('ANALYZE');
+  }
+
+  /** int8-quantized shadow vec table (v8): 1 byte/dim vs 4 for float32. */
+  export function ensureQuantizedVecTable(db: SqliteDriver, t: StoreTables, dimensions: number): void {
+    db.exec(`
+      CREATE VIRTUAL TABLE IF NOT EXISTS ${t.vecQuantized} USING vec0(
+        rowid INTEGER PRIMARY KEY,
+        embedding int8[${dimensions}] distance_metric=cosine
+      );
+    `);
+  }
+
+  /**
+   * Fill quantized rows for memories whose float embedding has no shadow
+   * row yet. Batched JS loop (not INSERT...SELECT): vec0 rejects a
+   * table-sourced SELECT into an int8 column with a type error, while
+   * the parameterized quantize form used on the write path is accepted.
+   * Pages by rowid keyset so a 1M-row backfill stays memory-bounded.
+   */
+  export function backfillQuantizedIndex(db: SqliteDriver, t: StoreTables): void {
+    const selectMissing = db.prepare(`
+      SELECT m.rowid AS rowid, m.embedding AS embedding
+      FROM ${t.memories} m
+      LEFT JOIN ${t.vecQuantized} v ON v.rowid = m.rowid
+      WHERE v.rowid IS NULL AND m.embedding IS NOT NULL AND m.rowid > ?
+      ORDER BY m.rowid ASC
+      LIMIT 1000
+    `);
+    const insert = db.prepare(`INSERT INTO ${t.vecQuantized} (rowid, embedding) SELECT ?, vec_quantize_int8(?, 'unit')`);
+    let afterRowid = 0;
+    for (;;) {
+      const rows = selectMissing.all<{ rowid: number | bigint; embedding: Uint8Array }>(afterRowid);
+      if (rows.length === 0) return;
+      for (const row of rows) {
+        insert.run(toRowid(row.rowid), row.embedding);
+      }
+      afterRowid = Number(toRowid(rows[rows.length - 1].rowid));
+      if (rows.length < 1000) return;
+    }
+  }
+
+  /**
+   * v7 -> v8: int8-quantized shadow index for approximate recall
+   * candidate generation with exact float32 rescoring. Additive only:
+   * the float vec table and BLOB columns are untouched, and databases
+   * opened without the vec extension simply never create the shadow.
+   */
+  export function migrateToV8(db: SqliteDriver, t: StoreTables, vecLoaded: boolean, dimensions: number): void {
+    if (!vecLoaded) return;
+    ensureQuantizedVecTable(db, t, dimensions);
+    backfillQuantizedIndex(db, t);
   }
 
   /**

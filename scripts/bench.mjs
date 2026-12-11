@@ -161,12 +161,20 @@ for (const count of counts) {
       await mem.search(q.split(' ').slice(0, 3).join(' '), { limit: 5 });
       searchTimes.push(performance.now() - t0);
     }
+    const quantizedSupported = typeof store.queryVectorQuantized === 'function';
+    const quantizedTimes = [];
+    if (quantizedSupported) {
+      for (const q of queries) {
+        quantizedTimes.push(await timeIt(() => mem.recall({ query: q, limit: 5, strategy: 'vector', quantized: true })));
+      }
+    }
     const r = stats(recallTimes);
     const v = stats(vectorTimes);
     const s = stats(searchTimes);
+    const qz = quantizedTimes.length ? stats(quantizedTimes) : null;
     const perSec = Math.round(count / (insertMs / 1000));
     console.log(
-      `${count} | ${perSec} | ${r.avg.toFixed(2)} | ${r.p95.toFixed(2)} | ${v.avg.toFixed(2)} | ${s.avg.toFixed(2)}`,
+      `${count} | ${perSec} | ${r.avg.toFixed(2)} | ${r.p95.toFixed(2)} | ${v.avg.toFixed(2)} | ${s.avg.toFixed(2)}${qz ? ` | quantized avg ${qz.avg.toFixed(2)} p95 ${qz.p95.toFixed(2)}` : ''}`,
     );
 
     // Deep-offset list pages (1000/page) at growing depths.
@@ -175,6 +183,21 @@ for (const count of counts) {
     for (const offset of offsets) {
       const st = await timeReps(() => mem.list({ limit: 1000, offset }), 5);
       pageStats.push(`list@${offset} p95=${st.p95.toFixed(1)}ms`);
+    }
+    // Cursor page at depth (walk ~80% then time one page fetch).
+    let cursorNote = '';
+    if (typeof mem.listPage === 'function' && count >= 10000) {
+      let cursor = null;
+      const target = Math.floor(count * 0.8);
+      for (let seen = 0; seen < target;) {
+        const page = mem.listPage({ cursor, limit: 1000 });
+        seen += page.items.length;
+        if (!page.hasMore) break;
+        cursor = page.nextCursor;
+      }
+      const deepCursor = cursor;
+      const cursorStats = await timeReps(() => mem.listPage({ cursor: deepCursor, limit: 1000 }), 5);
+      cursorNote = `cursor@~${target} p95=${cursorStats.p95.toFixed(1)}ms`;
     }
     const rememberOne = await timeReps(
       () => mem.remember({ content: `bench remember probe ${count} ${Math.random()}` }),
@@ -189,7 +212,7 @@ for (const count of counts) {
     }
     const rssMb = Math.round(process.memoryUsage().rss / 1024 / 1024);
     console.log(
-      `  scale[${count}] db=${(dbBytes / 1024 / 1024).toFixed(1)}MB bytes/mem=${Math.round(dbBytes / count)} rss=${rssMb}MB countAll p95=${countAll.p95.toFixed(1)}ms countType p95=${countType.p95.toFixed(1)}ms ${pageStats.join(' ')} remember p95=${rememberOne.p95.toFixed(1)}ms ${manyNote}`,
+      `  scale[${count}] db=${(dbBytes / 1024 / 1024).toFixed(1)}MB bytes/mem=${Math.round(dbBytes / count)} rss=${rssMb}MB countAll p95=${countAll.p95.toFixed(1)}ms countType p95=${countType.p95.toFixed(1)}ms ${pageStats.join(' ')} ${cursorNote} remember p95=${rememberOne.p95.toFixed(1)}ms ${manyNote}`,
     );
     mem.close();
 
