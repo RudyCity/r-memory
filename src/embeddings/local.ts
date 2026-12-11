@@ -45,7 +45,7 @@ export class LocalTextEmbeddingProvider implements EmbeddingProvider {
   constructor(config: LocalEmbeddingConfig = {}) {
     this.modelName = config.modelName || 'Xenova/multilingual-e5-small';
     this.device = config.device || 'cpu';
-    this.dtype = config.dtype || 'fp32';
+    this.dtype = config.dtype || 'q8';
   }
 
   private getExtractor(): Promise<FeatureExtractor> {
@@ -99,7 +99,7 @@ export class LocalCLIPEmbeddingProvider implements EmbeddingProvider {
   private visionInitPromise: Promise<{ processor: ProcessorFn; visionModel: VisionModelFn }> | null = null;
 
   constructor(config: LocalEmbeddingConfig = {}) {
-    this.modelId = config.modelName || 'Xenova/clip-vit-base-patch32';
+    this.modelId = config.modelName || 'Xenova/clip-vit-base-patch16';
     this.device = config.device || 'cpu';
     this.dtype = config.dtype || 'fp32';
   }

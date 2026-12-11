@@ -74,7 +74,7 @@ async function runTextMemoryDemo() {
 }
 
 async function runMultimodalDemo() {
-  console.log('\n--- 2. DEMO MEMORI MULTIMODAL LOKAL (clip-vit-base-patch32) ---');
+  console.log('\n--- 2. DEMO MEMORI MULTIMODAL LOKAL (clip-vit-base-patch16) ---');
 
   if (!existsSync(testImagePath)) {
     console.log(`[WARNING] File gambar uji tidak ditemukan di: ${testImagePath}. Demo multimodal dilewati.`);

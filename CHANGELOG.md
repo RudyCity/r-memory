@@ -28,6 +28,7 @@ preserved; the behavioural changes below are intentional fixes.
 
 * The SQLite driver boundary is fully typed: statements return rows through generics instead of erased types and assertion casts, and the local embedding providers declare the exact transformers.js surface they use.
 * `RMemory.consolidate()` now loads all candidate embeddings once and clusters via pairwise cosine distances in memory, instead of one vector scan plus one row fetch per memory (~1580ms → ~180ms at 600 memories); supported by a new optional `DatabaseAdapter.getAllWithEmbeddings(filter?)`.
+* Local provider defaults changed: `LocalTextEmbeddingProvider` now defaults to `dtype: 'q8'` (measured ~390MB RAM vs ~780MB for fp32 on a Ryzen 7 6800H, similar latency), and `LocalCLIPEmbeddingProvider` now defaults to `Xenova/clip-vit-base-patch16` (still 512 dimensions; image embedding ~112ms vs ~44ms for patch32 on CPU). Existing explicit configurations are unaffected.
 
 ### Performance (1000 rows × 384 dims, Bun + native vec)
 * Insert ×1000: ~4080ms → ~600ms; document ingestion (134 chunks): ~540ms → ~30ms; lexical search unchanged or faster via a two-phase FTS-only ranking.
