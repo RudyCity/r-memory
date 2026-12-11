@@ -792,14 +792,22 @@ export class SQLiteStore {
     const encoded = encodeVector(queryEmbedding);
     let k = Math.min(vecqTotal, Math.max(candidateK ?? Math.max(limit * 8, 256), limit));
     let rows: Array<MemoryRow & { distance: number }> = [];
-    for (;;) {
-      rows = this.stmt(`
-        SELECT ${MEMORY_COLUMNS.split(', ').map((c) => `m.${c}`).join(', ')}, m.embedding, v.distance
-        FROM ${t.vecQuantized} v CROSS JOIN ${t.memories} m NOT INDEXED ON m.rowid = v.rowid
-        WHERE v.embedding MATCH (SELECT vec_quantize_int8(?, 'unit')) AND k = ? AND ${where}
-      `).all<MemoryRow & { distance: number }>(encoded, k, ...params);
-      if (rows.length >= limit || k >= vecqTotal) break;
-      k = Math.min(vecqTotal, Math.max(k * 3, limit * 3));
+    try {
+      for (;;) {
+        rows = this.stmt(`
+          SELECT ${MEMORY_COLUMNS.split(', ').map((c) => `m.${c}`).join(', ')}, m.embedding, v.distance
+          FROM ${t.vecQuantized} v CROSS JOIN ${t.memories} m NOT INDEXED ON m.rowid = v.rowid
+          WHERE v.embedding MATCH (SELECT vec_quantize_int8(?, 'unit')) AND k = ? AND ${where}
+        `).all<MemoryRow & { distance: number }>(encoded, k, ...params);
+        if (rows.length >= limit || k >= vecqTotal) break;
+        k = Math.min(vecqTotal, Math.max(k * 3, limit * 3));
+      }
+    } catch {
+      // Some sqlite-vec builds/platforms reject the int8 subquery vector
+      // ("expected to be of type int8, but a float32 vector was provided"
+      // on Linux CI while Windows accepts it). Quantized search is an
+      // optimization only: degrade to the exact path instead of failing.
+      return this.queryVector(queryEmbedding, limit, scope);
     }
 
     const queryArr = new Float32Array(queryEmbedding);
