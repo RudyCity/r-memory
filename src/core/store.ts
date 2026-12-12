@@ -92,7 +92,7 @@ import { GraphStore } from './store-graph.js';
 import { QueryStore } from './store-query.js';
 import { AuditStore } from './store-audit.js';
 import { MemoryWriteStore } from './store-write.js';
-import { AnnIndex } from './ann.js';
+import { AnnIndex, loadUsearchModule } from './ann.js';
 
 export type { ChunkInsert };
 export type { ObservationInsert };
@@ -223,6 +223,7 @@ export class SQLiteStore {
   private annIndex: AnnIndex | null = null;
   private annRef: { current: AnnIndex | null } = { current: null };
   private annRequested = false;
+  private annInitStarted = false;
   private annAuto = false;
   // Default auto-enable threshold. At 2,000 rows the exact vec0 scan
   // already costs tens of ms per query (measured ~27ms at 10k×384d)
@@ -561,9 +562,29 @@ export class SQLiteStore {
     }
   }
 
-  /** Loads or rebuilds the optional HNSW index from embedding BLOBs (no-op unless ANN was requested). */
+  /**
+   * Loads or rebuilds the optional HNSW index from embedding BLOBs
+   * (no-op unless ANN was requested). The native usearch binding is
+   * loaded lazily/asynchronously: until it resolves, queries use the
+   * exact paths (annIndex stays null), and dual-writes resume once
+   * the index opens (open() rebuilds from BLOBs, so rows written
+   * during the load window are included).
+   */
   private initAnn(): void {
+    if (this.annInitStarted) return;
+    this.annInitStarted = true;
     if (!this.annRequested && !this.annAuto) return;
+    void loadUsearchModule().then((mod) => {
+      if (!mod || this.closed) return;
+      try {
+        this.openAnnIndex();
+      } catch {
+        /* exact fallback remains active */
+      }
+    });
+  }
+
+  private openAnnIndex(): void {
     const filePath = this.dbPathStr === ':memory:' ? null : `${this.dbPathStr}.${this.collection}.usearch`;
     const expected =
       this.stmt(`SELECT COUNT(*) AS c FROM ${this.t.memories} WHERE embedding IS NOT NULL`).get<{ c: number }>()?.c ?? 0;

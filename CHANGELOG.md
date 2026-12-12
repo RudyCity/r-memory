@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file. The format 
 
 ---
 
+## [3.11.1] - 2026-12-12
+
+### Fixed
+* **Lazy usearch loading**: the ANN native binding is no longer imported with a top-level await at module init. `AnnIndex` now loads on first use (`loadUsearchModule()`), which removes a startup hang in `bun build --compile` binaries (`--help` deadlocked) and avoids paying the native import on every CLI invocation. Queries during the load window use the exact paths; the index then rebuilds from BLOBs including rows written meanwhile. Normal-runtime behavior is otherwise unchanged (ANN test suite green with async-aware waits).
+
 ## [3.11.0] - 2026-12-12
 
 Improve-beyond pass: recall rerank/MMR options, memory tier labels, TOML config file, generated CORE contract, and Claude lifecycle hooks.
