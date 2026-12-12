@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file. The format 
 
 ---
 
+## [3.11.0] - 2026-12-12
+
+Improve-beyond pass: recall rerank/MMR options, memory tier labels, TOML config file, generated CORE contract, and Claude lifecycle hooks.
+
+### Added
+* **Recall rerank options**: `jaccardWeight` additive lexical-overlap rerank and `mmrLambda` maximal-marginal-relevance diversification (both default off, `explain` reports `jaccardBoost`); memories carry an explicit lifecycle `tier` label (`hot`/`warm`/`cold` from the access signal).
+* **Config file**: surfaces read `r-memory.toml` (`$RMEM_CONFIG` > `./r-memory.toml` > `~/.config/r-memory/config.toml`) for db/collection/provider/ann/server/privacy/recall defaults with flag > env > file precedence; secrets stay env-only.
+* **CORE contract**: `core-contract.json` generated from the live route/tool registries (`bun run gen:contract`) with a conformance test that fails on drift.
+* **Agent lifecycle hooks**: `r-memory hook claude-session-start|claude-user-prompt` injects recalled context into Claude Code sessions; `connect claude-code --hooks` installs/removes them idempotently.
+
 ## [3.10.0] - 2026-12-12
 
 WS3–WS7 completion pass on top of the scaling work (see `docs/scaling.md` for measurements), plus parity-completion items (segment consolidation planner, skill governance, rooms-on-hits, viewer capture timeline, cloud embed fallback, import extraction options).
@@ -13,10 +23,6 @@ WS3–WS7 completion pass on top of the scaling work (see `docs/scaling.md` for 
 * **Capture queue concurrency**: `extractQueueRun({ concurrency, maxPendingExtracting })` worker pool + claim gate; results carry `remainingPending`/`durationMs`. Enqueue backpressure via `captureMaxPending` config (duplicates exempt).
 * **Streaming edges**: `store.iterateEdges()` / `store.hasEdge()`; dream backlinks/dedup and `contradictionsOf` stream instead of materializing `MAX_LIMIT` edges. `findContradictions` uses exact-preserving tag-posting blocking.
 * **Stats sizes**: `stats()` reports `databaseBytes` and `indexBytes` (dbstat, null when unavailable).
-* **Recall rerank options**: `jaccardWeight` additive lexical-overlap rerank and `mmrLambda` maximal-marginal-relevance diversification (both default off, `explain` reports `jaccardBoost`); memories carry an explicit lifecycle `tier` label (`hot`/`warm`/`cold` from the access signal).
-* **Config file**: surfaces read `r-memory.toml` (`$RMEM_CONFIG` > `./r-memory.toml` > `~/.config/r-memory/config.toml`) for db/collection/provider/ann/server/privacy/recall defaults with flag > env > file precedence; secrets stay env-only.
-* **CORE contract**: `core-contract.json` generated from the live route/tool registries (`bun run gen:contract`) with a conformance test that fails on drift.
-* **Agent lifecycle hooks**: `r-memory hook claude-session-start|claude-user-prompt` injects recalled context into Claude Code sessions; `connect claude-code --hooks` installs/removes them idempotently.
 * **Segment consolidation planner**: `consolidate({ segmentPlanner: true, segmentChars })` clusters individual segments across memories; a source is deleted only when every segment was consumed, with per-segment provenance on the summary.
 * **Skill governance**: append-only skill ledger (`skillLedger()`; indexed/approved/used entries), `skillLint()` structural checks, and `skillSimilar()` by slug or free text. Exposed via CLI (`skill lint|similar|ledger`), MCP, and HTTP (`/skills/*`).
 * **Rooms on hits**: recall/search/unified hits carry `rooms` (batched lookup). Room ids may use `category:title` form; `requireRoomCategoryTitle` config enforces it on create/rename/first write.
