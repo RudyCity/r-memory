@@ -77,6 +77,8 @@ export interface Memory {
   trustTier: TrustTier;
   /** SHA-256 over the canonical provenance payload; tamper-evident, see `provenance()`. */
   sourceHash: string | null;
+  /** Lifecycle tier label from access signal (hot/warm/cold); populated on store reads. */
+  tier?: 'hot' | 'warm' | 'cold';
   embedding?: number[];
 }
 
@@ -108,6 +110,8 @@ export interface RecallExplanation {
   graphContribution: number;
   salienceBoost: number;
   recencyBoost: number;
+  /** Additive Jaccard rerank contribution when `jaccardWeight` is set. */
+  jaccardBoost?: number;
   finalScore: number;
   vecRank?: number;
   lexRank?: number;
@@ -419,6 +423,18 @@ export interface RecallOptions {
    * (`enrichedDocuments` on the hit: title + excerpt of the first chunk).
    */
   enrich?: boolean;
+  /**
+   * Additive Jaccard rerank: score += weight * jaccard(queryTokens,
+   * contentTokens). Text queries only. Default 0 (off).
+   */
+  jaccardWeight?: number;
+  /**
+   * Maximal-marginal-relevance diversification over the candidate pool:
+   * 0 = pure relevance (default), 1 = maximal diversity. Values in
+   * (0, 1) trade relevance against redundancy with already-selected
+   * hits (cosine over stored embeddings).
+   */
+  mmrLambda?: number;
 }
 
 export type UnifiedSearchType = 'all' | 'memory' | 'doc';

@@ -621,3 +621,42 @@ Suite: 269 tests pass (13 new in `tests/parity-partials.test.ts`);
 strict tsc clean; Node smoke PASS. The full-500 LongMemEval run was
 restarted on DirectML (~50 s/question/shard vs ~305–450 s CPU) after
 archiving CPU partials; results land separately when it completes.
+The DML run was later paused at the user's request (laptop thermals):
+308/500 CPU+DML partials remain on disk under
+`benchmarks/longmemeval/results/full500*` and resume safely.
+
+## v3.11 improve-beyond pass
+
+Beyond-uteke improvements (not just parity):
+
+- **Recall rerank**: `jaccardWeight` additive lexical-overlap boost
+  and `mmrLambda` maximal-marginal-relevance diversification as
+  first-class recall options (uteke exposes MMR only as a harness
+  toggle; ours is in the engine with `explain` support —
+  `jaccardBoost` per hit). Defaults unchanged (both off).
+- **Memory tier labels**: every read populates `tier`
+  (`hot`/`warm`/`cold` from the access signal; pinned = hot),
+  recomputed in `get()` after the access bump.
+- **Config file**: `r-memory.toml` for surfaces (flags > env > file),
+  small strict TOML subset parser, secrets stay env-only.
+- **CORE contract**: `core-contract.json` generated from the live
+  ROUTES/TOOLS registries (`bun run gen:contract`) plus a
+  conformance test that fails on drift (40 routes, 47 tools).
+- **Agent lifecycle hooks**: `r-memory hook claude-session-start|
+  claude-user-prompt` injects recalled context into Claude Code
+  sessions; `connect claude-code --hooks` installs/removes them
+  idempotently. Hermes/Pi plugin ecosystems are not covered (their
+  plugin APIs differ; MCP registration works there today).
+- **Single-binary experiment (negative result)**: `bun build
+  --compile` produces a 90 MB binary but it hangs at startup
+  (top-level `await import('usearch')` in `ann.ts` deadlocks under
+  `--compile`; even `--help` never returns). Shipping single
+  binaries needs the usearch load made lazy/async first — deferred,
+  documented here rather than silently dropped.
+- **Mutation-lite expansion**: `privacy.ts` run added (10/11 killed,
+  90.9%; sole survivor is a proven-equivalent guard flip), and the
+  mutation finder now skips comment lines (operators inside JSDoc
+  prose previously counted as false surviving mutants). Scoring
+  rescore: 36/40 (90.0%); remaining survivors are equivalent mutants
+  behind `>0` guards in `applyBoosts`. Logs:
+  `benchmarks/mutation-scoring.log`, `benchmarks/mutation-privacy.log`.

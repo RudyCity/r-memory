@@ -253,6 +253,22 @@ token-guarded read-only browser viewer on loopback, and
 it via your package manager). Release tarballs are published with
 `SHA256SUMS.txt` signed via cosign (Sigstore keyless).
 
+Claude Code lifecycle hooks: `r-memory connect claude-code --hooks`
+installs SessionStart/UserPromptSubmit hooks (`r-memory hook
+claude-session-start`) that inject recalled memories into fresh
+sessions; `disconnect` removes exactly those entries.
+
+Recall quality options: `recall({ jaccardWeight, mmrLambda })` adds an
+additive lexical-overlap rerank and maximal-marginal-relevance
+diversification over the candidate pool (both default off, both
+explainable via `explain: true`). Every memory also carries a
+lifecycle `tier` label (`hot`/`warm`/`cold` from the access signal).
+
+Surfaces can be configured by file as well as flags/env:
+`r-memory.toml` in the cwd (or `~/.config/r-memory/config.toml`, or
+`$RMEM_CONFIG`) supplies db/collection/provider/ann/server defaults
+with precedence flag > env > file. Secrets stay env-only.
+
 MCP read tools wrap stored text in `<r-memory-stored-data>` fences (disable
 with `RMEM_MCP_FENCE=0`); `RMEM_MCP_READONLY=1` refuses write tools.
 Providers: `local` (default), `siglip`, `openai` (env `OPENAI_*`), and

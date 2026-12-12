@@ -20,6 +20,7 @@ import { createViewerServer } from './viewer.js';
 import { AGENT_NAMES, connectAgent, detectAgents, disconnectAgent, type AgentName } from './surfaces/agent-config.js';
 import { applyUpgrade, checkForUpgrade } from './surfaces/upgrade.js';
 import { llmExtractorFromEnv } from './surfaces/llm-extract.js';
+import { claudeHookOutput, sessionStartContext, userPromptContext, type HookInput } from './surfaces/hook.js';
 import type { RMemory } from './core/engine.js';
 import type { SourceType } from './core/types.js';
 
@@ -73,7 +74,8 @@ Portability:
 Viewer / agents / upgrade:
   view [--port N]         read-only browser viewer on loopback (token printed)
   onboard [--agent claude-code|cursor|codex] [--dry-run]
-  connect <agent> | disconnect <agent>
+  connect <agent> [--hooks] | disconnect <agent>
+  hook claude-session-start | hook claude-user-prompt   (agent lifecycle hooks, JSON stdin/stdout)
   upgrade [--apply]       check the latest GitHub release (apply via npm/bun -g)
 `;
 
@@ -532,7 +534,7 @@ async function main(argv: string[]): Promise<number> {
           throw new Error(`Unknown agent '${agentRaw}'. Valid values: ${AGENT_NAMES.join(', ')}`);
         }
         const home = flagStr(parsed, 'home') ?? homedir();
-        const opts = { home, dryRun: flagBool(parsed, 'dry-run') || undefined, command: flagStr(parsed, 'command') };
+        const opts = { home, dryRun: flagBool(parsed, 'dry-run') || undefined, command: flagStr(parsed, 'command'), hooks: flagBool(parsed, 'hooks') || undefined };
         const result = command === 'connect'
           ? connectAgent(agentRaw as AgentName, opts)
           : disconnectAgent(agentRaw as AgentName, opts);
@@ -561,6 +563,29 @@ async function main(argv: string[]): Promise<number> {
             ? results.map((r) => `${r.dryRun ? '[dry-run] ' : ''}wired ${r.agent} -> ${r.path} (changed=${r.changed})`).join('\n')
             : `No agent config detected. Add this MCP snippet to your agent:\n${snippet}`,
         );
+        return 0;
+      }
+      case 'hook': {
+        const sub = parsed.positional[1];
+        if (sub !== 'claude-session-start' && sub !== 'claude-user-prompt') {
+          throw new Error('Usage: r-memory hook claude-session-start | claude-user-prompt');
+        }
+        let raw = '';
+        process.stdin.setEncoding('utf8');
+        for await (const chunk of process.stdin) raw += chunk as string;
+        let input: HookInput = {};
+        try {
+          input = raw.trim() ? (JSON.parse(raw) as HookInput) : {};
+        } catch {
+          input = {};
+        }
+        const isStart = sub === 'claude-session-start';
+        try {
+          const context = isStart ? await sessionStartContext(mem, input) : await userPromptContext(mem, input);
+          console.log(JSON.stringify(claudeHookOutput(isStart ? 'SessionStart' : 'UserPromptSubmit', context)));
+        } catch {
+          console.log(JSON.stringify(claudeHookOutput(isStart ? 'SessionStart' : 'UserPromptSubmit', '')));
+        }
         return 0;
       }
       case 'upgrade': {

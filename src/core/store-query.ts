@@ -7,7 +7,7 @@
 import type { ExportEntry, Memory, MemoryType, QueryResult, SourceType, StoreStats } from './types.js';
 import type { PreparedStatement, SqlParam, SqliteDriver } from '../database/driver.js';
 import { buildFilter, decodeVector, trustTierFor } from './store-support.js';
-import { isMemoryType } from './scoring.js';
+import { isMemoryType, memoryTier } from './scoring.js';
 import { MEMORY_COLUMNS, type MemoryRow, type StoreTables } from './store-schema.js';
 import type { MemoryScope } from './store.js';
 
@@ -156,6 +156,7 @@ export class QueryStore {
       trustScore: row.trust_score ?? 0.5,
       trustTier: trustTierFor(row.trust_score ?? 0.5),
       sourceHash: row.source_hash,
+      tier: memoryTier({ pinned: row.pinned === 1, accessCount: row.access_count, recallCount: row.recall_count }),
     };
   }
 
