@@ -252,7 +252,18 @@ export class RMemory {
   }
 
   private engineDeps(): EngineDeps {
-    return { store: this.store, provider: this.provider, remember: (input) => this.remember(input) };
+    return {
+      store: this.store,
+      provider: this.provider,
+      remember: (input) => this.remember(input),
+      embedPassages: (texts) => this.embedPassages(texts),
+    };
+  }
+
+  /** Batched passage embedding with the privacy policy applied (same text remember() will store). */
+  private async embedPassages(texts: string[]): Promise<number[][]> {
+    const masked = texts.map((t) => this.applyPrivacy(t).text);
+    return this.provider.embedTexts(masked, 'passage');
   }
 
   private bulkDeps(): BulkDeps {

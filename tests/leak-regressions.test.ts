@@ -183,6 +183,42 @@ describe('query embedding memoization', () => {
   });
 });
 
+describe('rememberMany batched embedding', () => {
+  it('embeds all rows in one embedTexts pass and still recalls them', async () => {
+    let embedTextCalls = 0;
+    let embedTextsCalls: number[] = [];
+    const base = hashProvider(32);
+    const provider: EmbeddingProvider = {
+      ...base,
+      embedText: async (text, context) => {
+        embedTextCalls++;
+        return base.embedText(text, context);
+      },
+      embedTexts: async (texts, context) => {
+        embedTextsCalls.push(texts.length);
+        return base.embedTexts(texts, context);
+      },
+    };
+    const { mem, cleanup } = makeEngine({ provider });
+    try {
+      const inputs = Array.from({ length: 12 }, (_, i) => ({ content: `batch embed subject number ${i} harbor`, autoLink: false }));
+      const ids = await mem.rememberMany(inputs, { autoLink: false });
+      expect(ids.length).toBe(12);
+      // One batched pass of 12, zero single embeds for the batch rows.
+      expect(embedTextsCalls).toEqual([12]);
+      expect(embedTextCalls).toBe(0);
+      const hits = await mem.recall({ query: 'harbor batch embed', limit: 3 });
+      expect(hits.length).toBeGreaterThan(0);
+      // Rows with explicit embeddings skip the batched pass entirely.
+      embedTextsCalls = [];
+      await mem.rememberMany([{ content: 'pre-embedded row', embedding: new Array(32).fill(0.1), autoLink: false }], { autoLink: false });
+      expect(embedTextsCalls).toEqual([]);
+    } finally {
+      cleanup();
+    }
+  });
+});
+
 describe('hash provider sanity (dispose is optional)', () => {
   it('engines over providers without dispose still close cleanly', async () => {
     const { mem, cleanup } = makeEngine({ provider: hashProvider() });

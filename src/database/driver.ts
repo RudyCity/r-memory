@@ -5,6 +5,8 @@ export interface PreparedStatement {
   /** Returns the first row as T, or undefined when there is none. */
   get<T = unknown>(...params: SqlParam[]): T | undefined;
   all<T = unknown>(...params: SqlParam[]): T[];
+  /** Streams rows one at a time without materializing the whole result set. */
+  iterate<T = unknown>(...params: SqlParam[]): Iterable<T>;
   run(...params: SqlParam[]): unknown;
 }
 
@@ -22,6 +24,7 @@ export interface SqliteDriver {
 interface RawStatement {
   get(...params: SqlParam[]): unknown;
   all(...params: SqlParam[]): unknown[];
+  iterate(...params: SqlParam[]): Iterable<unknown>;
   run(...params: SqlParam[]): unknown;
 }
 
@@ -54,6 +57,7 @@ function wrapStatement(raw: RawStatement): PreparedStatement {
       return (row === null ? undefined : row) as never;
     },
     all: (...args: SqlParam[]) => raw.all(...args) as never,
+    iterate: (...args: SqlParam[]) => raw.iterate(...args) as never,
     run: (...args: SqlParam[]) => raw.run(...args),
   };
 }

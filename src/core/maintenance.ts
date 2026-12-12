@@ -80,6 +80,12 @@ export interface EngineDeps {
   store: SQLiteStore;
   provider: EmbeddingProvider;
   remember: (input: RememberInput) => Promise<string>;
+  /**
+   * Embeds passage texts in one batched provider call (privacy policy
+   * already applied by the engine). Lets bulk writes avoid one
+   * embedding request per row (decisive for remote providers).
+   */
+  embedPassages?: (texts: string[]) => Promise<number[][]>;
 }
 
 /** EngineDeps plus the mutation callbacks bulk operations need. */
@@ -918,9 +924,33 @@ function assertLimit(limit: number): void {
     if (mode === 'batch' && inputs.length > 2000) {
       throw new RangeError('rememberMany batch auto-linking supports at most 2000 inputs per call; split the batch or pass autoLink: false');
     }
+    // One batched embedding pass for all rows that need one (the engine
+    // applies the privacy policy inside embedPassages; masking is
+    // idempotent, so the per-row remember() produces identical text).
+    // This turns N embedding requests into one for remote providers and
+    // amortizes per-call overhead for local ones. Rows with explicit
+    // embeddings/images/deferred embeds are left to the normal path.
+    let precomputed: Array<number[] | undefined> | undefined;
+    if (deps.embedPassages && inputs.length > 1) {
+      const needEmbed: Array<{ index: number; text: string }> = [];
+      inputs.forEach((input, index) => {
+        if (input.embedding || input.image || input.deferEmbed === true) return;
+        const text = typeof input.content === 'string' ? input.content : JSON.stringify(input.content);
+        needEmbed.push({ index, text });
+      });
+      if (needEmbed.length > 0) {
+        const embeddings = await deps.embedPassages(needEmbed.map((e) => e.text));
+        precomputed = new Array<number[] | undefined>(inputs.length);
+        needEmbed.forEach((entry, k) => {
+          precomputed![entry.index] = embeddings[k];
+        });
+      }
+    }
     const ids: string[] = [];
-    for (const input of inputs) {
-      ids.push(await deps.remember({ ...input, autoLink: mode === 'full' }));
+    for (let i = 0; i < inputs.length; i++) {
+      const input = inputs[i];
+      const embedding = precomputed?.[i];
+      ids.push(await deps.remember(embedding ? { ...input, embedding, autoLink: mode === 'full' } : { ...input, autoLink: mode === 'full' }));
     }
     if (mode === 'batch' && ids.length > 1) {
       linkBatchInternally(deps, ids);

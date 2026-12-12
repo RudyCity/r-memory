@@ -100,7 +100,8 @@ export class AnnIndex {
   static open(options: {
     dimensions: number;
     filePath: string | null;
-    loadAll: () => Array<{ rowid: bigint; vector: Float32Array }>;
+    /** Streams every stored embedding row (bounded peak memory on rebuilds). */
+    loadAll: () => Iterable<{ rowid: bigint; vector: Float32Array }>;
     expectedCount: number;
     readOnly?: boolean;
     /** SQLite data_version probe; enables cross-connection staleness detection. */
@@ -202,7 +203,7 @@ export class AnnIndex {
    * one index-size of native memory each time, because the usearch JS
    * binding offers no dispose/clear to release the discarded index.
    */
-  rebuild(rows: Array<{ rowid: bigint; vector: Float32Array }>): void {
+  rebuild(rows: Iterable<{ rowid: bigint; vector: Float32Array }>): void {
     if (!usearchModule || !this.index) return;
     if (this.keysKnown) {
       this.removeKeys([...this.keys]);
@@ -213,9 +214,13 @@ export class AnnIndex {
       }
     } else {
       const fresh = new usearchModule.Index({ dimensions: this.dimensions, metric: 'cos', quantization: this.quantization, efConstruction: 128 });
-      for (const row of rows) fresh.add(row.rowid, row.vector);
+      const keys = new Set<bigint>();
+      for (const row of rows) {
+        fresh.add(row.rowid, row.vector);
+        keys.add(row.rowid);
+      }
       this.index = fresh;
-      this.keys = new Set(rows.map((r) => r.rowid));
+      this.keys = keys;
       this.keysKnown = true;
     }
     this.dirty = 1;
