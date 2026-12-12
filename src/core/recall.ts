@@ -48,7 +48,31 @@ export interface RecallDeps {
   embedQueryText?: (text: string) => Promise<number[]>;
 }
 
-const RECALL_STRATEGIES: readonly RecallStrategy[] = ['fusion', 'vector', 'fts5', 'hybrid', 'graph'];
+const RECALL_STRATEGIES: readonly RecallStrategy[] = ['fusion', 'vector', 'fts5', 'hybrid', 'graph', 'auto'];
+
+/**
+ * Adaptive ('auto') strategy resolution from the already-fetched legs.
+ * `fusion` requires mutual agreement: the lexical #1 must appear in the
+ * vector top-5 AND the vector #1 must appear in the lexical top-5. A
+ * single shared id anywhere in the top-5 is too weak a signal on small
+ * corpora (measured: recall@1 80.8% with the loose rule vs 98.1% for
+ * pure vector on the planted-paraphrase eval, real EmbeddingGemma).
+ * Anything short of mutual agreement treats the lexical leg as noise
+ * for this query (paraphrase-style) and uses the vector ranking.
+ */
+function resolveAutoStrategy(
+  isTextQuery: boolean,
+  candidateSet: { vectorHits: CachedHit[]; lexicalHits: CachedHit[] },
+): Exclude<RecallStrategy, 'auto'> {
+  if (!isTextQuery) return 'vector';
+  const { vectorHits, lexicalHits } = candidateSet;
+  if (vectorHits.length === 0 || lexicalHits.length === 0) return 'vector';
+  const probe = 5;
+  const vectorTop = vectorHits.slice(0, probe).map((h) => h.memory.id);
+  const lexicalTop = lexicalHits.slice(0, probe).map((h) => h.memory.id);
+  const agreement = vectorTop.includes(lexicalTop[0]) && lexicalTop.includes(vectorTop[0]);
+  return agreement ? 'fusion' : 'vector';
+}
 
 interface Candidate {
   memory: Memory;
@@ -238,10 +262,13 @@ function mmrSelect(deps: RecallDeps, pool: QueryResult[], lambda: number): Query
 export async function executeRecall(deps: RecallDeps, options: RecallOptions): Promise<QueryResult[]> {
   const limit = options.limit ?? 5;
   assertLimit(limit);
-  const strategy: RecallStrategy = options.strategy ?? 'fusion';
-  if (!(RECALL_STRATEGIES as readonly string[]).includes(strategy)) {
-    throw new TypeError(`Invalid recall strategy '${String(strategy)}'. Valid values: ${RECALL_STRATEGIES.join(', ')}`);
+  const requestedStrategy: RecallStrategy = options.strategy ?? 'fusion';
+  if (!(RECALL_STRATEGIES as readonly string[]).includes(requestedStrategy)) {
+    throw new TypeError(`Invalid recall strategy '${String(requestedStrategy)}'. Valid values: ${RECALL_STRATEGIES.join(', ')}`);
   }
+  // 'auto' resolves to an effective strategy after the legs are fetched;
+  // the cache key below still uses the requested strategy.
+  let strategy: RecallStrategy = requestedStrategy;
   const boosts = resolveBoosts(deps.boostConfig, options);
   const scope = scopeFrom(options);
   const offset = options.offset ?? 0;
@@ -257,8 +284,8 @@ export async function executeRecall(deps: RecallDeps, options: RecallOptions): P
     throw new TypeError('Recall query must be a string or binary image data');
   }
 
-  const needsVector = strategy !== 'fts5';
-  const needsLexical = strategy !== 'vector' && isTextQuery;
+  const needsVector = requestedStrategy !== 'fts5';
+  const needsLexical = requestedStrategy !== 'vector' && isTextQuery;
   if (options.deadlineMs !== undefined && (!Number.isFinite(options.deadlineMs) || options.deadlineMs <= 0)) {
     throw new RangeError('deadlineMs must be a finite number > 0');
   }
@@ -272,7 +299,7 @@ export async function executeRecall(deps: RecallDeps, options: RecallOptions): P
   const quantizedMode = useQuantized ? `quantized:${options.quantizedCandidates ?? 'default'}` : '';
   // Deadline-truncated candidate sets must not poison the untruncated cache (or vice versa).
   const modeKey = quantizedMode + (options.deadlineMs !== undefined ? '|deadline' : '');
-  const key = cacheKeyFor(strategy, totalWanted, options.query, scope, modeKey);
+  const key = cacheKeyFor(requestedStrategy, totalWanted, options.query, scope, modeKey);
 
   let candidateSet = deps.cache.get(key);
   if (!candidateSet) {
@@ -300,6 +327,10 @@ export async function executeRecall(deps: RecallDeps, options: RecallOptions): P
     // full Memory objects, so caching a limit=10000 recall (40k+
     // candidates) would pin tens of MB per entry for the TTL window.
     if (!pastDeadline() && candidateLimit <= 1024) deps.cache.set(key, candidateSet);
+  }
+
+  if (strategy === 'auto') {
+    strategy = resolveAutoStrategy(isTextQuery, candidateSet);
   }
 
   const candidates = new Map<string, Candidate>();
@@ -499,6 +530,30 @@ export async function executeRecall(deps: RecallDeps, options: RecallOptions): P
     }
   }
 
+  // Optional caller reranker: reorders the ranked pool (post graph
+  // expansion, pre pagination). Ids not present in the pool are ignored;
+  // pool hits the reranker omits keep their relative order at the end.
+  if (options.rerank !== undefined) {
+    if (typeof options.rerank !== 'function') throw new TypeError('rerank must be a function');
+    const reranked = await options.rerank(options.query, [...top]);
+    if (!Array.isArray(reranked)) throw new TypeError('rerank must return an array of hits');
+    const byId = new Map(top.map((h) => [h.memory.id, h]));
+    const seen = new Set<string>();
+    const next: QueryResult[] = [];
+    for (const hit of reranked) {
+      const id = hit?.memory?.id;
+      if (typeof id !== 'string' || seen.has(id)) continue;
+      const original = byId.get(id);
+      if (!original) continue;
+      seen.add(id);
+      next.push(original);
+    }
+    for (const hit of top) {
+      if (!seen.has(hit.memory.id)) next.push(hit);
+    }
+    top = next;
+  }
+
   let window = top.slice(offset, offset + limit);
   if (options.pack === true) {
     const budget = options.budgetChars ?? 4000;
@@ -606,6 +661,24 @@ export async function executeUnifiedRecall(deps: RecallDeps, options: UnifiedRec
       deadlineMs: options.deadlineMs,
       relatedDepth: options.relatedDepth,
       relatedRelation: options.relatedRelation,
+      mmrLambda: options.mmrLambda,
+      jaccardWeight: options.jaccardWeight,
+      minTrust: options.minTrust,
+      entities: options.entities,
+      category: options.category,
+      enrich: options.enrich,
+      excludeIds: options.excludeIds,
+      at: options.at,
+      after: options.after,
+      before: options.before,
+      strict: options.strict,
+      strictMinScore: options.strictMinScore,
+      minScore: options.minScore,
+      salience: options.salience,
+      recency: options.recency,
+      decayFactor: options.decayFactor,
+      quantized: options.quantized,
+      quantizedCandidates: options.quantizedCandidates,
       pack: false,
     });
     memoryHits.forEach((hit, index) => {

@@ -135,7 +135,7 @@ export function parseMemoryType(value: string | undefined): MemoryType | undefin
 
 export function parseStrategy(value: string | undefined): RecallStrategy | undefined {
   if (value === undefined) return undefined;
-  const known = ['fusion', 'vector', 'fts5', 'hybrid', 'graph'];
+  const known = ['fusion', 'vector', 'fts5', 'hybrid', 'graph', 'auto'];
   if (!known.includes(value)) throw new Error(`Invalid strategy '${value}'. Valid values: ${known.join(', ')}`);
   return value as RecallStrategy;
 }

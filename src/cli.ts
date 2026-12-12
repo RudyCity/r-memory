@@ -11,11 +11,15 @@
 
 import { randomBytes } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { extname } from 'node:path';
+import { dirname, extname, join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { openSurfaceMemory, parseMemoryType, parseStrategy } from './surfaces/provider.js';
+import { makeSurfaceProvider, openSurfaceMemory, parseMemoryType, parseStrategy } from './surfaces/provider.js';
+import { TenantManager } from './core/tenants.js';
+import { RemoteSkillRegistry, SkillRegistry } from './core/registry.js';
+import { FileSyncTransport, FileSyncWatermarkStore, HttpSyncTransport } from './core/sync.js';
+import type { SyncConflictPolicy, SyncDelta } from './core/types.js';
 import { createViewerServer } from './viewer.js';
 import { AGENT_NAMES, connectAgent, detectAgents, disconnectAgent, type AgentName } from './surfaces/agent-config.js';
 import { applyUpgrade, checkForUpgrade } from './surfaces/upgrade.js';
@@ -33,7 +37,7 @@ Env: RMEM_DB, RMEM_COLLECTION, RMEM_PROVIDER, RMEM_FAKE_DIMS
 
 Memory:
   remember <content...> [--tags a,b] [--type T] [--room R] [--author A] [--pinned] [--importance N] [--entities a,b] [--category C] [--defer-embed] [--timestamp ISO|epochms]
-  recall <query...> [--limit N] [--strategy fusion|vector|fts5|hybrid|graph] [--room R] [--tags a,b] [--explain] [--min-trust N] [--entity a,b] [--category C] [--enrich]
+  recall <query...> [--limit N] [--strategy fusion|vector|fts5|hybrid|graph|auto] [--room R] [--tags a,b] [--explain] [--min-trust N] [--entity a,b] [--category C] [--enrich] [--mmr-lambda F] [--jaccard-weight F]
   search <query...> [--limit N]
   list [--limit N] [--tag T] [--include-deprecated]
   get <id>
@@ -63,6 +67,24 @@ Maintenance:
   doctor | verify | repair [--reembed]
   dream | orphans | prune [--ttl <days>] [--dry-run]
   recompute | aging [--dry-run]
+
+Sync (delta replication):
+  sync watermark
+  sync export [--since N] [--out <file>] [--with-embeddings]
+  sync import <file> [--on-conflict newer-wins|incoming-wins|local-wins|error] [--defer-embed]
+  sync push (--dir <mailbox> | --peer-url <url>) [--with-embeddings] [--state <file>]
+  sync pull (--dir <mailbox> | --peer-url <url>) [--on-conflict <policy>] [--defer-embed] [--state <file>]
+  sync run (--dir <mailbox> | --peer-url <url>) [--on-conflict <policy>] [--state <file>]
+
+Tenants (one isolated DB file per tenant; dir via --tenant-dir or RMEM_TENANT_DIR):
+  tenant create <slug> [--quota N] | tenant list | tenant suspend <slug> | tenant reactivate <slug>
+  tenant delete <slug> | tenant stats <slug> | tenant remember <slug> <content...>
+
+Skill registry (directory registry; root via --registry-dir or RMEM_REGISTRY_DIR):
+  registry publish <dir> [--name N] [--version V] [--force] [--sign-key <pem-file>] [--remote-url <url>]
+  registry search <query...> | registry list [name] [--remote-url <url>]
+  registry install <name> <version> <target-dir> [--allow-yanked] [--trusted-key <pem-file,...>] [--require-signature] [--remote-url <url>]
+  registry yank <name> <version>
 
 Portability:
   export [--out <file>]   (JSONL)
@@ -211,6 +233,8 @@ async function main(argv: string[]): Promise<number> {
           entities: flagEntities(parsed),
           category: flagStr(parsed, 'category'),
           enrich: flagBool(parsed, 'enrich') || undefined,
+          mmrLambda: flagNum(parsed, 'mmr-lambda'),
+          jaccardWeight: flagNum(parsed, 'jaccard-weight'),
         });
         out(hits, hits.map((h, i) => `[${i + 1}] score=${h.score?.toFixed(4)} ${h.memory.content}`).join('\n') || '(no results)');
         return 0;
@@ -510,7 +534,11 @@ async function main(argv: string[]): Promise<number> {
       case 'view': {
         const token = process.env.RMEM_VIEW_TOKEN ?? randomBytes(24).toString('hex');
         const port = flagInt(parsed, 'port', 8768) ?? 8768;
-        const server = createViewerServer(mem, { token });
+        const tenantDir = flagStr(parsed, 'tenant-dir') ?? process.env.RMEM_TENANT_DIR;
+        const tenants = tenantDir ? new TenantManager({ dir: tenantDir, embeddingProvider: () => makeSurfaceProvider(parsed.provider) }) : null;
+        const registryDir = flagStr(parsed, 'registry-dir') ?? process.env.RMEM_REGISTRY_DIR;
+        const registry = registryDir ? new SkillRegistry(registryDir) : null;
+        const server = createViewerServer(mem, { token, tenants, registry });
         await new Promise<void>((resolve, reject) => {
           server.once('error', reject);
           server.listen(port, '127.0.0.1', () => resolve());
@@ -525,6 +553,7 @@ async function main(argv: string[]): Promise<number> {
           process.once('SIGINT', stop);
           process.once('SIGTERM', stop);
         });
+        tenants?.close();
         return 0;
       }
       case 'connect':
@@ -601,6 +630,229 @@ async function main(argv: string[]): Promise<number> {
         await applyUpgrade();
         out(info, `upgraded: ${info.currentVersion} -> ${info.latestVersion} (restart your agents to pick it up).`);
         return 0;
+      }
+      case 'sync': {
+        const sub = parsed.positional[1];
+        if (sub === 'watermark') {
+          const watermark = mem.syncWatermark();
+          out({ watermark }, `watermark: ${watermark}`);
+          return 0;
+        }
+        if (sub === 'export') {
+          const delta = mem.exportDelta({
+            sinceSeq: flagInt(parsed, 'since', 0),
+            withEmbeddings: flagBool(parsed, 'with-embeddings') || undefined,
+          });
+          const text = JSON.stringify(delta);
+          const outFile = flagStr(parsed, 'out');
+          if (outFile) {
+            await writeFile(outFile, `${text}\n`, 'utf-8');
+            out(
+              { untilSeq: delta.untilSeq, upserts: delta.upserts.length, deletes: delta.deletes.length, outFile },
+              `delta exported: upserts=${delta.upserts.length} deletes=${delta.deletes.length} untilSeq=${delta.untilSeq} -> ${outFile}`,
+            );
+          } else {
+            console.log(text);
+          }
+          return 0;
+        }
+        if (sub === 'import') {
+          const file = requireArg(parsed, 2, 'sync import <file>');
+          const delta = JSON.parse(await readFile(file, 'utf-8')) as SyncDelta;
+          const policy = (flagStr(parsed, 'on-conflict') ?? 'newer-wins') as SyncConflictPolicy;
+          const result = await mem.importDelta(delta, {
+            onConflict: policy,
+            deferEmbed: flagBool(parsed, 'defer-embed') || undefined,
+          });
+          out(
+            result,
+            `applied=${result.applied} updated=${result.updated} deleted=${result.deleted} skipped=${result.skipped} conflicts=${result.conflicts}` +
+              (result.errors.length > 0 ? `\nerrors:\n${result.errors.join('\n')}` : ''),
+          );
+          return 0;
+        }
+        if (sub === 'push' || sub === 'pull' || sub === 'run') {
+          const peerUrl = flagStr(parsed, 'peer-url') ?? process.env.RMEM_SYNC_PEER_URL;
+          const dir = flagStr(parsed, 'dir') ?? process.env.RMEM_SYNC_DIR;
+          if (!peerUrl && !dir) throw new Error(`sync ${sub} requires --dir <mailbox> or --peer-url <url>`);
+          const transport = peerUrl
+            ? new HttpSyncTransport({ baseUrl: peerUrl, token: flagStr(parsed, 'peer-token') ?? process.env.RMEM_SYNC_PEER_TOKEN ?? undefined })
+            : new FileSyncTransport(dir as string);
+          const dbPath = parsed.db ?? process.env.RMEM_DB ?? 'r-memory.db';
+          const watermarkStore = new FileSyncWatermarkStore(flagStr(parsed, 'state') ?? `${dbPath}.sync-state.json`);
+          const policy = (flagStr(parsed, 'on-conflict') ?? 'newer-wins') as SyncConflictPolicy;
+          if (sub === 'push') {
+            const result = await mem.syncPushOnce(transport, watermarkStore, {
+              withEmbeddings: flagBool(parsed, 'with-embeddings') || undefined,
+            });
+            out(result, `pushed=${result.pushed} pushedSeq=${result.state.pushedSeq}`);
+            return 0;
+          }
+          if (sub === 'pull') {
+            const result = await mem.syncPullOnce(transport, watermarkStore, {
+              onConflict: policy,
+              deferEmbed: flagBool(parsed, 'defer-embed') || undefined,
+            });
+            out(
+              result,
+              result.pulled
+                ? `received=${result.received} applied=${result.pulled.applied} updated=${result.pulled.updated} deleted=${result.pulled.deleted} skipped=${result.pulled.skipped} conflicts=${result.pulled.conflicts} pulledSeq=${result.state.pulledSeq}`
+                : 'nothing to pull',
+            );
+            return 0;
+          }
+          const result = await mem.syncOnce(transport, watermarkStore, {
+            onConflict: policy,
+            deferEmbed: flagBool(parsed, 'defer-embed') || undefined,
+            withEmbeddings: flagBool(parsed, 'with-embeddings') || undefined,
+          });
+          out(
+            result,
+            `pushed=${result.pushed}` +
+              (result.pulled
+                ? ` received applied=${result.pulled.applied} updated=${result.pulled.updated} deleted=${result.pulled.deleted} conflicts=${result.pulled.conflicts}`
+                : ' pulled=none'),
+          );
+          return 0;
+        }
+        throw new Error('Usage: sync watermark | sync export [--since N] [--out <file>] | sync import <file> | sync push|pull|run (--dir <mailbox>|--peer-url <url>)');
+      }
+      case 'tenant': {
+        const sub = parsed.positional[1];
+        const dir = flagStr(parsed, 'tenant-dir') ?? process.env.RMEM_TENANT_DIR ?? 'rmemory-tenants';
+        const manager = new TenantManager({ dir, embeddingProvider: () => makeSurfaceProvider(parsed.provider) });
+        try {
+          if (sub === 'create') {
+            const slug = requireArg(parsed, 2, 'tenant create <slug>');
+            const record = manager.createTenant(slug, { quotaMaxMemories: flagInt(parsed, 'quota') ?? null });
+            out(record, `tenant created: ${record.slug} (quota=${record.quotaMaxMemories ?? 'unlimited'})`);
+            return 0;
+          }
+          if (sub === 'list') {
+            const tenants = manager.listTenants();
+            out(tenants, tenants.map((t) => `${t.slug}  ${t.status}  quota=${t.quotaMaxMemories ?? '-'}`).join('\n') || '(no tenants)');
+            return 0;
+          }
+          if (sub === 'suspend' || sub === 'reactivate') {
+            const slug = requireArg(parsed, 2, `tenant ${sub} <slug>`);
+            const record = sub === 'suspend' ? manager.suspendTenant(slug) : manager.reactivateTenant(slug);
+            out(record, `tenant ${record.slug}: ${record.status}`);
+            return 0;
+          }
+          if (sub === 'delete') {
+            const slug = requireArg(parsed, 2, 'tenant delete <slug>');
+            await manager.deleteTenant(slug);
+            out({ slug, deleted: true }, `tenant deleted: ${slug}`);
+            return 0;
+          }
+          if (sub === 'stats') {
+            const slug = requireArg(parsed, 2, 'tenant stats <slug>');
+            const stats = manager.tenantStats(slug);
+            out(stats, `${stats.tenant.slug} (${stats.tenant.status}): memories=${stats.stats.memories} deprecated=${stats.stats.deprecated}`);
+            return 0;
+          }
+          if (sub === 'remember') {
+            const slug = requireArg(parsed, 2, 'tenant remember <slug> <content...>');
+            const content = parsed.positional.slice(3).join(' ');
+            if (!content.trim()) throw new Error('tenant remember requires content text');
+            const id = await manager.remember(slug, { content, tags: flagTags(parsed) });
+            out({ id, tenant: slug }, `remembered in ${slug}: ${id}`);
+            return 0;
+          }
+          throw new Error('Usage: tenant create|list|suspend|reactivate|delete|stats|remember ...');
+        } finally {
+          manager.close();
+        }
+      }
+      case 'registry': {
+        const sub = parsed.positional[1];
+        const root = flagStr(parsed, 'registry-dir') ?? process.env.RMEM_REGISTRY_DIR ?? 'rmemory-registry';
+        const registry = new SkillRegistry(root);
+        const remoteUrl = flagStr(parsed, 'remote-url') ?? process.env.RMEM_REGISTRY_URL;
+        const remote = remoteUrl
+          ? new RemoteSkillRegistry({ baseUrl: remoteUrl, token: flagStr(parsed, 'remote-token') ?? process.env.RMEM_REGISTRY_TOKEN ?? undefined })
+          : null;
+        const readPemList = async (flagName: string): Promise<string[] | undefined> => {
+          const raw = flagStr(parsed, flagName);
+          if (!raw) return undefined;
+          const paths = raw.split(',').map((p) => p.trim()).filter(Boolean);
+          return Promise.all(paths.map((p) => readFile(p, 'utf-8')));
+        };
+        const signKeyFile = flagStr(parsed, 'sign-key');
+        const signingKeyPem = signKeyFile ? await readFile(signKeyFile, 'utf-8') : undefined;
+        if (sub === 'publish') {
+          const dir = requireArg(parsed, 2, 'registry publish <dir>');
+          if (remote) {
+            const entries: Array<{ path: string; contentBase64: string }> = [];
+            for (const rel of readdirSync(dir, { recursive: true }) as string[]) {
+              const full = join(dir, rel);
+              if (statSync(full).isFile()) entries.push({ path: relative(dir, full).split('\\').join('/'), contentBase64: (await readFile(full)).toString('base64') });
+            }
+            const name = flagStr(parsed, 'name') ?? dir.split(/[\\/]+/).filter(Boolean).pop() ?? '';
+            const res = await fetch(`${remoteUrl}/registry/upload`, {
+              method: 'POST',
+              headers: {
+                'content-type': 'application/json',
+                ...(flagStr(parsed, 'remote-token') ?? process.env.RMEM_REGISTRY_TOKEN
+                  ? { authorization: `Bearer ${flagStr(parsed, 'remote-token') ?? process.env.RMEM_REGISTRY_TOKEN}` }
+                  : {}),
+              },
+              body: JSON.stringify({
+                name,
+                version: flagStr(parsed, 'version') ?? '0.1.0',
+                files: entries,
+                force: flagBool(parsed, 'force') || undefined,
+                signingKeyPem,
+              }),
+            });
+            if (!res.ok) throw new Error(`remote publish failed: HTTP ${res.status} ${await res.text()}`);
+            const manifest = (await res.json()) as { name: string; version: string; files: unknown[] };
+            out(manifest, `published remotely: ${manifest.name}@${manifest.version} (${manifest.files.length} files)`);
+            return 0;
+          }
+          const manifest = await registry.publish(dir, {
+            name: flagStr(parsed, 'name'),
+            version: flagStr(parsed, 'version'),
+            force: flagBool(parsed, 'force') || undefined,
+            signingKeyPem,
+          });
+          out(manifest, `published: ${manifest.name}@${manifest.version} (${manifest.files.length} files)`);
+          return 0;
+        }
+        if (sub === 'search') {
+          const query = parsed.positional.slice(2).join(' ');
+          const hits = remote ? await remote.search(query) : await registry.search(query);
+          out(hits, hits.map((h) => `${h.name}@${h.version}${h.yanked ? ' (yanked)' : ''}  ${h.description}`).join('\n') || '(no results)');
+          return 0;
+        }
+        if (sub === 'list') {
+          const manifests = remote ? await remote.list(parsed.positional[2]) : await registry.list(parsed.positional[2]);
+          out(manifests, manifests.map((m) => `${m.name}@${m.version}${m.yanked ? ' (yanked)' : ''}`).join('\n') || '(empty)');
+          return 0;
+        }
+        if (sub === 'install') {
+          const name = requireArg(parsed, 2, 'registry install <name> <version> <target-dir>');
+          const version = requireArg(parsed, 3, 'registry install <name> <version> <target-dir>');
+          const target = requireArg(parsed, 4, 'registry install <name> <version> <target-dir>');
+          const installOptions = {
+            allowYanked: flagBool(parsed, 'allow-yanked') || undefined,
+            requireSignature: flagBool(parsed, 'require-signature') || undefined,
+            trustedPublicKeys: await readPemList('trusted-key'),
+          };
+          const installed = remote
+            ? await remote.install(name, version, target, installOptions)
+            : await registry.install(name, version, target, installOptions);
+          out(installed, `installed ${installed.manifest.name}@${installed.manifest.version}: ${installed.installedFiles.join(', ')}`);
+          return 0;
+        }
+        if (sub === 'yank') {
+          const name = requireArg(parsed, 2, 'registry yank <name> <version>');
+          const version = requireArg(parsed, 3, 'registry yank <name> <version>');
+          const manifest = await registry.yank(name, version);
+          out(manifest, `yanked: ${manifest.name}@${manifest.version}`);
+          return 0;
+        }
+        throw new Error('Usage: registry publish|search|list|install|yank ...');
       }
       default:
         throw new Error(`Unknown command '${command}'. Run with --help for usage.`);

@@ -100,12 +100,12 @@ try {
     await mem.remember({ content: distractor });
   }
 
-  const evaluate = async (strategy) => {
+  const evaluate = async (strategy, extra = {}) => {
     let hitsAt1 = 0;
     let hitsAt5 = 0;
     for (let i = 0; i < PAIRS.length; i++) {
       const [, query] = PAIRS[i];
-      const hits = await mem.recall({ query, limit: 5, strategy });
+      const hits = await mem.recall({ query, limit: 5, strategy, ...extra });
       const rank = hits.findIndex((h) => h.memory.id === targetIds[i]);
       if (rank === 0) hitsAt1++;
       if (rank >= 0 && rank < 5) hitsAt5++;
@@ -119,12 +119,16 @@ try {
   const fusion = await evaluate('fusion');
   const hitsAt1 = fusion.hitsAt1;
   const hitsAt5 = fusion.hitsAt5;
-  for (const strategy of ['vector', 'hybrid', 'fts5']) {
+  for (const strategy of ['vector', 'auto', 'hybrid', 'fts5']) {
     const result = await evaluate(strategy);
     console.log(
       `${strategy.padEnd(7)} recall@1 ${(result.hitsAt1 / PAIRS.length * 100).toFixed(1)}%  recall@5 ${(result.hitsAt5 / PAIRS.length * 100).toFixed(1)}%`,
     );
   }
+  const mmr = await evaluate('fusion', { mmrLambda: 0.5 });
+  console.log(
+    `${'fus+mmr'.padEnd(7)} recall@1 ${(mmr.hitsAt1 / PAIRS.length * 100).toFixed(1)}%  recall@5 ${(mmr.hitsAt5 / PAIRS.length * 100).toFixed(1)}%  (mmrLambda=0.5)`,
+  );
   mem.close();
   console.log(`\nfusion  recall@1 ${(hitsAt1 / PAIRS.length * 100).toFixed(1)}%  recall@5 ${(hitsAt5 / PAIRS.length * 100).toFixed(1)}%  (n=${PAIRS.length})`);
   if (hitsAt5 < PAIRS.length * 0.75) {

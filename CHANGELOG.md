@@ -4,6 +4,30 @@ All notable changes to this project will be documented in this file. The format 
 
 ---
 
+## [Unreleased]
+
+Sync, multi-tenancy, skill registry, and a memory-handling pass. Additive only; no schema migration. Design notes: `docs/sync-multi-tenancy-registry.md`.
+
+### Added
+* **Delta sync**: `exportDelta({ sinceSeq })` / `importDelta(delta, { onConflict })` / `syncWatermark()` over the timeline change log. Idempotent application (content-hash short-circuit), soft-deletes travel as upserts, hard-deletes as markers, conflict policies `newer-wins` (default) / `incoming-wins` / `local-wins` / `error` (`SyncConflictError`). Store gains `listTimelineSince` / `maxTimelineSeq`. CLI `sync watermark|export|import`, HTTP `/sync/*`, MCP `sync_watermark|sync_export|sync_import`.
+* **Multi-tenancy**: `TenantManager` — one isolated SQLite file per tenant under a directory, a `registry.db` tenant registry (status, quotas, metadata), lazy cached engines, suspension (`TenantSuspendedError`) and quota enforcement on `manager.remember()` (`QuotaExceededError`), persisted across restarts, tenant erase including WAL/ANN sidecars. CLI `tenant ...`, HTTP `/tenants` + `/tenant/*` and MCP `tenant_*` (enabled via `RMEM_TENANT_DIR`, 503/error when unset).
+* **Skill registry**: `SkillRegistry` — directory registry with per-file SHA-256 manifests, semver ordering (numeric core, prerelease before release), hash-verified installs (nothing written on mismatch), yank semantics with `latest` skipping yanked versions. CLI `registry publish|search|list|install|yank`, HTTP `/registry/*`, MCP `registry_*` (enabled via `RMEM_REGISTRY_DIR`).
+* **Adaptive recall**: `strategy: 'auto'` runs both legs and falls back to the vector ranking when lexical and vector top hits disagree outright (paraphrase-style queries); `explain.strategy` reports the effective strategy. `parseStrategy` accepts `auto` on the surfaces.
+* **MMR diversification**: `recall({ mmrLambda })` (0 = pure relevance, 1 = maximal diversity) greeds over stored embeddings via the new pure `mmrOrder` helper; completes the in-tree `mmrSelect` call site.
+* **Jaccard rerank**: `recall({ jaccardWeight })` additive lexical-overlap boost with `explain.jaccardBoost`.
+* **Reranker hook**: `recall({ rerank })` caller-supplied post-ranking hook (foreign/duplicate ids ignored, omitted hits keep order).
+* **Memory tiers**: `Memory.tier` (`hot|warm|cold`) from the access signal via exported `memoryTier()`.
+* **Recall parity pass**: HTTP `/recall` and the MCP `recall` tool now forward `mmrLambda`/`jaccardWeight` (plus related/offset/pack/time-window/quantized fields on HTTP); `recallUnified` forwards the memory-leg options (`mmrLambda`, `jaccardWeight`, `minTrust`, `entities`, `category`, `enrich`, `excludeIds`, time windows, `strict`, salience/recency, quantized) that it previously dropped.
+* **Quality eval extended** (`scripts/quality-eval.mjs` now also measures `auto` and fusion+MMR against the real local model, n=52): vector recall@1 98.1% / @5 100%, auto 80.8% / 86.5%, fusion 26.9% / 86.5%, hybrid 19.2% / 38.5%, fts5 17.3% / 17.3%.
+* **Per-tenant HTTP tokens**: `tenantTokens` server option / `RMEM_TENANT_TOKENS=slug:token,...` env scopes a bearer token to one tenant (`GET /tenants` filtered, own-slug stats/remember only; operator and global routes 403 `tenant_token_scope`). `parseTenantTokensEnv` exported from the server module.
+* **Viewer panels**: `r-memory view` gains read-only sync (watermark + delta preview), tenants, and skill-registry panels (`/api/sync/*`, `/api/tenants`, `/api/registry`), enabled via `RMEM_TENANT_DIR` / `RMEM_REGISTRY_DIR` or `--tenant-dir` / `--registry-dir`.
+* **Sync transport + scheduler**: `SyncTransport` with `FileSyncTransport` (shared-filesystem mailbox with ack) and `HttpSyncTransport` (peer `/sync/*` routes); `syncPushOnce`/`syncPullOnce`/`syncOnce` runners over persisted watermarks (`FileSyncWatermarkStore` at `<db>.sync-state.json`, `MemorySyncWatermarkStore`); `mem.startSync()` interval loop. `r-memory-serve`/`r-memory-mcp` auto-start from `RMEM_SYNC_PEER_URL` or `RMEM_SYNC_DIR` (+ send dir/state/interval env); CLI `sync push|pull|run`; MCP `sync_status|sync_push|sync_pull`.
+* **Convergent LWW merge**: row versions now compare by a deterministic total order (effective `updatedAt`, then full-state hash) and the apply path pins the local version clock, so concurrent edits converge to the same winner on every peer in any import order (edits/soft-deletes; hard deletes remain non-convergent by design). Store `MemoryPatch` gains an internal `updatedAt` pin.
+* **Per-field CRDT merge (delta v2)**: write path stamps per-field version clocks (`metadata._syncFields`, `SYNCED_FIELDS`/`parseSyncFieldClocks` exported; legacy rows reconstruct clocks from `updated` timeline events); v2 deltas carry `fieldVersions` and merge field-by-field (concurrent edits to different fields merge; same-field ties break by value hash; soft-delete vs edit converges to edited-but-deleted). V1 deltas keep the whole-row path. Exported deltas are now version 2; import accepts 1 and 2.
+* **Registry signing + remote transport**: Ed25519 manifest signatures (`generateRegistrySigningKey`, `verifyManifestSignature`, `registryKeyId` exported; publish `--sign-key`, install `--trusted-key`/`--require-signature`); `POST /registry/upload` (base64 entries, admin token) and `GET /registry/file` (hash-verified download); `RemoteSkillRegistry` client with local-parity list/search/install; `publishEntries`/`readEntryFile` on `SkillRegistry`. CLI `--remote-url` for publish/search/list/install; MCP `registry_upload` + trusted install options.
+
+### Fixed
+* The in-progress MMR/tier/Jaccard working tree now compiles and is covered by tests (`tests/sync-tenants-registry.test.ts`, 22 tests); `mmrSelect` existed as a call site without a definition.
 ## [3.11.1] - 2026-12-12
 
 ### Fixed

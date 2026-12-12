@@ -13,8 +13,14 @@
 import { readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
-import { openSurfaceMemory } from './surfaces/provider.js';
+import { makeSurfaceProvider, openSurfaceMemory } from './surfaces/provider.js';
 import type { RMemory } from './core/engine.js';
+import type { TenantManager } from './core/tenants.js';
+import { TenantManager as TenantManagerImpl } from './core/tenants.js';
+import type { SkillRegistry } from './core/registry.js';
+import { SkillRegistry as SkillRegistryImpl } from './core/registry.js';
+import type { SyncConflictPolicy, SyncDelta } from './core/types.js';
+import { syncConfigFromEnv, type SyncTransport, type SyncWatermarkStore } from './core/sync.js';
 
 function packageVersion(): string {
   try {
@@ -40,10 +46,11 @@ const str = { type: 'string' };
 const num = { type: 'number' };
 const bool = { type: 'boolean' };
 const strArr = { type: 'array', items: { type: 'string' } };
+const obj = { type: 'object' };
 
 export const TOOLS: ToolDef[] = [
   { name: 'remember', description: 'Store a long-term memory', inputSchema: { type: 'object', properties: { content: str, tags: strArr, type: str, room: str, author: str, pinned: bool, importance: num, entities: strArr, category: str, deferEmbed: bool }, required: ['content'] } },
-  { name: 'recall', description: 'Recall memories by meaning and keyword (fusion ranking)', readOnly: true, inputSchema: { type: 'object', properties: { query: str, limit: num, strategy: str, room: str, tags: strArr, explain: bool, relatedDepth: num, minTrust: num, entities: strArr, category: str, enrich: bool }, required: ['query'] } },
+  { name: 'recall', description: 'Recall memories by meaning and keyword (fusion ranking)', readOnly: true, inputSchema: { type: 'object', properties: { query: str, limit: num, strategy: str, room: str, tags: strArr, explain: bool, relatedDepth: num, minTrust: num, entities: strArr, category: str, enrich: bool, mmrLambda: num, jaccardWeight: num, offset: num, pack: bool, budgetChars: num }, required: ['query'] } },
   { name: 'search', description: 'Keyword-only search over memory content, tags, and types', readOnly: true, inputSchema: { type: 'object', properties: { query: str, limit: num }, required: ['query'] } },
   { name: 'list', description: 'List active memories', readOnly: true, inputSchema: { type: 'object', properties: { limit: num, offset: num, room: str } } },
   { name: 'get', description: 'Fetch one memory by id', readOnly: true, inputSchema: { type: 'object', properties: { id: str }, required: ['id'] } },
@@ -89,6 +96,25 @@ export const TOOLS: ToolDef[] = [
   { name: 'capture_sessions', description: 'Capture sessions with turn counts and time bounds', readOnly: true, inputSchema: { type: 'object', properties: {} } },
   { name: 'capture_session_turns', description: 'Turns of one capture session, oldest first', readOnly: true, inputSchema: { type: 'object', properties: { id: str, limit: num }, required: ['id'] } },
   { name: 'forget_tag', description: 'Soft-delete every memory carrying a tag', inputSchema: { type: 'object', properties: { tag: str, hard: bool }, required: ['tag'] } },
+  { name: 'sync_watermark', description: 'Current sync watermark (highest timeline seq)', readOnly: true, inputSchema: { type: 'object', properties: {} } },
+  { name: 'sync_export', description: 'Export a delta since a timeline watermark for another store', readOnly: true, inputSchema: { type: 'object', properties: { sinceSeq: num, withEmbeddings: bool } } },
+  { name: 'sync_import', description: 'Apply a sync delta exported by another store (idempotent; conflict policy optional)', inputSchema: { type: 'object', properties: { delta: obj, onConflict: str, deferEmbed: bool }, required: ['delta'] } },
+  { name: 'sync_status', description: 'Configured sync transport watermarks (pushed/pulled timeline seqs)', readOnly: true, inputSchema: { type: 'object', properties: {} } },
+  { name: 'sync_push', description: 'Push changes since the persisted watermark through the configured transport', inputSchema: { type: 'object', properties: { withEmbeddings: bool } } },
+  { name: 'sync_pull', description: 'Pull and apply pending deltas through the configured transport', inputSchema: { type: 'object', properties: { onConflict: str, deferEmbed: bool } } },
+  { name: 'tenant_list', description: 'List multi-tenancy tenants (requires RMEM_TENANT_DIR / configured manager)', readOnly: true, inputSchema: { type: 'object', properties: {} } },
+  { name: 'tenant_create', description: 'Create a tenant with its own isolated database file', inputSchema: { type: 'object', properties: { slug: str, quotaMaxMemories: num }, required: ['slug'] } },
+  { name: 'tenant_stats', description: 'Tenant record plus store counters', readOnly: true, inputSchema: { type: 'object', properties: { slug: str }, required: ['slug'] } },
+  { name: 'tenant_remember', description: 'Quota-checked write into a tenant store', inputSchema: { type: 'object', properties: { slug: str, content: str, tags: strArr }, required: ['slug', 'content'] } },
+  { name: 'tenant_suspend', description: 'Suspend a tenant (engine access refused)', inputSchema: { type: 'object', properties: { slug: str }, required: ['slug'] } },
+  { name: 'tenant_reactivate', description: 'Reactivate a suspended tenant', inputSchema: { type: 'object', properties: { slug: str }, required: ['slug'] } },
+  { name: 'tenant_delete', description: 'Delete a tenant and erase its database files', inputSchema: { type: 'object', properties: { slug: str }, required: ['slug'] } },
+  { name: 'registry_search', description: 'Search the skill registry by name, description, or file path', readOnly: true, inputSchema: { type: 'object', properties: { query: str }, required: ['query'] } },
+  { name: 'registry_list', description: 'List registry manifests, optionally for one skill name', readOnly: true, inputSchema: { type: 'object', properties: { name: str } } },
+  { name: 'registry_publish', description: 'Publish a skill directory into the registry (hash-verified snapshot)', inputSchema: { type: 'object', properties: { dir: str, name: str, version: str, force: bool, signingKeyPem: str }, required: ['dir'] } },
+  { name: 'registry_upload', description: 'Publish in-memory file entries into the registry (base64 contents; optional Ed25519 signing)', inputSchema: { type: 'object', properties: { name: str, version: str, files: { type: 'array', items: { type: 'object' } }, description: str, force: bool, signingKeyPem: str }, required: ['name', 'version', 'files'] } },
+  { name: 'registry_install', description: 'Install a registry skill into a target directory (hashes verified first)', inputSchema: { type: 'object', properties: { name: str, version: str, targetDir: str, allowYanked: bool, trustedPublicKeys: strArr, requireSignature: bool }, required: ['name', 'targetDir'] } },
+  { name: 'registry_yank', description: 'Yank a registry version (installs refused unless allowYanked)', inputSchema: { type: 'object', properties: { name: str, version: str }, required: ['name', 'version'] } },
 ];
 
 const READONLY_TOOLS = new Set(TOOLS.filter((t) => t.readOnly).map((t) => t.name));
@@ -96,6 +122,12 @@ const READONLY_TOOLS = new Set(TOOLS.filter((t) => t.readOnly).map((t) => t.name
 export interface McpOptions {
   fence?: boolean;
   readOnly?: boolean;
+  /** Multi-tenancy manager for tenant_* tools; unset tools error clearly. */
+  tenants?: TenantManager | null;
+  /** Skill registry for registry_* tools; unset tools error clearly. */
+  registry?: SkillRegistry | null;
+  /** Delta-sync transport for sync_push/sync_pull/sync_status; unset tools error clearly. */
+  sync?: { transport: SyncTransport; watermarkStore: SyncWatermarkStore } | null;
 }
 
 function fenceText(text: string): string {
@@ -135,6 +167,11 @@ function optNumber(args: Record<string, unknown>, key: string): number | undefin
 function optBool(args: Record<string, unknown>, key: string): boolean | undefined {
   const value = args[key];
   return typeof value === 'boolean' ? value : undefined;
+}
+
+function optObject(args: Record<string, unknown>, key: string): Record<string, unknown> | undefined {
+  const value = args[key];
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 }
 
 function optTags(args: Record<string, unknown>, key = 'tags'): string[] | undefined {
@@ -181,6 +218,11 @@ async function callTool(mem: RMemory, name: string, args: Record<string, unknown
         entities: optTags(args, 'entities'),
         category: optString(args, 'category'),
         enrich: optBool(args, 'enrich'),
+        mmrLambda: optNumber(args, 'mmrLambda'),
+        jaccardWeight: optNumber(args, 'jaccardWeight'),
+        offset: optNumber(args, 'offset'),
+        pack: optBool(args, 'pack'),
+        budgetChars: optNumber(args, 'budgetChars'),
       });
       void fence;
       return hits;
@@ -336,6 +378,94 @@ async function callTool(mem: RMemory, name: string, args: Record<string, unknown
       return mem.captureSessionTurns(reqString(args, 'id'), optNumber(args, 'limit') ?? 200);
     case 'forget_tag':
       return mem.forgetByTag(reqString(args, 'tag'), { hard: optBool(args, 'hard') });
+    case 'sync_watermark':
+      return { watermark: mem.syncWatermark() };
+    case 'sync_export':
+      return mem.exportDelta({ sinceSeq: optNumber(args, 'sinceSeq') ?? 0, withEmbeddings: optBool(args, 'withEmbeddings') });
+    case 'sync_import': {
+      const delta = optObject(args, 'delta');
+      if (!delta) throw new Error('Missing required object argument: delta');
+      return mem.importDelta(delta as unknown as SyncDelta, {
+        onConflict: optString(args, 'onConflict') as SyncConflictPolicy | undefined,
+        deferEmbed: optBool(args, 'deferEmbed'),
+      });
+    }
+    case 'sync_status':
+    case 'sync_push':
+    case 'sync_pull': {
+      const sync = options.sync ?? null;
+      if (!sync) throw new Error('Sync transport is not configured on this server (set RMEM_SYNC_DIR or RMEM_SYNC_PEER_URL)');
+      if (name === 'sync_status') return sync.watermarkStore.load();
+      if (name === 'sync_push') {
+        return mem.syncPushOnce(sync.transport, sync.watermarkStore, { withEmbeddings: optBool(args, 'withEmbeddings') });
+      }
+      return mem.syncPullOnce(sync.transport, sync.watermarkStore, {
+        onConflict: optString(args, 'onConflict') as SyncConflictPolicy | undefined,
+        deferEmbed: optBool(args, 'deferEmbed'),
+      });
+    }
+    case 'tenant_list':
+    case 'tenant_create':
+    case 'tenant_stats':
+    case 'tenant_remember':
+    case 'tenant_suspend':
+    case 'tenant_reactivate':
+    case 'tenant_delete': {
+      const tenants = options.tenants ?? null;
+      if (!tenants) throw new Error('Tenancy is not configured on this server (set RMEM_TENANT_DIR)');
+      if (name === 'tenant_list') return tenants.listTenants();
+      const slug = reqString(args, 'slug');
+      if (name === 'tenant_create') return tenants.createTenant(slug, { quotaMaxMemories: optNumber(args, 'quotaMaxMemories') ?? null });
+      if (name === 'tenant_stats') return tenants.tenantStats(slug);
+      if (name === 'tenant_remember') return { id: await tenants.remember(slug, { content: reqString(args, 'content'), tags: optTags(args) }), tenant: slug };
+      if (name === 'tenant_suspend') return tenants.suspendTenant(slug);
+      if (name === 'tenant_reactivate') return tenants.reactivateTenant(slug);
+      await tenants.deleteTenant(slug);
+      return { slug, deleted: true };
+    }
+    case 'registry_search':
+    case 'registry_list':
+    case 'registry_publish':
+    case 'registry_upload':
+    case 'registry_install':
+    case 'registry_yank': {
+      const registry = options.registry ?? null;
+      if (!registry) throw new Error('Skill registry is not configured on this server (set RMEM_REGISTRY_DIR)');
+      if (name === 'registry_search') return registry.search(reqString(args, 'query'));
+      if (name === 'registry_list') return registry.list(optString(args, 'name'));
+      if (name === 'registry_publish') {
+        return registry.publish(reqString(args, 'dir'), {
+          name: optString(args, 'name'),
+          version: optString(args, 'version'),
+          force: optBool(args, 'force'),
+          signingKeyPem: optString(args, 'signingKeyPem'),
+        });
+      }
+      if (name === 'registry_upload') {
+        const rawFiles = args.files;
+        if (!Array.isArray(rawFiles)) throw new Error('Missing required array argument: files');
+        const entries = rawFiles.map((entry, i) => {
+          const record = entry && typeof entry === 'object' ? (entry as Record<string, unknown>) : {};
+          if (typeof record.path !== 'string' || typeof record.contentBase64 !== 'string') {
+            throw new Error(`files[${i}] requires path and contentBase64 strings`);
+          }
+          return { path: record.path, buffer: Buffer.from(record.contentBase64, 'base64') };
+        });
+        return registry.publishEntries(reqString(args, 'name'), reqString(args, 'version'), entries, {
+          description: optString(args, 'description'),
+          force: optBool(args, 'force'),
+          signingKeyPem: optString(args, 'signingKeyPem'),
+        });
+      }
+      if (name === 'registry_install') {
+        return registry.install(reqString(args, 'name'), optString(args, 'version') ?? 'latest', reqString(args, 'targetDir'), {
+          allowYanked: optBool(args, 'allowYanked'),
+          requireSignature: optBool(args, 'requireSignature'),
+          trustedPublicKeys: optTags(args, 'trustedPublicKeys'),
+        });
+      }
+      return registry.yank(reqString(args, 'name'), reqString(args, 'version'));
+    }
     default:
       throw new Error(`Unknown tool: ${name}`);
   }
@@ -425,14 +555,33 @@ const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileUR
 if (isMain) {
   const flags = parseSurfaceFlags(process.argv.slice(2));
   const mem = openSurfaceMemory(flags);
+  const tenants = process.env.RMEM_TENANT_DIR
+    ? new TenantManagerImpl({ dir: process.env.RMEM_TENANT_DIR, embeddingProvider: () => makeSurfaceProvider(flags.provider) })
+    : null;
+  const registry = process.env.RMEM_REGISTRY_DIR ? new SkillRegistryImpl(process.env.RMEM_REGISTRY_DIR) : null;
+  const syncConfig = syncConfigFromEnv(process.env, flags.db ?? process.env.RMEM_DB ?? 'r-memory.db');
   const options: McpOptions = {
     fence: process.env.RMEM_MCP_FENCE !== '0',
     readOnly: process.env.RMEM_MCP_READONLY === '1',
+    tenants,
+    registry,
+    sync: syncConfig ? { transport: syncConfig.transport, watermarkStore: syncConfig.watermarkStore } : null,
   };
+  const stopSync = syncConfig
+    ? mem.startSync(syncConfig.transport, {
+        intervalMs: syncConfig.intervalMs,
+        watermarkStore: syncConfig.watermarkStore,
+        runImmediately: true,
+      })
+    : null;
   runMcpStdio(mem, options)
     .catch((error: unknown) => {
       console.error(`r-memory-mcp: ${error instanceof Error ? error.message : String(error)}`);
       process.exitCode = 1;
     })
-    .finally(() => mem.close());
+    .finally(() => {
+      stopSync?.();
+      tenants?.close();
+      mem.close();
+    });
 }

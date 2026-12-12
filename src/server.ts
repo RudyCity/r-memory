@@ -17,11 +17,14 @@
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { pathToFileURL } from 'node:url';
-import { openSurfaceMemory } from './surfaces/provider.js';
+import { makeSurfaceProvider, openSurfaceMemory } from './surfaces/provider.js';
 import { loadSurfaceConfig } from './surfaces/config-file.js';
 import { handleJsonRpc } from './mcp.js';
+import { TenantManager } from './core/tenants.js';
+import { SkillRegistry } from './core/registry.js';
+import { syncConfigFromEnv, type SyncTransport, type SyncWatermarkStore } from './core/sync.js';
 import type { RMemory } from './core/engine.js';
-import type { MemoryType, RecallStrategy } from './core/types.js';
+import type { MemoryType, RecallStrategy, SyncConflictPolicy, SyncDelta } from './core/types.js';
 import { errorCodeOf } from './errors.js';
 
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
@@ -100,6 +103,23 @@ export const ROUTES: string[] = [
   'GET /skills/ledger',
   'GET /capture/sessions',
   'GET /capture/session',
+  'GET /sync/watermark',
+  'POST /sync/export',
+  'POST /sync/import',
+  'GET /tenants',
+  'POST /tenants',
+  'GET /tenant/stats',
+  'POST /tenant/suspend',
+  'POST /tenant/reactivate',
+  'POST /tenant/delete',
+  'POST /tenant/remember',
+  'GET /registry/search',
+  'GET /registry/list',
+  'GET /registry/file',
+  'POST /registry/publish',
+  'POST /registry/upload',
+  'POST /registry/install',
+  'POST /registry/yank',
 ];
 
 /** Routes a read-only token may not call. */
@@ -117,6 +137,16 @@ const WRITE_ROUTES = new Set([
   'POST /room/rename',
   'POST /embed-pending',
   'POST /import-dir',
+  'POST /sync/import',
+  'POST /tenants',
+  'POST /tenant/suspend',
+  'POST /tenant/reactivate',
+  'POST /tenant/delete',
+  'POST /tenant/remember',
+  'POST /registry/publish',
+  'POST /registry/upload',
+  'POST /registry/install',
+  'POST /registry/yank',
 ]);
 
 function isLoopbackHost(bindHost: string): boolean {
@@ -172,6 +202,12 @@ function sendError(res: ServerResponse, error: unknown): void {
     sendJson(res, 400, { error: 'secret_detected', message });
   } else if (code === 'REJECTED_VALUE') {
     sendJson(res, 409, { error: 'rejected_value', message });
+  } else if (code === 'CONFLICT') {
+    sendJson(res, 409, { error: 'conflict', message });
+  } else if (code === 'QUOTA_EXCEEDED') {
+    sendJson(res, 409, { error: 'quota_exceeded', message });
+  } else if (code === 'TENANT_SUSPENDED') {
+    sendJson(res, 403, { error: 'tenant_suspended', message });
   } else if (code === 'READ_ONLY') {
     sendJson(res, 403, { error: message });
   } else {
@@ -193,6 +229,50 @@ export interface MemoryServerOptions {
    * When omitted, `RMEM_SCHEDULER=1` enables the defaults.
    */
   scheduler?: SchedulerOptions | boolean;
+  /** Multi-tenancy manager; tenant routes answer 503 when unset. */
+  tenants?: TenantManager | null;
+  /**
+   * Per-tenant bearer tokens as slug -> token. A tenant token may only
+   * call `GET /tenants` (filtered to its own record), `GET
+   * /tenant/stats` for its own slug, and `POST /tenant/remember` for its
+   * own slug; operator routes (suspend/delete/create) and all global
+   * routes answer 403. Env form: `RMEM_TENANT_TOKENS=acme:tok,beta:tok2`.
+   */
+  tenantTokens?: Record<string, string> | null;
+  /** Skill registry; registry routes answer 503 when unset. */
+  registry?: SkillRegistry | null;
+  /**
+   * Background delta-sync loop against a transport (file mailbox or a
+   * peer HTTP server). Starts immediately, stops on server close.
+   */
+  sync?: {
+    transport: SyncTransport;
+    watermarkStore: SyncWatermarkStore;
+    intervalMs?: number;
+    onError?: (error: unknown) => void;
+  } | null;
+}
+
+/** Routes a tenant-scoped token may call (slug checks happen in-handler). */
+const TENANT_TOKEN_ROUTES = new Set(['GET /tenants', 'GET /tenant/stats', 'POST /tenant/remember']);
+
+/** Parses `slug:token,slug2:token2` (the `RMEM_TENANT_TOKENS` env form). */
+export function parseTenantTokensEnv(value: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  const seenTokens = new Set<string>();
+  for (const entry of value.split(',')) {
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    const sep = trimmed.indexOf(':');
+    const slug = sep > 0 ? trimmed.slice(0, sep).trim() : '';
+    const token = sep > 0 ? trimmed.slice(sep + 1).trim() : '';
+    if (!slug || !token) throw new TypeError(`Invalid RMEM_TENANT_TOKENS entry '${trimmed}': expected slug:token`);
+    if (seenTokens.has(token)) throw new TypeError(`Duplicate token in RMEM_TENANT_TOKENS for slug '${slug}'`);
+    if (Object.hasOwn(out, slug)) throw new TypeError(`Duplicate slug in RMEM_TENANT_TOKENS: '${slug}'`);
+    seenTokens.add(token);
+    out[slug] = token;
+  }
+  return out;
 }
 
 export interface SchedulerOptions {
@@ -256,6 +336,11 @@ export function createMemoryServer(mem: RMemory, options: MemoryServerOptions = 
   const authToken = options.authToken ?? process.env.RMEM_AUTH_TOKEN ?? null;
   const readOnlyToken = options.readOnlyToken ?? process.env.RMEM_READONLY_TOKEN ?? null;
   const bindHost = options.bindHost ?? process.env.RMEM_HOST ?? '127.0.0.1';
+  const tenants = options.tenants ?? null;
+  const registry = options.registry ?? null;
+  const tenantSlugByToken = new Map<string, string>(
+    Object.entries(options.tenantTokens ?? {}).map(([slug, token]) => [token, slug]),
+  );
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     try {
       const url = new URL(req.url ?? '/', 'http://localhost');
@@ -274,13 +359,18 @@ export function createMemoryServer(mem: RMemory, options: MemoryServerOptions = 
         sendJson(res, 200, { ok: true, version: 'ready' });
         return;
       }
-      let role: 'admin' | 'readonly' = 'admin';
-      if (authToken || readOnlyToken) {
+      let role: 'admin' | 'readonly' | 'tenant' = 'admin';
+      let tokenTenantSlug: string | null = null;
+      if (authToken || readOnlyToken || tenantSlugByToken.size > 0) {
         const header = req.headers.authorization ?? '';
+        const bearer = header.startsWith('Bearer ') ? header.slice('Bearer '.length) : '';
         if (authToken && header === `Bearer ${authToken}`) {
           role = 'admin';
         } else if (readOnlyToken && header === `Bearer ${readOnlyToken}`) {
           role = 'readonly';
+        } else if (bearer && tenantSlugByToken.has(bearer)) {
+          role = 'tenant';
+          tokenTenantSlug = tenantSlugByToken.get(bearer) as string;
         } else {
           sendJson(res, 401, { error: 'unauthorized' });
           return;
@@ -288,6 +378,10 @@ export function createMemoryServer(mem: RMemory, options: MemoryServerOptions = 
       }
       if (role === 'readonly' && WRITE_ROUTES.has(`${method} ${path}`)) {
         sendJson(res, 403, { error: 'read_only_token' });
+        return;
+      }
+      if (role === 'tenant' && !TENANT_TOKEN_ROUTES.has(`${method} ${path}`)) {
+        sendJson(res, 403, { error: 'tenant_token_scope' });
         return;
       }
 
@@ -334,6 +428,25 @@ export function createMemoryServer(mem: RMemory, options: MemoryServerOptions = 
           entities: Array.isArray(body.entities) ? (body.entities.filter((v): v is string => typeof v === 'string')) : undefined,
           category: strField(body, 'category'),
           enrich: boolField(body, 'enrich'),
+          mmrLambda: numField(body, 'mmrLambda'),
+          jaccardWeight: numField(body, 'jaccardWeight'),
+          relatedDepth: numField(body, 'relatedDepth'),
+          relatedRelation: strField(body, 'relatedRelation') as never,
+          offset: numField(body, 'offset'),
+          pack: boolField(body, 'pack'),
+          budgetChars: numField(body, 'budgetChars'),
+          deadlineMs: numField(body, 'deadlineMs'),
+          at: numField(body, 'at'),
+          after: numField(body, 'after'),
+          before: numField(body, 'before'),
+          excludeIds: Array.isArray(body.excludeIds) ? (body.excludeIds.filter((v): v is string => typeof v === 'string')) : undefined,
+          strictMinScore: numField(body, 'strictMinScore'),
+          quantized: boolField(body, 'quantized'),
+          quantizedCandidates: numField(body, 'quantizedCandidates'),
+          decayFactor: numField(body, 'decayFactor'),
+          salience: typeof body.salience === 'number' || typeof body.salience === 'boolean' ? (body.salience as boolean | number) : undefined,
+          recency: typeof body.recency === 'number' || typeof body.recency === 'boolean' ? (body.recency as boolean | number) : undefined,
+          filter: body.filter && typeof body.filter === 'object' && !Array.isArray(body.filter) ? (body.filter as Record<string, unknown>) : undefined,
         });
         sendJson(res, 200, { results: hits });
         return;
@@ -632,6 +745,160 @@ export function createMemoryServer(mem: RMemory, options: MemoryServerOptions = 
         sendJson(res, 200, result);
         return;
       }
+      if (method === 'GET' && path === '/sync/watermark') {
+        sendJson(res, 200, { watermark: mem.syncWatermark() });
+        return;
+      }
+      if (method === 'POST' && path === '/sync/export') {
+        const body = await readJsonBody(req);
+        assertAllowedKeys(body, ['sinceSeq', 'withEmbeddings'], 'POST /sync/export');
+        sendJson(res, 200, mem.exportDelta({
+          sinceSeq: numField(body, 'sinceSeq') ?? 0,
+          withEmbeddings: boolField(body, 'withEmbeddings'),
+        }));
+        return;
+      }
+      if (method === 'POST' && path === '/sync/import') {
+        const body = await readJsonBody(req);
+        assertAllowedKeys(body, ['delta', 'onConflict', 'deferEmbed'], 'POST /sync/import');
+        const delta = body.delta as SyncDelta | undefined;
+        if (!delta || typeof delta !== 'object') throw new TypeError('POST /sync/import requires a delta object');
+        sendJson(res, 200, await mem.importDelta(delta, {
+          onConflict: strField(body, 'onConflict') as SyncConflictPolicy | undefined,
+          deferEmbed: boolField(body, 'deferEmbed'),
+        }));
+        return;
+      }
+      if (path === '/tenants' || path.startsWith('/tenant/')) {
+        if (!tenants) {
+          sendJson(res, 503, { error: 'tenants_not_configured' });
+          return;
+        }
+        if (method === 'GET' && path === '/tenants') {
+          const all = tenants.listTenants();
+          sendJson(res, 200, tokenTenantSlug ? all.filter((t) => t.slug === tokenTenantSlug) : all);
+          return;
+        }
+        if (method === 'POST' && path === '/tenants') {
+          const body = await readJsonBody(req);
+          assertAllowedKeys(body, ['slug', 'quotaMaxMemories', 'metadata'], 'POST /tenants');
+          const metadata = body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)
+            ? (body.metadata as Record<string, unknown>)
+            : undefined;
+          sendJson(res, 201, tenants.createTenant(strField(body, 'slug') ?? '', {
+            quotaMaxMemories: numField(body, 'quotaMaxMemories') ?? null,
+            metadata,
+          }));
+          return;
+        }
+        if (method === 'GET' && path === '/tenant/stats') {
+          const slug = url.searchParams.get('slug') ?? '';
+          if (tokenTenantSlug && slug !== tokenTenantSlug) {
+            sendJson(res, 403, { error: 'tenant_token_scope' });
+            return;
+          }
+          sendJson(res, 200, tenants.tenantStats(slug));
+          return;
+        }
+        if (method === 'POST' && path === '/tenant/remember') {
+          const body = await readJsonBody(req);
+          assertAllowedKeys(body, ['slug', 'content', 'tags'], 'POST /tenant/remember');
+          const tenantSlug = strField(body, 'slug') ?? '';
+          if (tokenTenantSlug && tenantSlug !== tokenTenantSlug) {
+            sendJson(res, 403, { error: 'tenant_token_scope' });
+            return;
+          }
+          const id = await tenants.remember(tenantSlug, { content: strField(body, 'content') ?? '', tags: tagsField(body) });
+          sendJson(res, 201, { id, tenant: tenantSlug });
+          return;
+        }
+        if (method === 'POST' && (path === '/tenant/suspend' || path === '/tenant/reactivate' || path === '/tenant/delete')) {
+          const body = await readJsonBody(req);
+          assertAllowedKeys(body, ['slug'], `POST ${path}`);
+          const tenantSlug = strField(body, 'slug') ?? '';
+          if (path === '/tenant/suspend') {
+            sendJson(res, 200, tenants.suspendTenant(tenantSlug));
+          } else if (path === '/tenant/reactivate') {
+            sendJson(res, 200, tenants.reactivateTenant(tenantSlug));
+          } else {
+            await tenants.deleteTenant(tenantSlug);
+            sendJson(res, 200, { slug: tenantSlug, deleted: true });
+          }
+          return;
+        }
+      }
+      if (path.startsWith('/registry')) {
+        if (!registry) {
+          sendJson(res, 503, { error: 'registry_not_configured' });
+          return;
+        }
+        if (method === 'GET' && path === '/registry/search') {
+          sendJson(res, 200, await registry.search(url.searchParams.get('q') ?? ''));
+          return;
+        }
+        if (method === 'GET' && path === '/registry/list') {
+          const name = url.searchParams.get('name');
+          sendJson(res, 200, await registry.list(name ?? undefined));
+          return;
+        }
+        if (method === 'GET' && path === '/registry/file') {
+          const file = await registry.readEntryFile(
+            url.searchParams.get('name') ?? '',
+            url.searchParams.get('version') ?? '',
+            url.searchParams.get('path') ?? '',
+          );
+          sendJson(res, 200, { sha256: file.sha256, contentBase64: file.content.toString('base64') });
+          return;
+        }
+        if (method === 'POST' && path === '/registry/upload') {
+          const body = await readJsonBody(req);
+          assertAllowedKeys(body, ['name', 'version', 'files', 'description', 'force', 'signingKeyPem'], 'POST /registry/upload');
+          const rawFiles = body.files;
+          if (!Array.isArray(rawFiles)) throw new TypeError('POST /registry/upload requires a files array');
+          const entries = rawFiles.map((entry, i) => {
+            const record = entry && typeof entry === 'object' ? (entry as Record<string, unknown>) : {};
+            const filePath = typeof record.path === 'string' ? record.path : '';
+            const contentBase64 = typeof record.contentBase64 === 'string' ? record.contentBase64 : '';
+            if (!filePath || !contentBase64) throw new TypeError(`POST /registry/upload files[${i}] requires path and contentBase64`);
+            return { path: filePath, buffer: Buffer.from(contentBase64, 'base64') };
+          });
+          sendJson(res, 201, await registry.publishEntries(strField(body, 'name') ?? '', strField(body, 'version') ?? '0.1.0', entries, {
+            description: strField(body, 'description'),
+            force: boolField(body, 'force'),
+            signingKeyPem: strField(body, 'signingKeyPem'),
+          }));
+          return;
+        }
+        if (method === 'POST' && path === '/registry/publish') {
+          const body = await readJsonBody(req);
+          assertAllowedKeys(body, ['dir', 'name', 'version', 'force', 'signingKeyPem'], 'POST /registry/publish');
+          sendJson(res, 201, await registry.publish(strField(body, 'dir') ?? '', {
+            name: strField(body, 'name'),
+            version: strField(body, 'version'),
+            force: boolField(body, 'force'),
+            signingKeyPem: strField(body, 'signingKeyPem'),
+          }));
+          return;
+        }
+        if (method === 'POST' && path === '/registry/install') {
+          const body = await readJsonBody(req);
+          assertAllowedKeys(body, ['name', 'version', 'targetDir', 'allowYanked', 'trustedPublicKeys', 'requireSignature'], 'POST /registry/install');
+          sendJson(res, 200, await registry.install(strField(body, 'name') ?? '', strField(body, 'version') ?? 'latest', strField(body, 'targetDir') ?? '', {
+            allowYanked: boolField(body, 'allowYanked'),
+            requireSignature: boolField(body, 'requireSignature'),
+            trustedPublicKeys: Array.isArray(body.trustedPublicKeys)
+              ? (body.trustedPublicKeys.filter((v): v is string => typeof v === 'string'))
+              : undefined,
+          }));
+          return;
+        }
+        if (method === 'POST' && path === '/registry/yank') {
+          const body = await readJsonBody(req);
+          assertAllowedKeys(body, ['name', 'version'], 'POST /registry/yank');
+          sendJson(res, 200, await registry.yank(strField(body, 'name') ?? '', strField(body, 'version') ?? ''));
+          return;
+        }
+      }
       sendJson(res, 404, { error: `Route not found: ${method} ${path}` });
     } catch (error) {
       sendError(res, error);
@@ -641,6 +908,15 @@ export function createMemoryServer(mem: RMemory, options: MemoryServerOptions = 
   if (schedulerOpts) {
     const stop = startScheduler(mem, schedulerOpts);
     server.on('close', stop);
+  }
+  if (options.sync) {
+    const stopSync = mem.startSync(options.sync.transport, {
+      intervalMs: options.sync.intervalMs ?? 60_000,
+      watermarkStore: options.sync.watermarkStore,
+      onError: options.sync.onError,
+      runImmediately: true,
+    });
+    server.on('close', stopSync);
   }
   return server;
 }
@@ -665,15 +941,28 @@ const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileUR
 if (isMain) {
   const flags = parseServerFlags(process.argv.slice(2));
   const mem = openSurfaceMemory(flags);
+  const tenants = process.env.RMEM_TENANT_DIR
+    ? new TenantManager({ dir: process.env.RMEM_TENANT_DIR, embeddingProvider: () => makeSurfaceProvider(flags.provider) })
+    : null;
+  const registry = process.env.RMEM_REGISTRY_DIR ? new SkillRegistry(process.env.RMEM_REGISTRY_DIR) : null;
+  const tenantTokens = process.env.RMEM_TENANT_TOKENS ? parseTenantTokensEnv(process.env.RMEM_TENANT_TOKENS) : null;
+  const syncConfig = syncConfigFromEnv(process.env, flags.db ?? process.env.RMEM_DB ?? 'r-memory.db');
   const server = createMemoryServer(mem, {
     readOnlyToken: process.env.RMEM_READONLY_TOKEN ?? null,
     bindHost: flags.host,
+    tenants,
+    registry,
+    tenantTokens,
+    sync: syncConfig
+      ? { transport: syncConfig.transport, watermarkStore: syncConfig.watermarkStore, intervalMs: syncConfig.intervalMs }
+      : null,
   });
   server.listen(flags.port, flags.host, () => {
     console.log(`r-memory-serve listening on http://${flags.host}:${flags.port}`);
   });
   const shutdown = (): void => {
     server.close(() => {
+      tenants?.close();
       mem.close();
       process.exit(0);
     });

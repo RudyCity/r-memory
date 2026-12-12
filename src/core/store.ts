@@ -150,6 +150,8 @@ export interface MemoryPatch {
   category?: string | null;
   trustScore?: number;
   sourceHash?: string | null;
+  /** Explicit `updated_at` (sync version-clock pinning); defaults to now. Internal paths only. */
+  updatedAt?: number;
 }
 
 /** Decoded keyset cursor payload: sort-key values of the last row of a page. */
@@ -1173,6 +1175,16 @@ export class SQLiteStore {
 
   listAllTimeline(limit: number): TimelineEvent[] {
     return this.audit.listAllTimeline(limit);
+  }
+
+  /** Timeline events after a sync watermark, oldest first (see AuditStore). */
+  listTimelineSince(sinceSeq: number, limit: number): TimelineEvent[] {
+    return this.audit.listTimelineSince(sinceSeq, limit);
+  }
+
+  /** Highest timeline sequence assigned so far (sync watermark). */
+  maxTimelineSeq(): number {
+    return this.audit.maxTimelineSeq();
   }
 
   insertTimelineRow(memoryId: string, type: string, metadata: Record<string, unknown>, createdAt: number, chainHash: string | null = null): void {

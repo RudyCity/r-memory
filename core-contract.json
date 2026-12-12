@@ -12,10 +12,16 @@
     "GET /memory",
     "GET /neighbors",
     "GET /provenance",
+    "GET /registry/file",
+    "GET /registry/list",
+    "GET /registry/search",
     "GET /routes",
     "GET /skills/ledger",
     "GET /stats",
+    "GET /sync/watermark",
     "GET /tags",
+    "GET /tenant/stats",
+    "GET /tenants",
     "GET /timeline",
     "POST /capture",
     "POST /doc/duplicates",
@@ -33,6 +39,10 @@
     "POST /orphans",
     "POST /prune",
     "POST /recall",
+    "POST /registry/install",
+    "POST /registry/publish",
+    "POST /registry/upload",
+    "POST /registry/yank",
     "POST /remember",
     "POST /repair",
     "POST /room/rename",
@@ -40,6 +50,13 @@
     "POST /search",
     "POST /skills/lint",
     "POST /skills/similar",
+    "POST /sync/export",
+    "POST /sync/import",
+    "POST /tenant/delete",
+    "POST /tenant/reactivate",
+    "POST /tenant/remember",
+    "POST /tenant/suspend",
+    "POST /tenants",
     "POST /verify",
     "PUT /memory"
   ],
@@ -482,10 +499,167 @@
           },
           "enrich": {
             "type": "boolean"
+          },
+          "mmrLambda": {
+            "type": "number"
+          },
+          "jaccardWeight": {
+            "type": "number"
+          },
+          "offset": {
+            "type": "number"
+          },
+          "pack": {
+            "type": "boolean"
+          },
+          "budgetChars": {
+            "type": "number"
           }
         },
         "required": [
           "query"
+        ]
+      }
+    },
+    {
+      "name": "registry_install",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "targetDir": {
+            "type": "string"
+          },
+          "allowYanked": {
+            "type": "boolean"
+          },
+          "trustedPublicKeys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "requireSignature": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "targetDir"
+        ]
+      }
+    },
+    {
+      "name": "registry_list",
+      "readOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "name": "registry_publish",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "dir": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "force": {
+            "type": "boolean"
+          },
+          "signingKeyPem": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "dir"
+        ]
+      }
+    },
+    {
+      "name": "registry_search",
+      "readOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ]
+      }
+    },
+    {
+      "name": "registry_upload",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "description": {
+            "type": "string"
+          },
+          "force": {
+            "type": "boolean"
+          },
+          "signingKeyPem": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "version",
+          "files"
+        ]
+      }
+    },
+    {
+      "name": "registry_yank",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "version"
         ]
       }
     },
@@ -769,11 +943,201 @@
       }
     },
     {
+      "name": "sync_export",
+      "readOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sinceSeq": {
+            "type": "number"
+          },
+          "withEmbeddings": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    {
+      "name": "sync_import",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "delta": {
+            "type": "object"
+          },
+          "onConflict": {
+            "type": "string"
+          },
+          "deferEmbed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "delta"
+        ]
+      }
+    },
+    {
+      "name": "sync_pull",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "onConflict": {
+            "type": "string"
+          },
+          "deferEmbed": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    {
+      "name": "sync_push",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "withEmbeddings": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    {
+      "name": "sync_status",
+      "readOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "name": "sync_watermark",
+      "readOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
       "name": "tags_list",
       "readOnly": true,
       "inputSchema": {
         "type": "object",
         "properties": {}
+      }
+    },
+    {
+      "name": "tenant_create",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "slug": {
+            "type": "string"
+          },
+          "quotaMaxMemories": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "slug"
+        ]
+      }
+    },
+    {
+      "name": "tenant_delete",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "slug": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "slug"
+        ]
+      }
+    },
+    {
+      "name": "tenant_list",
+      "readOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "name": "tenant_reactivate",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "slug": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "slug"
+        ]
+      }
+    },
+    {
+      "name": "tenant_remember",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "slug": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "slug",
+          "content"
+        ]
+      }
+    },
+    {
+      "name": "tenant_stats",
+      "readOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "slug": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "slug"
+        ]
+      }
+    },
+    {
+      "name": "tenant_suspend",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "slug": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "slug"
+        ]
       }
     },
     {

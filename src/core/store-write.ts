@@ -158,7 +158,7 @@ insertMemory(row: MemoryInsert): void {
     if (!existing) return false;
 
     const sets: string[] = ['updated_at = ?'];
-    const params: SqlParam[] = [Date.now()];
+    const params: SqlParam[] = [patch.updatedAt !== undefined && Number.isFinite(patch.updatedAt) && patch.updatedAt >= 0 ? Math.trunc(patch.updatedAt) : Date.now()];
     if (patch.content !== undefined) {
       sets.push('content = ?');
       params.push(patch.content);

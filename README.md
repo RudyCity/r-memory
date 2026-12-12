@@ -334,6 +334,33 @@ const bundle = memory.exportAll();             // memories + rooms + edges + doc
 await other.importAll(bundle);                 // vectors are rebuilt on import
 ```
 
+## Sync, multi-tenancy & skill registry
+
+Delta replication between stores (timeline-watermark based, idempotent,
+per-field convergent merge for concurrent writers, file/HTTP
+transports and a built-in scheduler), physical per-tenant isolation
+(one SQLite file per tenant, registry with quotas/suspension and
+per-tenant HTTP bearer tokens), and a
+hash-verified, optionally Ed25519-signed directory registry with
+remote upload/download for publishing/installing skills —
+plus recall upgrades (`strategy: 'auto'`, `mmrLambda` diversification,
+`jaccardWeight`, and a caller `rerank` hook). Full semantics, limits,
+and the CLI/HTTP/MCP matrix: `docs/sync-multi-tenancy-registry.md`.
+
+```ts
+const watermark = memory.syncWatermark();
+const delta = memory.exportDelta({ sinceSeq: watermark });
+const result = await peer.importDelta(delta, { onConflict: 'newer-wins' });
+
+const tenants = new TenantManager({ dir: './tenants', embeddingProvider });
+tenants.createTenant('acme', { quotaMaxMemories: 10_000 });
+await tenants.remember('acme', { content: '...' });
+
+const registry = new SkillRegistry('./skill-registry');
+await registry.publish('./skills/harbor-deploy', { version: '1.2.0' });
+await registry.install('harbor-deploy', 'latest', './installed/harbor-deploy');
+```
+
 ## Semantic cache
 
 Query→response pairs cached by query-embedding similarity with per-entry
@@ -464,8 +491,10 @@ exact search.
   scored recall@1 97.5% vs `fusion` 32.5% (both 90–100% @5). `fusion`
   remains the default because it wins on mixed keyword+semantic corpora
   (LongMemEval-style), but for paraphrase-only workloads consider
-  `strategy: 'vector'` for sharper top-1 ranking. See
-  `scripts/quality-eval.mjs`.
+  `strategy: 'vector'` for sharper top-1 ranking. `strategy: 'auto'`
+  picks per query (vector when the lexical and vector top hits disagree
+  outright, else fusion); see `docs/sync-multi-tenancy-registry.md`.
+  See also `scripts/quality-eval.mjs`.
 - A string recall query is always a *text* query; image queries must pass
   `Buffer`/`Uint8Array` data.
 - `count()` counts active (non-deprecated) memories; use `stats()` for the

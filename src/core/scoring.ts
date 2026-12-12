@@ -58,6 +58,37 @@ export function accessSignal(accessCount: number, recallCount: number): number {
   return accessCount + RECALL_ACCESS_WEIGHT * recallCount;
 }
 
+/** Fields that carry per-field sync version clocks (`metadata._syncFields`). */
+export const SYNCED_FIELDS = [
+  'content',
+  'tags',
+  'metadata',
+  'memoryType',
+  'importance',
+  'pinned',
+  'author',
+  'authorType',
+  'source',
+  'sourceType',
+  'slug',
+  'validFrom',
+  'validUntil',
+  'entities',
+  'category',
+] as const;
+
+export type SyncedField = (typeof SYNCED_FIELDS)[number];
+
+/** Parses a `_syncFields` metadata value into finite non-negative clocks (invalid entries dropped). */
+export function parseSyncFieldClocks(value: unknown): Record<string, number> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const out: Record<string, number> = {};
+  for (const [key, clock] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof clock === 'number' && Number.isFinite(clock) && clock >= 0) out[key] = Math.trunc(clock);
+  }
+  return out;
+}
+
 export type MemoryTier = 'hot' | 'warm' | 'cold';
 
 /**
@@ -154,6 +185,57 @@ export function jaccard(a: ReadonlySet<string>, b: ReadonlySet<string>): number 
   for (const token of a) if (b.has(token)) intersection++;
   const union = a.size + b.size - intersection;
   return union === 0 ? 0 : intersection / union;
+}
+
+/**
+ * Maximal-marginal-relevance ordering of candidate indices.
+ *
+ * Greedy selection maximizing `(1 - lambda) * relevance - lambda *
+ * maxSimilarityToSelected`, matching the `mmrLambda` recall option:
+ * `lambda = 0` is pure relevance (input order by score), `lambda = 1`
+ * is maximal diversity after the first (most relevant) pick. Relevance
+ * is normalized by its maximum, so callers may pass raw fused scores of
+ * any scale. Ties break toward higher relevance, then toward the lower
+ * original index, so the result is deterministic.
+ */
+export function mmrOrder(
+  relevance: readonly number[],
+  similarity: (i: number, j: number) => number,
+  lambda: number,
+): number[] {
+  if (!Number.isFinite(lambda) || lambda < 0 || lambda > 1) {
+    throw new RangeError('mmr lambda must be a number in [0, 1]');
+  }
+  const n = relevance.length;
+  const indices = relevance.map((_, i) => i);
+  if (n <= 1 || lambda <= 0) return indices;
+  const maxRel = Math.max(...relevance.map((v) => (Number.isFinite(v) ? v : 0)));
+  if (maxRel <= 0) return indices;
+  const relN = relevance.map((v) => Math.max(0, Number.isFinite(v) ? v : 0) / maxRel);
+  const remaining = new Set(indices);
+  const selected: number[] = [];
+  while (remaining.size > 0) {
+    let best = -1;
+    let bestValue = -Infinity;
+    let bestRel = -Infinity;
+    for (const i of remaining) {
+      // First pick is the most relevant; afterwards MMR trades relevance
+      // against similarity to the already-selected set (lambda = 1 keeps
+      // only the diversity term).
+      const value =
+        selected.length === 0
+          ? relN[i]
+          : (1 - lambda) * relN[i] - lambda * Math.max(...selected.map((j) => similarity(i, j)));
+      if (value > bestValue || (value === bestValue && relN[i] > bestRel)) {
+        best = i;
+        bestValue = value;
+        bestRel = relN[i];
+      }
+    }
+    selected.push(best);
+    remaining.delete(best);
+  }
+  return selected;
 }
 
 const NEGATION_TOKENS = new Set([

@@ -21,7 +21,10 @@ describe('RMemory core behaviour', () => {
       const id = await mem.remember({ content: 'The cat sits on the mat', metadata: { kind: 'animal' } });
       const hits = await mem.recall({ query: 'cat mat', strategy: 'vector' });
       expect(hits[0]?.memory.id).toBe(id);
-      expect(hits[0].memory.metadata).toEqual({ kind: 'animal' });
+      // User metadata round-trips; the engine stamps its internal
+      // per-field sync clocks under `_syncFields` alongside it.
+      expect(hits[0].memory.metadata).toMatchObject({ kind: 'animal' });
+      expect(hits[0].memory.metadata._syncFields).toBeTypeOf('object');
     });
   });
 

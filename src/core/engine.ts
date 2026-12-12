@@ -83,6 +83,7 @@ import {
   DUPLICATE_THRESHOLD,
   SIMILAR_THRESHOLD,
   memoryTier,
+  SYNCED_FIELDS,
   sanitizeBoostConfig,
   type BoostConfig,
 } from './scoring.js';
@@ -169,6 +170,19 @@ import {
   importMemoriesJSONLStream,
   type PortabilityDeps,
 } from './portability.js';
+import {
+  applySyncDelta,
+  buildSyncDelta,
+  startSyncScheduler,
+  syncPullOnce,
+  syncPushOnce,
+  syncOnce,
+  type SyncDeps,
+  type SyncRunOptions,
+  type SyncSchedulerOptions,
+  type SyncTransport,
+  type SyncWatermarkStore,
+} from './sync.js';
 
 /**
  * Live-engine count per user-supplied provider instance. Several engines
@@ -496,6 +510,12 @@ export class RMemory {
     if (wikilinks.length > 0) {
       metadata.wikilinks = wikilinks;
     }
+    // Per-field sync clocks baseline: every synced field starts at creation time.
+    const clockBaseline = input.createdAt ?? Date.now();
+    metadata._syncFields = {
+      ...Object.fromEntries(SYNCED_FIELDS.map((f) => [f, clockBaseline])),
+      deleted: 0,
+    };
 
     const deferEmbed = input.deferEmbed === true && !input.embedding && !input.image;
     let embedding: number[] | null;
@@ -1480,6 +1500,94 @@ export class RMemory {
     this.assertWritable('import a bundle');    const result = await applyFullImport(this.portabilityDeps(), bundle);
     if (result.imported > 0) this.invalidateRecallCache();
     return result;
+  }
+
+  private syncDeps(): SyncDeps {
+    return {
+      store: this.store,
+      provider: this.provider,
+      remember: (input) => this.remember(input),
+      update: (id, patch) => this.update(id, patch),
+      forget: (id, options) => this.forget(id, options),
+      restore: (id) => this.restore(id),
+    };
+  }
+
+  /** Current sync watermark: the highest timeline seq assigned so far. */
+  syncWatermark(): number {
+    return this.store.maxTimelineSeq();
+  }
+
+  /**
+   * Exports the change set since a timeline watermark (see
+   * `docs/sync-multi-tenancy-registry.md`). Pass `untilSeq` from the
+   * previous delta as the next `sinceSeq`; `syncWatermark()` starts a
+   * fresh subscription at the current head.
+   */
+  exportDelta(options: { sinceSeq?: number; withEmbeddings?: boolean; eventLimit?: number } = {}): import('./types.js').SyncDelta {
+    return buildSyncDelta(this.syncDeps(), options);
+  }
+
+  /**
+   * Applies a sync delta idempotently. Divergent rows follow
+   * `options.onConflict` (default last-write-wins on `updatedAt`); see
+   * `src/core/sync.ts` for the exact semantics.
+   */
+  async importDelta(
+    delta: import('./types.js').SyncDelta,
+    options: import('./types.js').SyncImportOptions = {},
+  ): Promise<import('./types.js').SyncImportResult> {
+    this.assertWritable('import a sync delta');
+    const result = await applySyncDelta(this.syncDeps(), delta, options);
+    if (result.applied > 0 || result.updated > 0 || result.deleted > 0) this.invalidateRecallCache();
+    return result;
+  }
+
+  /** Pushes changes since the persisted watermark through a transport (see `core/sync.ts`). */
+  async syncPushOnce(
+    transport: SyncTransport,
+    watermarkStore: SyncWatermarkStore,
+    options: SyncRunOptions = {},
+  ): Promise<import('./sync.js').SyncPushResult> {
+    this.assertWritable('push a sync delta');
+    const result = await syncPushOnce(this.syncDeps(), transport, watermarkStore, options);
+    return result;
+  }
+
+  /** Receives and applies pending deltas through a transport. */
+  async syncPullOnce(
+    transport: SyncTransport,
+    watermarkStore: SyncWatermarkStore,
+    options: SyncRunOptions = {},
+  ): Promise<import('./sync.js').SyncPullResult> {
+    this.assertWritable('pull sync deltas');
+    const result = await syncPullOnce(this.syncDeps(), transport, watermarkStore, options);
+    const pulled = result.pulled;
+    if (pulled && (pulled.applied > 0 || pulled.updated > 0 || pulled.deleted > 0)) this.invalidateRecallCache();
+    return result;
+  }
+
+  /** One push + pull cycle through a transport. */
+  async syncOnce(
+    transport: SyncTransport,
+    watermarkStore: SyncWatermarkStore,
+    options: SyncRunOptions = {},
+  ): Promise<import('./sync.js').SyncOnceResult> {
+    this.assertWritable('run a sync cycle');
+    const result = await syncOnce(this.syncDeps(), transport, watermarkStore, options);
+    const pulled = result.pulled;
+    if (pulled && (pulled.applied > 0 || pulled.updated > 0 || pulled.deleted > 0)) this.invalidateRecallCache();
+    return result;
+  }
+
+  /** Starts an interval sync loop against this engine; returns the stop function. */
+  startSync(
+    transport: SyncTransport,
+    options: SyncSchedulerOptions & SyncRunOptions,
+  ): () => void {
+    this.assertWritable('start sync');
+    const { intervalMs, watermarkStore, onError, onResult, runImmediately } = options;
+    return startSyncScheduler(this.syncDeps(), transport, { intervalMs, watermarkStore, onError, onResult, runImmediately });
   }
 
 

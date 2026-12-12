@@ -227,8 +227,14 @@ async function main(): Promise<number> {
   const strategy = (str(args, 'strategy') ?? 'fusion') as RecallStrategy;
   const providerKind = str(args, 'provider') ?? 'local';
   const onnxThreads = Number(process.env.RMEM_ONNX_THREADS ?? '') || undefined;
+  const device = (str(args, 'device') ?? process.env.RMEM_DEVICE ?? 'cpu') as 'cpu' | 'dml';
   const provider: EmbeddingProvider =
-    providerKind === 'fake' ? fakeProvider() : new LocalTextEmbeddingProvider(onnxThreads ? { threads: onnxThreads } : {});
+    providerKind === 'fake'
+      ? fakeProvider()
+      : new LocalTextEmbeddingProvider({
+          ...(onnxThreads ? { threads: onnxThreads } : {}),
+          ...(device !== 'cpu' ? { device } : {}),
+        });
 
   const done = new Set<string>();
   if (args.resume === true && existsSync(resultsPath)) {
@@ -312,6 +318,7 @@ async function main(): Promise<number> {
   const summary = summarize(rows, {
     strategy,
     provider: providerKind,
+    device,
     offset,
     limit: limit || selected.length + offset,
     conversations: selected.length,

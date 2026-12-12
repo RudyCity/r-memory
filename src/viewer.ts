@@ -11,10 +11,16 @@
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { RMemory } from './core/engine.js';
+import type { TenantManager } from './core/tenants.js';
+import type { SkillRegistry } from './core/registry.js';
 
 export interface ViewerOptions {
   /** Per-launch token; when empty, every request is refused. */
   token: string;
+  /** Multi-tenancy manager for the tenants panel; unset panels show as not configured. */
+  tenants?: TenantManager | null;
+  /** Skill registry for the registry panel; unset panels show as not configured. */
+  registry?: SkillRegistry | null;
 }
 
 const PAGE = `<!doctype html>
@@ -49,6 +55,15 @@ const PAGE = `<!doctype html>
 <h2 style="font-size:1rem;margin-top:1.5rem">Capture sessions</h2>
 <div id="sessions" class="sub">loading sessions…</div>
 <pre class="detail" id="session-detail" hidden></pre>
+<h2 style="font-size:1rem;margin-top:1.5rem">Sync</h2>
+<div id="sync-panel" class="sub">loading sync state…</div>
+<div style="margin-bottom:.6rem"><input type="search" id="sync-since" placeholder="sinceSeq (watermark to preview delta from)" style="width:60%;margin-bottom:0"> <button id="sync-load" type="button">Preview delta</button></div>
+<pre class="detail" id="sync-detail" hidden></pre>
+<h2 style="font-size:1rem;margin-top:1.5rem">Tenants</h2>
+<div id="tenants" class="sub">loading tenants…</div>
+<h2 style="font-size:1rem;margin-top:1.5rem">Skill registry</h2>
+<input type="search" id="reg-q" placeholder="Search registry by name, description, or file path...">
+<div id="registry" class="sub">loading registry…</div>
 <script>
   const params = new URLSearchParams(location.search);
   const fromUrl = params.get('token');
@@ -113,9 +128,56 @@ const PAGE = `<!doctype html>
       box.append(row);
     }
   }
+  async function loadSync() {
+    const sinceRaw = (document.getElementById('sync-since').value || '').trim();
+    const since = sinceRaw === '' ? 0 : Number(sinceRaw);
+    const box = document.getElementById('sync-panel');
+    const detail = document.getElementById('sync-detail');
+    const data = await api('/api/sync/delta?since=' + encodeURIComponent(String(Number.isFinite(since) && since >= 0 ? since : 0)));
+    box.textContent = 'watermark ' + data.watermark + ' · delta since ' + data.sinceSeq + ' → until ' + data.untilSeq + ': ' + data.upserts + ' upserts, ' + data.deletes + ' deletes' + (data.truncated ? ' (id list truncated)' : '');
+    detail.hidden = false;
+    detail.textContent = 'upserts: ' + data.upsertIds.join('\\n') + (data.deleteIds.length ? '\\ndeletes: ' + data.deleteIds.join('\\n') : '');
+  }
+  document.getElementById('sync-load').addEventListener('click', () => { loadSync().catch(showErr); });
+  async function loadTenants() {
+    const box = document.getElementById('tenants');
+    const data = await api('/api/tenants');
+    box.replaceChildren();
+    if (!data.configured) { box.textContent = '(tenancy not configured — set RMEM_TENANT_DIR)'; return; }
+    if (!data.tenants.length) { box.textContent = '(no tenants)'; return; }
+    for (const t of data.tenants) {
+      const row = el('div', 'hit');
+      const counts = t.memories === null ? 'stats unavailable (suspended)' : t.memories + ' memories · ' + t.deprecated + ' deprecated';
+      row.append(el('div', '', t.slug));
+      row.append(el('div', 'meta', t.status + ' · quota ' + (t.quotaMaxMemories === null ? 'unlimited' : t.quotaMaxMemories) + ' · ' + counts));
+      box.append(row);
+    }
+  }
+  async function loadRegistry() {
+    const q = document.getElementById('reg-q').value.trim();
+    const box = document.getElementById('registry');
+    const data = await api('/api/registry?q=' + encodeURIComponent(q));
+    box.replaceChildren();
+    if (!data.configured) { box.textContent = '(registry not configured — set RMEM_REGISTRY_DIR)'; return; }
+    if (!data.results.length) { box.textContent = '(no registry entries)'; return; }
+    for (const r of data.results) {
+      const row = el('div', 'hit');
+      row.append(el('div', '', r.name + '@' + r.version + (r.yanked ? ' (yanked)' : '')));
+      row.append(el('div', 'meta', r.description));
+      box.append(row);
+    }
+  }
+  let regTimer;
+  document.getElementById('reg-q').addEventListener('input', () => {
+    clearTimeout(regTimer);
+    regTimer = setTimeout(() => { loadRegistry().catch(showErr); }, 250);
+  });
   loadStats().catch(showErr);
   runSearch().catch(showErr);
   loadSessions().catch(showErr);
+  loadSync().catch(showErr);
+  loadTenants().catch(showErr);
+  loadRegistry().catch(showErr);
 </script>
 </body>
 </html>`;
@@ -128,6 +190,8 @@ function sendJson(res: ServerResponse, status: number, value: unknown): void {
 
 export function createViewerServer(mem: RMemory, options: ViewerOptions): Server {
   const token = options.token;
+  const tenants = options.tenants ?? null;
+  const registry = options.registry ?? null;
   const authorized = (req: IncomingMessage): boolean => {
     if (!token) return false;
     const header = req.headers['x-rmem-token'];
@@ -173,6 +237,64 @@ export function createViewerServer(mem: RMemory, options: ViewerOptions): Server
         const id = url.searchParams.get('id') ?? '';
         const limit = Number(url.searchParams.get('limit') ?? '200');
         sendJson(res, 200, { turns: mem.captureSessionTurns(id, Number.isFinite(limit) && limit > 0 ? limit : 200) });
+        return;
+      }
+      if (req.method === 'GET' && path === '/api/sync/watermark') {
+        sendJson(res, 200, { watermark: mem.syncWatermark() });
+        return;
+      }
+      if (req.method === 'GET' && path === '/api/sync/delta') {
+        const sinceRaw = Number(url.searchParams.get('since') ?? '0');
+        const sinceSeq = Number.isSafeInteger(sinceRaw) && sinceRaw >= 0 ? sinceRaw : 0;
+        const delta = mem.exportDelta({ sinceSeq });
+        const cap = 100;
+        sendJson(res, 200, {
+          watermark: mem.syncWatermark(),
+          sinceSeq: delta.sinceSeq,
+          untilSeq: delta.untilSeq,
+          upserts: delta.upserts.length,
+          deletes: delta.deletes.length,
+          upsertIds: delta.upserts.slice(0, cap).map((u) => u.entry.id),
+          deleteIds: delta.deletes.slice(0, cap).map((d) => d.id),
+          truncated: delta.upserts.length > cap || delta.deletes.length > cap,
+        });
+        return;
+      }
+      if (req.method === 'GET' && path === '/api/tenants') {
+        if (!tenants) {
+          sendJson(res, 200, { configured: false, tenants: [] });
+          return;
+        }
+        const rows = tenants.listTenants().map((record) => {
+          let memories: number | null = null;
+          let deprecated: number | null = null;
+          if (record.status !== 'suspended') {
+            try {
+              const stats = tenants.tenantStats(record.slug).stats;
+              memories = stats.memories;
+              deprecated = stats.deprecated;
+            } catch {
+              /* engine unavailable: counts stay null */
+            }
+          }
+          return {
+            slug: record.slug,
+            status: record.status,
+            quotaMaxMemories: record.quotaMaxMemories,
+            createdAt: record.createdAt,
+            memories,
+            deprecated,
+          };
+        });
+        sendJson(res, 200, { configured: true, tenants: rows });
+        return;
+      }
+      if (req.method === 'GET' && path === '/api/registry') {
+        if (!registry) {
+          sendJson(res, 200, { configured: false, results: [] });
+          return;
+        }
+        sendJson(res, 200, { configured: true, results: await registry.search(url.searchParams.get('q') ?? '') });
         return;
       }
       if (req.method === 'GET' && path === '/api/memory') {

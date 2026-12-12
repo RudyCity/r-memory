@@ -13,6 +13,9 @@ export type MemoryErrorCode =
   | 'VALIDATION'
   | 'NOT_FOUND'
   | 'READ_ONLY'
+  | 'CONFLICT'
+  | 'QUOTA_EXCEEDED'
+  | 'TENANT_SUSPENDED'
   | 'INTERNAL';
 
 /** Base class for engine failures carrying a stable machine-readable code. */
@@ -37,6 +40,35 @@ export class ReadOnlyError extends MemoryError {
 export class NotFoundError extends MemoryError {
   constructor(entity: string, id: string) {
     super('NOT_FOUND', `${entity} not found: ${id}`);
+  }
+}
+
+/** Thrown by delta sync in `error` conflict mode when local and incoming versions diverge. */
+export class SyncConflictError extends MemoryError {
+  readonly memoryId: string;
+  constructor(memoryId: string) {
+    super('CONFLICT', `Sync conflict on memory ${memoryId}: local and incoming versions diverge`);
+    this.memoryId = memoryId;
+  }
+}
+
+/** Thrown when a tenant write would exceed the tenant's memory quota. */
+export class QuotaExceededError extends MemoryError {
+  readonly tenantSlug: string;
+  readonly quota: number;
+  constructor(tenantSlug: string, quota: number) {
+    super('QUOTA_EXCEEDED', `Tenant '${tenantSlug}' memory quota exceeded (max ${quota})`);
+    this.tenantSlug = tenantSlug;
+    this.quota = quota;
+  }
+}
+
+/** Thrown when accessing a suspended tenant through the tenant manager. */
+export class TenantSuspendedError extends MemoryError {
+  readonly tenantSlug: string;
+  constructor(tenantSlug: string) {
+    super('TENANT_SUSPENDED', `Tenant '${tenantSlug}' is suspended`);
+    this.tenantSlug = tenantSlug;
   }
 }
 

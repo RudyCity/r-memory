@@ -46,6 +46,7 @@ import {
   cosineDistance,
   hasPolarityDifference,
   jaccard,
+  parseSyncFieldClocks,
   recomputedImportance,
   tokenSet,
 } from './scoring.js';
@@ -1347,6 +1348,15 @@ const existing = deps.store.getMemory(id, { withEmbedding: true });
         createdAt: existing.createdAt,
         memoryType: patch.memoryType ?? existing.memoryType,
       });
+    }
+
+    // Per-field sync clocks: stamp every changed field so delta sync can
+    // merge concurrent edits field-by-field instead of whole-row.
+    if (changedFields.length > 0) {
+      const now = Date.now();
+      const clocks = parseSyncFieldClocks(existing.metadata._syncFields);
+      for (const field of changedFields) clocks[field] = now;
+      patch.metadata = { ...(patch.metadata ?? existing.metadata), _syncFields: clocks };
     }
 
     deps.store.updateMemory(id, patch);

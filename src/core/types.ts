@@ -36,7 +36,19 @@ export type TrustTier = 'high' | 'medium' | 'low';
 export type AnnQuantization = 'i8' | 'f16' | 'b1';
 
 /** Recall ranking strategy. `fusion` (the default) fuses vector and hybrid rankings. */
-export type RecallStrategy = 'fusion' | 'vector' | 'fts5' | 'hybrid' | 'graph';
+export type RecallStrategy = 'fusion' | 'vector' | 'fts5' | 'hybrid' | 'graph' | 'auto';
+
+/**
+ * Optional post-ranking hook: receives the query and the already-ranked
+ * top hits (`limit + offset` of them) and returns them in the preferred
+ * order. Implementations may drop hits, but may not invent ids — unknown
+ * or duplicate ids are ignored, and hits omitted by the reranker keep
+ * their relative order at the end of the list.
+ */
+export type RecallReranker = (
+  query: string | Buffer | Uint8Array,
+  hits: QueryResult[],
+) => Promise<QueryResult[]> | QueryResult[];
 
 /** What to do when secret-looking content is written: mask it, refuse it, or allow it. */
 export type PrivacyMode = 'mask' | 'strict' | 'off';
@@ -343,6 +355,13 @@ export interface RememberManyOptions {
 export interface RecallOptions {
   query: string | Buffer | Uint8Array;
   limit?: number;
+  /**
+   * `'auto'` = adaptive: both legs run; `fusion` is used only on mutual
+   * top-1/top-5 agreement between the legs, otherwise the lexical leg
+   * is treated as noise and the `vector` ranking is used. Image queries
+   * resolve to `vector`. The effective strategy is what `explain`
+   * reports per hit.
+   */
   strategy?: RecallStrategy;
   /** Restrict to memories filed in this room. */
   room?: string;
@@ -435,6 +454,12 @@ export interface RecallOptions {
    * hits (cosine over stored embeddings).
    */
   mmrLambda?: number;
+  /**
+   * Optional reranker hook applied to the ranked top hits before
+   * pagination/packing (see {@link RecallReranker}). Runs after graph
+   * expansion, so related hits are included in the pool it sees.
+   */
+  rerank?: RecallReranker;
 }
 
 export type UnifiedSearchType = 'all' | 'memory' | 'doc';
@@ -472,6 +497,25 @@ export interface UnifiedRecallOptions {
   budgetChars?: number;
   relatedDepth?: number;
   relatedRelation?: EdgeRelation;
+  /** Memory-leg options forwarded to `executeRecall` (document leg unaffected). */
+  mmrLambda?: number;
+  jaccardWeight?: number;
+  minTrust?: number;
+  entities?: string[];
+  category?: string;
+  enrich?: boolean;
+  excludeIds?: string[];
+  at?: number;
+  after?: number;
+  before?: number;
+  strict?: boolean;
+  strictMinScore?: number;
+  minScore?: number;
+  salience?: boolean | number;
+  recency?: boolean | number;
+  decayFactor?: number;
+  quantized?: boolean;
+  quantizedCandidates?: number;
 }
 
 export interface BulkForgetOptions {
@@ -960,6 +1004,8 @@ export interface ExportEntry {
   category?: string | null;
   createdAt: number;
   updatedAt: number;
+  /** Soft-delete stamp; set only on sync-delta upserts of deprecated memories. */
+  deprecatedAt?: number | null;
   embedding?: number[];
 }
 
@@ -978,6 +1024,78 @@ export interface ImportJsonlOptions {
   deferEmbed?: boolean;
   /** Skip rows whose content/id matches a soft-deleted memory instead of resurrecting it. */
   skipDeprecatedCopies?: boolean;
+}
+
+/** One changed memory inside a sync delta: full current state of the row. */
+export interface SyncUpsert {
+  entry: ExportEntry;
+  /** True when the source memory is soft-deleted (deprecated). */
+  deleted: boolean;
+  /**
+   * Per-field version clocks (epoch ms per synced field, plus `deleted`).
+   * Present on version-2 deltas; drives field-level convergent merge.
+   */
+  fieldVersions?: Record<string, number>;
+}
+
+/** One removed memory inside a sync delta (hard-deleted at the source). */
+export interface SyncDelete {
+  id: string;
+  hard: boolean;
+  /** Source-side deletion time (epoch ms). */
+  at: number;
+}
+
+/**
+ * Incremental change set produced by `exportDelta(sinceSeq)` and applied
+ * with `importDelta(delta)`. `sinceSeq`/`untilSeq` are timeline-sequence
+ * watermarks: pass `untilSeq` of the previous delta as the next
+ * `sinceSeq` to resume. Application is idempotent — re-importing the
+ * same delta is a no-op for unchanged rows.
+ */
+export interface SyncDelta {
+  /** v2 adds per-field version clocks; v1 whole-row deltas still import. */
+  version: 1 | 2;
+  exportedAt: number;
+  sinceSeq: number;
+  untilSeq: number;
+  /** Optional free-form origin label (diagnostics only; never used for ordering). */
+  origin?: string;
+  upserts: SyncUpsert[];
+  deletes: SyncDelete[];
+}
+
+/** How `importDelta` resolves a row changed on both sides since divergence. */
+export type SyncConflictPolicy =
+  /** Apply the side with the later `updatedAt`; identical content always skips. */
+  | 'newer-wins'
+  /** Always apply the incoming version. */
+  | 'incoming-wins'
+  /** Always keep the local version. */
+  | 'local-wins'
+  /** Throw `SyncConflictError` on the first divergent row. */
+  | 'error';
+
+export interface SyncImportOptions {
+  /** Conflict resolution (default `'newer-wins'`). */
+  onConflict?: SyncConflictPolicy;
+  /** Store upserts without embeddings and fill them via `embedPending()`. */
+  deferEmbed?: boolean;
+}
+
+export interface SyncImportResult {
+  /** New memories inserted. */
+  applied: number;
+  /** Existing memories updated to the incoming version. */
+  updated: number;
+  /** Memories deleted (soft or hard) per the delta. */
+  deleted: number;
+  /** Rows skipped because local state already matched (or won). */
+  skipped: number;
+  /** Divergent rows encountered (counted even under newer/incoming/local-wins). */
+  conflicts: number;
+  conflictIds: string[];
+  errors: string[];
 }
 
 /** Structural bundle moved by `exportAll()` / `importAll()` (vectors are rebuilt on import). Version 4 adds tombstones, timeline, observations, and the skill registry; version 3 bundles import unchanged. */

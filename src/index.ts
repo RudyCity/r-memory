@@ -13,16 +13,75 @@ export type { ContradictionPair } from './core/maintenance.js';
 export { offlineExtract } from './core/capture.js';
 export { capChunkSize } from './core/engine-documents.js';
 export {
+  SYNCED_FIELDS,
   accessSignal,
   cosineDistance,
   hasPolarityDifference,
   jaccard,
+  memoryTier,
+  mmrOrder,
+  parseSyncFieldClocks,
   recomputedImportance,
   salienceScore,
   recencyScore,
   tokenSet,
 } from './core/scoring.js';
-export { MemoryError, NotFoundError, ReadOnlyError, SecretDetectedError, RejectedValueError, errorCodeOf } from './errors.js';
+export type { MemoryTier, SyncedField } from './core/scoring.js';
+export {
+  MemoryError,
+  NotFoundError,
+  ReadOnlyError,
+  SecretDetectedError,
+  RejectedValueError,
+  SyncConflictError,
+  QuotaExceededError,
+  TenantSuspendedError,
+  errorCodeOf,
+} from './errors.js';
+export {
+  FileSyncTransport,
+  FileSyncWatermarkStore,
+  HttpSyncTransport,
+  MemorySyncWatermarkStore,
+  startSyncScheduler,
+  syncConfigFromEnv,
+  syncOnce,
+  syncPullOnce,
+  syncPushOnce,
+} from './core/sync.js';
+export type {
+  EnvSyncConfig,
+  HttpSyncTransportOptions,
+  SyncDeps,
+  SyncOnceResult,
+  SyncPullResult,
+  SyncPushResult,
+  SyncRunOptions,
+  SyncSchedulerOptions,
+  SyncState,
+  SyncTransport,
+  SyncWatermarkStore,
+} from './core/sync.js';
+export { TenantManager, validateTenantSlug } from './core/tenants.js';
+export type { TenantManagerConfig, TenantRecord, TenantStats, TenantStatus } from './core/tenants.js';
+export {
+  RemoteSkillRegistry,
+  SkillRegistry,
+  compareVersions,
+  generateRegistrySigningKey,
+  registryKeyId,
+  validateRegistryName,
+  validateRegistryVersion,
+  verifyManifestSignature,
+} from './core/registry.js';
+export type {
+  RegistryFileEntry,
+  RegistryInstallOptions,
+  RegistryManifest,
+  RegistrySearchResult,
+  RegistrySignature,
+  RemoteSkillRegistryOptions,
+} from './core/registry.js';
 export type { MemoryErrorCode } from './errors.js';
 
 export {
@@ -108,6 +167,7 @@ export type {
   RecallCacheStats,
   RecallExplanation,
   RecallOptions,
+  RecallReranker,
   RecallResult,
   RecallSettings,
   RecallStrategy,
@@ -124,6 +184,12 @@ export type {
   SkillRecord,
   SourceType,
   StoreStats,
+  SyncConflictPolicy,
+  SyncDelete,
+  SyncDelta,
+  SyncImportOptions,
+  SyncImportResult,
+  SyncUpsert,
   TimelineEvent,
   Tombstone,
   UpdateInput,

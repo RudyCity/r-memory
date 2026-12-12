@@ -125,6 +125,29 @@ export class AuditStore {
       .map((r) => ({ id: r.seq, memoryId: r.memory_id, type: r.type, metadata: JSON.parse(r.metadata) as Record<string, unknown>, createdAt: r.created_at, chainHash: r.chain_hash ?? null }));
   }
 
+  /**
+   * Timeline events with `seq > sinceSeq`, oldest first (delta-sync
+   * path). The sync watermark protocol only needs the affected memory
+   * ids and the max seq scanned, so callers dedupe ids themselves.
+   */
+  listTimelineSince(sinceSeq: number, limit: number): TimelineEvent[] {
+    if (!Number.isSafeInteger(sinceSeq) || sinceSeq < 0) {
+      throw new RangeError('sinceSeq must be a non-negative integer');
+    }
+    this.requireLimit(limit);
+    return this.stmt(
+      `SELECT seq, memory_id, type, metadata, created_at, chain_hash FROM ${this.t.timeline} WHERE seq > ? ORDER BY seq ASC LIMIT ?`,
+    )
+      .all<{ seq: number; memory_id: string; type: string; metadata: string; created_at: number; chain_hash: string | null }>(sinceSeq, limit)
+      .map((r) => ({ id: r.seq, memoryId: r.memory_id, type: r.type, metadata: JSON.parse(r.metadata) as Record<string, unknown>, createdAt: r.created_at, chainHash: r.chain_hash ?? null }));
+  }
+
+  /** Highest timeline sequence assigned so far (0 when the timeline is empty). */
+  maxTimelineSeq(): number {
+    const row = this.stmt(`SELECT COALESCE(MAX(seq), 0) AS maxSeq FROM ${this.t.timeline}`).get<{ maxSeq: number }>();
+    return row ? Number(row.maxSeq) : 0;
+  }
+
   /** All timeline events across memories, oldest first (full-export path). */
   listAllTimeline(limit: number): TimelineEvent[] {
     this.requireLimit(limit);
