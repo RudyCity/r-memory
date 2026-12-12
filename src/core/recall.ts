@@ -25,8 +25,11 @@ import {
   FUSION_WEIGHT_VECTOR,
   RRF_K,
   applyBoosts,
+  cosineDistance,
   graphBoost,
   isMemoryType,
+  jaccard,
+  tokenSet,
   recencyScore,
   salienceScore,
   type BoostConfig,
@@ -175,6 +178,49 @@ function cacheKeyFor(
 
 function toCachedHit(hit: { memory: Memory; distance: number; similarity?: number }): CachedHit {
   return { memory: hit.memory, distance: hit.distance, similarity: hit.similarity };
+}
+
+/**
+ * Maximal-marginal-relevance reordering of the candidate pool:
+ * greedily picks the hit maximizing (1-lambda)*relevanceScore -
+ * lambda*maxSimilarityToSelected, with relevance normalized by the
+ * pool's top score and similarity from stored embeddings (missing
+ * embeddings count as dissimilar). Pool is capped at 256; the tail
+ * beyond the cap keeps its relative order after the selection.
+ */
+function mmrSelect(deps: RecallDeps, pool: QueryResult[], lambda: number): QueryResult[] {
+  const cap = pool.slice(0, 256);
+  if (cap.length <= 1) return pool;
+  const vectors = new Map<string, number[]>();
+  for (const hit of cap) {
+    const stored = deps.store.getMemory(hit.memory.id, { withEmbedding: true });
+    if (stored?.embedding) vectors.set(hit.memory.id, stored.embedding);
+  }
+  const maxScore = Math.max(1e-9, ...cap.map((h) => h.score ?? 0));
+  const similarity = (a: QueryResult, b: QueryResult): number => {
+    const va = vectors.get(a.memory.id);
+    const vb = vectors.get(b.memory.id);
+    if (!va || !vb) return 0;
+    return 1 - cosineDistance(va, vb);
+  };
+  const selected: QueryResult[] = [];
+  const remaining = [...cap];
+  while (remaining.length > 0) {
+    let bestIdx = 0;
+    let bestValue = -Infinity;
+    for (let i = 0; i < remaining.length; i++) {
+      const cand = remaining[i];
+      let maxSim = 0;
+      for (const sel of selected) maxSim = Math.max(maxSim, similarity(cand, sel));
+      const value = (1 - lambda) * ((cand.score ?? 0) / maxScore) - lambda * maxSim;
+      if (value > bestValue) {
+        bestValue = value;
+        bestIdx = i;
+      }
+    }
+    selected.push(remaining.splice(bestIdx, 1)[0]);
+  }
+  return [...selected, ...pool.slice(cap.length)];
 }
 
 /**
@@ -372,7 +418,31 @@ export async function executeRecall(deps: RecallDeps, options: RecallOptions): P
   }
   results.sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || a.distance - b.distance);
 
-  let top = results.slice(0, totalWanted);
+  // Optional Jaccard rerank: additive lexical-overlap boost on top of the
+  // fused score (text queries only). Re-sorts when it changes anything.
+  const jaccardWeight = options.jaccardWeight ?? 0;
+  if (!Number.isFinite(jaccardWeight) || jaccardWeight < 0 || jaccardWeight > 10) {
+    throw new RangeError('jaccardWeight must be a number in [0, 10]');
+  }
+  if (jaccardWeight > 0 && isTextQuery && results.length > 0) {
+    const queryTokens = tokenSet(options.query as string);
+    for (const hit of results) {
+      const boost = jaccardWeight * jaccard(queryTokens, tokenSet(hit.memory.content));
+      hit.score = (hit.score ?? 0) + boost;
+      if (hit.explain) {
+        hit.explain.jaccardBoost = boost;
+        hit.explain.finalScore = hit.score;
+      }
+    }
+    results.sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || a.distance - b.distance);
+  }
+  const mmrLambda = options.mmrLambda ?? 0;
+  if (!Number.isFinite(mmrLambda) || mmrLambda < 0 || mmrLambda > 1) {
+    throw new RangeError('mmrLambda must be a number in [0, 1]');
+  }
+  const ordered = mmrLambda > 0 ? mmrSelect(deps, results, mmrLambda) : results;
+
+  let top = ordered.slice(0, totalWanted);
 
   // Optional graph expansion: BFS from the top hits over typed edges.
   // Expanded hits inherit the parent score scaled by 0.75 per hop and

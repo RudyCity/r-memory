@@ -82,6 +82,7 @@ import { SQLiteStore, contentValueHash } from './store.js';
 import {
   DUPLICATE_THRESHOLD,
   SIMILAR_THRESHOLD,
+  memoryTier,
   sanitizeBoostConfig,
   type BoostConfig,
 } from './scoring.js';
@@ -649,6 +650,7 @@ export class RMemory {
     if (!this.readOnlyFlag) {
       existing.accessCount += 1;
       existing.lastAccessedAt = now;
+      existing.tier = memoryTier(existing);
     }
     return existing;
   }

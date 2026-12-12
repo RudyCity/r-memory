@@ -58,6 +58,22 @@ export function accessSignal(accessCount: number, recallCount: number): number {
   return accessCount + RECALL_ACCESS_WEIGHT * recallCount;
 }
 
+export type MemoryTier = 'hot' | 'warm' | 'cold';
+
+/**
+ * Explicit lifecycle tier label derived from the access signal:
+ * pinned or heavily accessed memories are `hot`, lightly accessed
+ * ones `warm`, untouched ones `cold`. Purely descriptive — ranking
+ * and aging keep using the underlying continuous signals.
+ */
+export function memoryTier(memory: Pick<Memory, 'pinned' | 'accessCount' | 'recallCount'>): MemoryTier {
+  if (memory.pinned) return 'hot';
+  const signal = accessSignal(memory.accessCount, memory.recallCount);
+  if (signal >= 10) return 'hot';
+  if (signal >= 1) return 'warm';
+  return 'cold';
+}
+
 /**
  * Salience in [0, 1]: importance dominates (user-tuned signal), access
  * frequency is log-normalized secondary, pinned adds a flat +0.2 lift.
