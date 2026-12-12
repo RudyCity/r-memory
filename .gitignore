@@ -2,6 +2,8 @@ node_modules
 benchmarks/longmemeval/data/
 benchmarks/locomo/data/
 benchmarks/locomo/results/*.log
+benchmarks/*.log
+benchmarks/*.log.local-backup
 dist/
 .env
 *.db

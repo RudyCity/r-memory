@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file. The format 
 
 ---
 
-## [Unreleased]
+## [3.12.0] - 2026-12-12
 
 Sync, multi-tenancy, skill registry, and a memory-handling pass. Additive only; no schema migration. Design notes: `docs/sync-multi-tenancy-registry.md`.
 
@@ -28,6 +28,7 @@ Sync, multi-tenancy, skill registry, and a memory-handling pass. Additive only; 
 
 ### Fixed
 * The in-progress MMR/tier/Jaccard working tree now compiles and is covered by tests (`tests/sync-tenants-registry.test.ts`, 22 tests); `mmrSelect` existed as a call site without a definition.
+
 ## [3.11.1] - 2026-12-12
 
 ### Fixed
