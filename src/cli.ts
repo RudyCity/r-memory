@@ -19,6 +19,7 @@ import { openSurfaceMemory, parseMemoryType, parseStrategy } from './surfaces/pr
 import { createViewerServer } from './viewer.js';
 import { AGENT_NAMES, connectAgent, detectAgents, disconnectAgent, type AgentName } from './surfaces/agent-config.js';
 import { applyUpgrade, checkForUpgrade } from './surfaces/upgrade.js';
+import { llmExtractorFromEnv } from './surfaces/llm-extract.js';
 import type { RMemory } from './core/engine.js';
 import type { SourceType } from './core/types.js';
 
@@ -50,7 +51,7 @@ Documents:
   doc list | doc get <id> | doc delete <id> | doc search <query...>
 
 Skills:
-  skill index <dir> | skill list | skill search <query...>
+  skill index <dir> | skill list | skill search <query...> | skill lint [slug] | skill similar <target> | skill ledger [slug]
 
 Capture:
   capture <text...> --session <id>
@@ -64,7 +65,8 @@ Maintenance:
 
 Portability:
   export [--out <file>]   (JSONL)
-  import <file>           (JSONL)
+  import <file>           (JSONL) [--defer-embed] [--skip-deprecated-copies]
+  import <text-file> --extract [--llm]   extract facts into memories (offline, or LLM via RMEM_LLM_*)
   import-dir <dir> [--no-recursive] [--dry-run] [--defer-embed] [--as-doc|--as-memory]
   embed-pending [--limit N]
 
@@ -367,8 +369,21 @@ async function main(argv: string[]): Promise<number> {
           const query = parsed.positional.slice(2).join(' ');
           const hits = await mem.searchSkills(query, { limit: flagInt(parsed, 'limit', 5) });
           out(hits, hits.map((h, i) => `[${i + 1}] ${h.document.title}: ${h.chunk.content}`).join('\n') || '(no results)');
+        } else if (sub === 'lint') {
+          const slug = parsed.positional[2];
+          const issues = mem.skillLint(slug);
+          out(issues, issues.map((i) => `[${i.kind}] ${i.slug} ${i.path ?? ''}: ${i.message}`).join('\n') || '(no issues)');
+        } else if (sub === 'similar') {
+          const target = parsed.positional.slice(2).join(' ');
+          if (!target.trim()) throw new Error('Usage: skill similar <slug-or-text>');
+          const results = await mem.skillSimilar(target, { limit: flagInt(parsed, 'limit', 5), threshold: flagNum(parsed, 'threshold') });
+          out(results, results.map((r, i) => `[${i + 1}] ${r.slug} similarity=${r.similarity.toFixed(3)}`).join('\n') || '(no similar skills)');
+        } else if (sub === 'ledger') {
+          const slug = parsed.positional[2];
+          const entries = mem.skillLedger(slug, flagInt(parsed, 'limit', 100) ?? 100);
+          out(entries, entries.map((e) => `${new Date(e.createdAt).toISOString()} ${e.slug} ${e.action}`).join('\n') || '(empty ledger)');
         } else {
-          throw new Error('Usage: skill index <dir> | skill list | skill search <query>');
+          throw new Error('Usage: skill index <dir> | skill list | skill search <query> | skill lint [slug] | skill similar <target> | skill ledger [slug]');
         }
         return 0;
       }
@@ -439,8 +454,23 @@ async function main(argv: string[]): Promise<number> {
       case 'import': {
         const file = requireArg(parsed, 1, 'import <file>');
         const text = await readFile(file, 'utf8');
-        const result = await mem.importJSONL(text, { deferEmbed: flagBool(parsed, 'defer-embed') || undefined });
-        out(result, `imported=${result.imported} skippedDuplicates=${result.skippedDuplicates} skippedTombstoned=${result.skippedTombstoned} errors=${result.errors.length}`);
+        if (flagBool(parsed, 'extract')) {
+          const extractor = flagBool(parsed, 'llm') ? llmExtractorFromEnv() : undefined;
+          const extracted = await mem.extractAndRemember(text, {
+            extractor,
+            source: `file:${file}`,
+            sourceType: 'file',
+            deferEmbed: flagBool(parsed, 'defer-embed') || undefined,
+            autoLink: flagBool(parsed, 'defer-embed') ? false : undefined,
+          });
+          out(extracted, `extracted=${extracted.memoriesCreated} memories from ${file}`);
+          return 0;
+        }
+        const result = await mem.importJSONL(text, {
+          deferEmbed: flagBool(parsed, 'defer-embed') || undefined,
+          skipDeprecatedCopies: flagBool(parsed, 'skip-deprecated-copies') || undefined,
+        });
+        out(result, `imported=${result.imported} skippedDuplicates=${result.skippedDuplicates} skippedTombstoned=${result.skippedTombstoned} skippedDeprecated=${result.skippedDeprecated} errors=${result.errors.length}`);
         return 0;
       }
       case 'import-dir': {

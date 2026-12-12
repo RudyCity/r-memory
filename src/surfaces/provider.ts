@@ -49,11 +49,24 @@ export interface SurfaceOpenOptions {
 
 /** Opens an RMemory configured from flags/env for a surface process. */
 export function openSurfaceMemory(options: SurfaceOpenOptions = {}): RMemory {
+  const primary = makeSurfaceProvider(options.provider);
+  const fallbackEnv = process.env.RMEM_EMBED_FALLBACK;
+  const embeddingFallback =
+    fallbackEnv === 'cloud'
+      ? new OpenAIEmbeddingProvider({
+          baseURL: process.env.RMEM_OPENAI_BASE_URL || process.env.OPENAI_BASE_URL || undefined,
+          apiKey: process.env.RMEM_OPENAI_API_KEY || process.env.OPENAI_API_KEY || undefined,
+          model: process.env.RMEM_OPENAI_MODEL || process.env.OPENAI_MODEL || undefined,
+          dimensions: primary.dimensions,
+        })
+      : fallbackEnv === '1' || fallbackEnv === 'hash'
+        ? true
+        : undefined;
   return new RMemory({
     dbPath: options.dbPath ?? process.env.RMEM_DB ?? 'r-memory.db',
     collectionName: options.collectionName ?? process.env.RMEM_COLLECTION ?? 'memories',
-    embeddingProvider: makeSurfaceProvider(options.provider),
-    embeddingFallback: process.env.RMEM_EMBED_FALLBACK === '1' || process.env.RMEM_EMBED_FALLBACK === 'hash' ? true : undefined,
+    embeddingProvider: primary,
+    embeddingFallback,
     annQuantization:
       process.env.RMEM_ANN_QUANTIZATION === 'f16' || process.env.RMEM_ANN_QUANTIZATION === 'b1' || process.env.RMEM_ANN_QUANTIZATION === 'i8'
         ? process.env.RMEM_ANN_QUANTIZATION

@@ -46,6 +46,9 @@ const PAGE = `<!doctype html>
 <input type="search" id="q" placeholder="Search memories (semantic + keyword)...">
 <div id="results"></div>
 <pre class="detail" id="detail" hidden></pre>
+<h2 style="font-size:1rem;margin-top:1.5rem">Capture sessions</h2>
+<div id="sessions" class="sub">loading sessions…</div>
+<pre class="detail" id="session-detail" hidden></pre>
 <script>
   const params = new URLSearchParams(location.search);
   const fromUrl = params.get('token');
@@ -85,8 +88,28 @@ const PAGE = `<!doctype html>
   }
   document.getElementById('q').addEventListener('input', () => { runSearch().catch(showErr); });
   function showErr(e) { const box = document.getElementById('results'); box.replaceChildren(el('div', 'err', String(e.message || e))); }
+  async function loadSessions() {
+    const box = document.getElementById('sessions');
+    const data = await api('/api/capture-sessions');
+    box.replaceChildren();
+    if (!data.sessions.length) { box.textContent = '(no captured sessions)'; return; }
+    for (const s of data.sessions) {
+      const row = el('div', 'hit');
+      const when = new Date(s.lastCapturedAt).toISOString();
+      row.append(el('div', '', s.sessionId));
+      row.append(el('div', 'meta', when + ' · ' + s.turns + ' turns · done ' + s.done + ' · pending ' + s.pending + ' · failed ' + s.failed));
+      row.onclick = async () => {
+        const detail = document.getElementById('session-detail');
+        detail.hidden = false;
+        const turns = await api('/api/capture-session?id=' + encodeURIComponent(s.sessionId));
+        detail.textContent = turns.turns.map(t => '[' + new Date(t.capturedAt).toISOString() + '] ' + t.role + ' (' + t.status + '): ' + t.content).join('\\n');
+      };
+      box.append(row);
+    }
+  }
   loadStats().catch(showErr);
   runSearch().catch(showErr);
+  loadSessions().catch(showErr);
 </script>
 </body>
 </html>`;
@@ -134,6 +157,16 @@ export function createViewerServer(mem: RMemory, options: ViewerOptions): Server
         const limit = Number(url.searchParams.get('limit') ?? '20');
         const hits = q ? await mem.search(q, { limit: Number.isFinite(limit) && limit > 0 ? limit : 20 }) : [];
         sendJson(res, 200, { results: hits });
+        return;
+      }
+      if (req.method === 'GET' && path === '/api/capture-sessions') {
+        sendJson(res, 200, { sessions: mem.captureSessions() });
+        return;
+      }
+      if (req.method === 'GET' && path === '/api/capture-session') {
+        const id = url.searchParams.get('id') ?? '';
+        const limit = Number(url.searchParams.get('limit') ?? '200');
+        sendJson(res, 200, { turns: mem.captureSessionTurns(id, Number.isFinite(limit) && limit > 0 ? limit : 200) });
         return;
       }
       if (req.method === 'GET' && path === '/api/memory') {

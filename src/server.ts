@@ -94,6 +94,11 @@ const ROUTES: string[] = [
   'POST /room/rename',
   'POST /embed-pending',
   'POST /import-dir',
+  'POST /skills/lint',
+  'POST /skills/similar',
+  'GET /skills/ledger',
+  'GET /capture/sessions',
+  'GET /capture/session',
 ];
 
 /** Routes a read-only token may not call. */
@@ -446,6 +451,33 @@ export function createMemoryServer(mem: RMemory, options: MemoryServerOptions = 
       }
       if (method === 'GET' && path === '/capture/status') {
         sendJson(res, 200, mem.captureStatus());
+        return;
+      }
+      if (method === 'GET' && path === '/capture/sessions') {
+        sendJson(res, 200, { sessions: mem.captureSessions() });
+        return;
+      }
+      if (method === 'GET' && path === '/capture/session') {
+        const id = url.searchParams.get('id') ?? '';
+        const limit = Number(url.searchParams.get('limit') ?? '200');
+        sendJson(res, 200, { turns: mem.captureSessionTurns(id, Number.isFinite(limit) && limit > 0 ? limit : 200) });
+        return;
+      }
+      if (method === 'POST' && path === '/skills/lint') {
+        const body = await readJsonBody(req);
+        sendJson(res, 200, { issues: mem.skillLint(strField(body, 'slug')) });
+        return;
+      }
+      if (method === 'POST' && path === '/skills/similar') {
+        const body = await readJsonBody(req);
+        const results = await mem.skillSimilar(strField(body, 'target') ?? '', { limit: numField(body, 'limit'), threshold: numField(body, 'threshold') });
+        sendJson(res, 200, { results });
+        return;
+      }
+      if (method === 'GET' && path === '/skills/ledger') {
+        const slug = url.searchParams.get('slug') ?? undefined;
+        const limit = Number(url.searchParams.get('limit') ?? '100');
+        sendJson(res, 200, { entries: mem.skillLedger(slug, Number.isFinite(limit) && limit > 0 ? limit : 100) });
         return;
       }
       if (method === 'POST' && path === '/extract/run') {

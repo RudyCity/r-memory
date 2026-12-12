@@ -83,6 +83,11 @@ export const TOOLS: ToolDef[] = [
   { name: 'import_dir', description: 'Batch-import a directory (documents, txt extraction, jsonl)', inputSchema: { type: 'object', properties: { path: str, recursive: bool, dryRun: bool, deferEmbed: bool }, required: ['path'] } },
   { name: 'skill_list', description: 'List indexed skills', readOnly: true, inputSchema: { type: 'object', properties: {} } },
   { name: 'skill_search', description: 'Search indexed skill instructions semantically', readOnly: true, inputSchema: { type: 'object', properties: { query: str, limit: num }, required: ['query'] } },
+  { name: 'skill_lint', description: 'Structural lint over indexed skill files', readOnly: true, inputSchema: { type: 'object', properties: { slug: str } } },
+  { name: 'skill_similar', description: 'Skills similar to a slug or free text (mean chunk vectors)', readOnly: true, inputSchema: { type: 'object', properties: { target: str, limit: num, threshold: num }, required: ['target'] } },
+  { name: 'skill_ledger', description: 'Append-only skill audit ledger (indexed/approved/used)', readOnly: true, inputSchema: { type: 'object', properties: { slug: str, limit: num } } },
+  { name: 'capture_sessions', description: 'Capture sessions with turn counts and time bounds', readOnly: true, inputSchema: { type: 'object', properties: {} } },
+  { name: 'capture_session_turns', description: 'Turns of one capture session, oldest first', readOnly: true, inputSchema: { type: 'object', properties: { id: str, limit: num }, required: ['id'] } },
   { name: 'forget_tag', description: 'Soft-delete every memory carrying a tag', inputSchema: { type: 'object', properties: { tag: str, hard: bool }, required: ['tag'] } },
 ];
 
@@ -319,6 +324,16 @@ async function callTool(mem: RMemory, name: string, args: Record<string, unknown
       return mem.listSkills();
     case 'skill_search':
       return mem.searchSkills(reqString(args, 'query'), { limit: optNumber(args, 'limit') });
+    case 'skill_lint':
+      return mem.skillLint(optString(args, 'slug'));
+    case 'skill_similar':
+      return mem.skillSimilar(reqString(args, 'target'), { limit: optNumber(args, 'limit'), threshold: optNumber(args, 'threshold') });
+    case 'skill_ledger':
+      return mem.skillLedger(optString(args, 'slug'), optNumber(args, 'limit') ?? 100);
+    case 'capture_sessions':
+      return mem.captureSessions();
+    case 'capture_session_turns':
+      return mem.captureSessionTurns(reqString(args, 'id'), optNumber(args, 'limit') ?? 200);
     case 'forget_tag':
       return mem.forgetByTag(reqString(args, 'tag'), { hard: optBool(args, 'hard') });
     default:
