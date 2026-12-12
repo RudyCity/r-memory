@@ -1,7 +1,7 @@
 /**
  * LongMemEval-S retrieval benchmark harness (session-as-one-memory,
- * mirroring the published methodology: one memory per haystack
- * session, fusion recall at limit 50, zero LLM calls in retrieval).
+ * mirroring the published session-as-one-memory methodology: one memory
+ * per haystack session, fusion recall at limit 50, zero LLM calls).
  *
  * Usage:
  *   bun run scripts/longmemeval.ts --download --limit 10
@@ -168,6 +168,78 @@ async function sha256File(path: string): Promise<string> {
   return hash.digest('hex');
 }
 
+/**
+ * Extracts the JSON texts of the selected instances from a top-level
+ * JSON-array file WITHOUT materializing the parsed dataset (the 277 MB
+ * LongMemEval-S file parsed whole costs multiple GB of heap per
+ * process). One scan records object [start,end) ranges (string/escape
+ * aware); only the selected slices are retained — the full buffer is
+ * released on return, so steady-state memory is just the selected
+ * instances' texts (~70 MB per shard).
+ */
+function loadSelectedInstanceTexts(
+  dataPath: string,
+  offset: number,
+  limit: number,
+  numShards: number,
+  shardIndex: number,
+): { texts: string[]; totalInstances: number } {
+  // Scan raw bytes: JSON structural characters are ASCII and UTF-8
+  // continuation bytes never collide with them, so a Buffer scan is
+  // exact and peaks at the file size (277 MB) instead of a decoded
+  // UTF-16 string (~2x that).
+  const buf = readFileSync(dataPath);
+  const ranges: Array<[number, number]> = [];
+  let started = false;
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  let elemStart = -1;
+  for (let i = 0; i < buf.length; i++) {
+    const ch = String.fromCharCode(buf[i]);
+    if (!started) {
+      if (ch === '[') started = true;
+      continue;
+    }
+    if (elemStart < 0) {
+      if (ch === '{') {
+        elemStart = i;
+        depth = 1;
+        inStr = false;
+        esc = false;
+      }
+      continue;
+    }
+    if (inStr) {
+      if (esc) esc = false;
+      else if (ch === '\\') esc = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      continue;
+    }
+    if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) {
+        ranges.push([elemStart, i + 1]);
+        elemStart = -1;
+      }
+    }
+  }
+  const texts: string[] = [];
+  ranges.forEach(([start, end], gi) => {
+    if (gi < offset) return;
+    const rel = gi - offset;
+    if (limit > 0 && rel >= limit) return;
+    if (numShards > 1 && rel % numShards !== shardIndex) return;
+    texts.push(buf.subarray(start, end).toString('utf8'));
+  });
+  return { texts, totalInstances: ranges.length };
+}
+
 async function download(url: string, dest: string): Promise<void> {
   mkdirSync(dirname(dest), { recursive: true });
   const res = await fetch(url, { redirect: 'follow' });
@@ -244,7 +316,7 @@ async function main(): Promise<number> {
   }
   const size = (await stat(dataPath)).size;
   console.log(`dataset: ${dataPath} (${size} bytes)`);
-  const instances = JSON.parse(readFileSync(dataPath, 'utf8')) as Instance[];
+  // (dataset instances are loaded lazily below, after shard selection)
   let dataSha256: string;
   const shaSidecar = join(outputDir, '.data-sha256.json');
   const cachedSha = (() => {
@@ -271,8 +343,9 @@ async function main(): Promise<number> {
   const limit = num(args, 'limit', 0);
   const numShards = Math.max(1, Math.floor(num(args, 'num-shards', 1)));
   const shardIndex = Math.floor(num(args, 'shard-index', 0));
-  let selected = instances.slice(offset, limit > 0 ? offset + limit : undefined);
-  if (numShards > 1) selected = selected.filter((_, i) => i % numShards === shardIndex);
+  const { texts: selectedTexts, totalInstances } = loadSelectedInstanceTexts(dataPath, offset, limit, numShards, shardIndex);
+  console.log(`instances: ${totalInstances} total, ${selectedTexts.length} selected for shard ${shardIndex}/${numShards}`);
+  const selectedTotal = selectedTexts.length;
   const strategy = (str(args, 'strategy') ?? 'fusion') as RecallStrategy;
   const granularity = str(args, 'granularity') ?? 'session';
   const turnLimit = Math.floor(num(args, 'turn-limit', 500));
@@ -308,8 +381,8 @@ async function main(): Promise<number> {
 
   const started = Date.now();
   let passageEmbeds = 0;
-  for (let idx = 0; idx < selected.length; idx++) {
-    const q = selected[idx];
+  for (let idx = 0; idx < selectedTexts.length; idx++) {
+    const q = JSON.parse(selectedTexts[idx]) as Instance;
     if (done.has(q.question_id)) continue;
     const t0 = Date.now();
     let row: RawResult;
@@ -390,22 +463,24 @@ async function main(): Promise<number> {
       rmSync(`${dbPath}-shm`, { force: true });
     }
     appendFileSync(resultsPath, JSON.stringify(row) + '\n');
-    console.log(`[${idx + 1}/${selected.length}] ${q.question_id} ${q.question_type} ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+    console.log(`[${idx + 1}/${selectedTotal}] ${q.question_id} ${q.question_type} ${((Date.now() - t0) / 1000).toFixed(1)}s`);
   }
   await provider.dispose?.();
 
-  const rows = readFileSync(resultsPath, 'utf8')
-    .split(/\r?\n/)
-    .map((line) => (line.trim() ? normalizeRaw(JSON.parse(line)) : null))
-    .filter((r): r is RawResult => r !== null);
+  const rows = existsSync(resultsPath)
+    ? readFileSync(resultsPath, 'utf8')
+        .split(/\r?\n/)
+        .map((line) => (line.trim() ? normalizeRaw(JSON.parse(line)) : null))
+        .filter((r): r is RawResult => r !== null)
+    : [];
   const config: Record<string, unknown> = {
     strategy,
     granularity,
     provider: providerKind,
     device,
     offset,
-    limit: limit || selected.length + offset,
-    selected: selected.length,
+    limit: limit || totalInstances,
+    selected: selectedTotal,
     num_shards: numShards,
     shard_index: shardIndex,
     ks: [...KS],
