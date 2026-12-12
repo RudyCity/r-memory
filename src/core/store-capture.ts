@@ -219,7 +219,7 @@ export class CaptureStore {
   listSessionTurns(sessionId: string, limit = 200): Observation[] {
     const bounded = Math.max(1, Math.min(10000, Math.floor(limit) || 200));
     return this.stmt(
-      `SELECT ${OBS_COLUMNS} FROM ${this.t.observations} WHERE session_id = ? ORDER BY captured_at ASC, id ASC LIMIT ?`,
+      `SELECT ${OBS_COLUMNS} FROM ${this.t.observations} WHERE session_id = ? ORDER BY captured_at ASC, rowid ASC LIMIT ?`,
     ).all<ObservationRow>(sessionId, bounded).map((row) => this.toObservation(row));
   }
 
