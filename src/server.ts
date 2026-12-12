@@ -18,6 +18,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { openSurfaceMemory } from './surfaces/provider.js';
+import { loadSurfaceConfig } from './surfaces/config-file.js';
 import { handleJsonRpc } from './mcp.js';
 import type { RMemory } from './core/engine.js';
 import type { MemoryType, RecallStrategy } from './core/types.js';
@@ -58,7 +59,7 @@ function assertAllowedKeys(body: Record<string, unknown>, allowed: readonly stri
   }
 }
 
-const ROUTES: string[] = [
+export const ROUTES: string[] = [
   'GET /health',
   'POST /remember',
   'POST /recall',
@@ -645,9 +646,10 @@ export function createMemoryServer(mem: RMemory, options: MemoryServerOptions = 
 }
 
 function parseServerFlags(argv: string[]): { db?: string; collection?: string; provider?: string; host: string; port: number } {
+  const fileConfig = loadSurfaceConfig();
   const out: { db?: string; collection?: string; provider?: string; host: string; port: number } = {
-    host: process.env.RMEM_HOST ?? '127.0.0.1',
-    port: Number(process.env.RMEM_PORT ?? '8767'),
+    host: process.env.RMEM_HOST ?? fileConfig.host ?? '127.0.0.1',
+    port: Number(process.env.RMEM_PORT ?? fileConfig.port ?? 8767),
   };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--db') out.db = argv[++i];

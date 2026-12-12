@@ -15,6 +15,7 @@ import type { EmbeddingProvider, MemoryType, RecallStrategy } from '../core/type
 import { LocalSiglipEmbeddingProvider, LocalTextEmbeddingProvider } from '../embeddings/local.js';
 import { OpenAIEmbeddingProvider } from '../embeddings/openai.js';
 import { HashEmbeddingProvider } from '../embeddings/hash.js';
+import { loadSurfaceConfig, resolveSurfaceSettings } from './config-file.js';
 
 export type SurfaceProviderName = 'local' | 'siglip' | 'openai' | 'fake';
 
@@ -87,10 +88,12 @@ export interface SurfaceOpenOptions {
   ann?: boolean | 'auto';
 }
 
-/** Opens an RMemory configured from flags/env for a surface process. */
+/** Opens an RMemory configured from flags/env/config-file for a surface process. */
 export function openSurfaceMemory(options: SurfaceOpenOptions = {}): RMemory {
-  const primary = makeSurfaceProvider(options.provider);
-  const fallbackEnv = process.env.RMEM_EMBED_FALLBACK;
+  const fileConfig = loadSurfaceConfig();
+  const resolved = resolveSurfaceSettings(options, process.env, fileConfig);
+  const primary = makeSurfaceProvider(resolved.provider);
+  const fallbackEnv = process.env.RMEM_EMBED_FALLBACK ?? (fileConfig.embedFallback === 'cloud' ? 'cloud' : fileConfig.embedFallback === true ? 'hash' : undefined);
   const embeddingFallback =
     fallbackEnv === 'cloud'
       ? new OpenAIEmbeddingProvider({
@@ -103,15 +106,23 @@ export function openSurfaceMemory(options: SurfaceOpenOptions = {}): RMemory {
         ? true
         : undefined;
   return new RMemory({
-    dbPath: options.dbPath ?? process.env.RMEM_DB ?? 'r-memory.db',
-    collectionName: options.collectionName ?? process.env.RMEM_COLLECTION ?? 'memories',
+    dbPath: resolved.dbPath ?? 'r-memory.db',
+    collectionName: resolved.collectionName ?? 'memories',
     embeddingProvider: primary,
     embeddingFallback,
+    privacy:
+      fileConfig.privacyMode === 'mask' || fileConfig.privacyMode === 'strict' || fileConfig.privacyMode === 'off'
+        ? fileConfig.privacyMode
+        : undefined,
+    recall:
+      fileConfig.recallSalienceWeight !== undefined || fileConfig.recallRecencyWeight !== undefined
+        ? { salienceWeight: fileConfig.recallSalienceWeight, recencyWeight: fileConfig.recallRecencyWeight }
+        : undefined,
     annQuantization:
       process.env.RMEM_ANN_QUANTIZATION === 'f16' || process.env.RMEM_ANN_QUANTIZATION === 'b1' || process.env.RMEM_ANN_QUANTIZATION === 'i8'
         ? process.env.RMEM_ANN_QUANTIZATION
         : undefined,
-    ann: options.ann ?? (process.env.RMEM_ANN === '1' ? true : process.env.RMEM_ANN === 'auto' ? 'auto' : undefined),
+    ann: resolved.ann,
   });
 }
 
