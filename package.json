@@ -25,6 +25,7 @@
     "eval:quality": "bun run build && bun run scripts/quality-eval.mjs --force",
     "eval:longmemeval": "bun run scripts/longmemeval.ts",
     "eval:locomo": "bun run scripts/locomo.ts",
+    "gen:contract": "bun run build && node scripts/gen-core-contract.mjs",
     "bench": "tsc && node scripts/bench.mjs",
     "example": "bun run examples/test-memory.ts",
     "example:document": "bun run examples/test-document.ts",

@@ -45,6 +45,12 @@ function findMutations(source: string): Mutation[] {
   const lines = source.split('\n');
   let offset = 0;
   lines.forEach((line, idx) => {
+    // Skip comment lines: operators inside JSDoc prose are not code.
+    const trimmed = line.trim();
+    if (trimmed.startsWith('*') || trimmed.startsWith('//') || trimmed.startsWith('/*')) {
+      offset += line.length + 1;
+      return;
+    }
     // Longest-first so '>=' is not double-counted by '>'.
     const ordered = [...SWAPS].sort((a, b) => b[0].length - a[0].length);
     const taken: Array<[number, number]> = [];
