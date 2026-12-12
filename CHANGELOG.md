@@ -4,9 +4,9 @@ All notable changes to this project will be documented in this file. The format 
 
 ---
 
-## [Unreleased]
+## [3.10.0] - 2026-12-12
 
-WS3–WS7 completion pass on top of the scaling work (see `docs/scaling.md` for measurements).
+WS3–WS7 completion pass on top of the scaling work (see `docs/scaling.md` for measurements), plus parity-completion items (segment consolidation planner, skill governance, rooms-on-hits, viewer capture timeline, cloud embed fallback, import extraction options).
 
 ### Added
 * **Recall deadline budget**: `recall({ deadlineMs })` cooperatively skips legs that have not started by the budget; truncated candidate sets are never cached under the plain key. Forwarded by `recallUnified`.
