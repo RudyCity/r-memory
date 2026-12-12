@@ -15,7 +15,7 @@
  * ablation via --granularity turn.
  */
 import { createHash } from 'node:crypto';
-import { appendFileSync, createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { appendFileSync, closeSync, createReadStream, createWriteStream, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -172,10 +172,13 @@ async function sha256File(path: string): Promise<string> {
  * Extracts the JSON texts of the selected instances from a top-level
  * JSON-array file WITHOUT materializing the parsed dataset (the 277 MB
  * LongMemEval-S file parsed whole costs multiple GB of heap per
- * process). One scan records object [start,end) ranges (string/escape
- * aware); only the selected slices are retained — the full buffer is
- * released on return, so steady-state memory is just the selected
- * instances' texts (~70 MB per shard).
+ * process). True streaming scan: 1 MB chunks via readSync, byte-level
+ * state machine (ASCII delimiters never collide with UTF-8 bytes),
+ * and a persistent scan position — bytes are examined exactly once
+ * (an earlier chunked version rescanned retained tails with evolved
+ * state, double-counting braces and stalling at object ~130).
+ * Only selected instances' texts are retained (~70 MB per shard);
+ * peak transient memory is one chunk plus the current partial object.
  */
 function loadSelectedInstanceTexts(
   dataPath: string,
@@ -184,60 +187,87 @@ function loadSelectedInstanceTexts(
   numShards: number,
   shardIndex: number,
 ): { texts: string[]; totalInstances: number } {
-  // Scan raw bytes: JSON structural characters are ASCII and UTF-8
-  // continuation bytes never collide with them, so a Buffer scan is
-  // exact and peaks at the file size (277 MB) instead of a decoded
-  // UTF-16 string (~2x that).
-  const buf = readFileSync(dataPath);
-  const ranges: Array<[number, number]> = [];
+  const isSelected = (gi: number): boolean => {
+    if (gi < offset) return false;
+    const rel = gi - offset;
+    if (limit > 0 && rel >= limit) return false;
+    if (numShards > 1 && rel % numShards !== shardIndex) return false;
+    return true;
+  };
+  const fd = openSync(dataPath, 'r');
+  const raw = Buffer.alloc(1 << 20);
+  const texts: string[] = [];
+  let buf: Buffer = Buffer.alloc(0);
+  let scanPos = 0;
+  let globalIdx = 0;
   let started = false;
   let depth = 0;
   let inStr = false;
   let esc = false;
   let elemStart = -1;
-  for (let i = 0; i < buf.length; i++) {
-    const ch = String.fromCharCode(buf[i]);
-    if (!started) {
-      if (ch === '[') started = true;
-      continue;
-    }
-    if (elemStart < 0) {
-      if (ch === '{') {
-        elemStart = i;
-        depth = 1;
-        inStr = false;
-        esc = false;
+  try {
+    for (;;) {
+      const bytes = readSync(fd, raw, 0, raw.length, null);
+      if (bytes > 0) buf = Buffer.concat([buf, raw.subarray(0, bytes)]);
+      while (scanPos < buf.length) {
+        const code = buf[scanPos];
+        if (!started) {
+          if (code === 0x5b) started = true; // [
+          scanPos++;
+          continue;
+        }
+        if (elemStart < 0) {
+          if (code === 0x7b) {
+            // {
+            elemStart = scanPos;
+            depth = 1;
+            inStr = false;
+            esc = false;
+          }
+          scanPos++;
+          continue;
+        }
+        if (inStr) {
+          if (esc) esc = false;
+          else if (code === 0x5c) esc = true; // backslash
+          else if (code === 0x22) inStr = false; // "
+          scanPos++;
+          continue;
+        }
+        if (code === 0x22) {
+          inStr = true;
+          scanPos++;
+          continue;
+        }
+        if (code === 0x7b) depth++;
+        else if (code === 0x7d) {
+          // }
+          depth--;
+          if (depth === 0) {
+            if (isSelected(globalIdx)) {
+              texts.push(buf.subarray(elemStart, scanPos + 1).toString('utf8'));
+            }
+            globalIdx++;
+            elemStart = -1;
+          }
+        }
+        scanPos++;
       }
-      continue;
-    }
-    if (inStr) {
-      if (esc) esc = false;
-      else if (ch === '\\') esc = true;
-      else if (ch === '"') inStr = false;
-      continue;
-    }
-    if (ch === '"') {
-      inStr = true;
-      continue;
-    }
-    if (ch === '{') depth++;
-    else if (ch === '}') {
-      depth--;
-      if (depth === 0) {
-        ranges.push([elemStart, i + 1]);
-        elemStart = -1;
+      // Drop the consumed prefix; keep from the current element (or the
+      // unscanned tail) and adjust indices so nothing is rescanned.
+      const drop = elemStart >= 0 ? elemStart : scanPos;
+      if (drop > 0) {
+        buf = Buffer.from(buf.subarray(drop));
+        scanPos -= drop;
+        if (elemStart >= 0) elemStart = 0;
       }
+      if (bytes === 0) break;
     }
+  } finally {
+    closeSync(fd);
   }
-  const texts: string[] = [];
-  ranges.forEach(([start, end], gi) => {
-    if (gi < offset) return;
-    const rel = gi - offset;
-    if (limit > 0 && rel >= limit) return;
-    if (numShards > 1 && rel % numShards !== shardIndex) return;
-    texts.push(buf.subarray(start, end).toString('utf8'));
-  });
-  return { texts, totalInstances: ranges.length };
+  if (elemStart >= 0) throw new Error(`Truncated JSON array in ${dataPath} (stream ended mid-instance)`);
+  return { texts, totalInstances: globalIdx };
 }
 
 async function download(url: string, dest: string): Promise<void> {
