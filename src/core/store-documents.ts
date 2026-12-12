@@ -6,7 +6,7 @@
  * table is kept in sync by triggers. `SQLiteStore` delegates here.
  */
 
-import type { DocumentChunk, DocumentRecord, SkillRecord } from './types.js';
+import type { DocumentChunk, DocumentRecord, SkillLedgerEntry, SkillRecord } from './types.js';
 import type { PreparedStatement, SqliteDriver } from '../database/driver.js';
 import { assertEmbeddingDimensions, buildFtsMatch, decodeVector, encodeVector, toRowid, type FtsMatchMode } from './store-support.js';
 import { cosineDistance } from './scoring.js';
@@ -439,6 +439,57 @@ export class DocumentStore {
     return (
       this.changesOf(this.stmt(`UPDATE ${this.t.skills} SET approved = ?, updated_at = ? WHERE slug = ?`).run(approved ? 1 : 0, Date.now(), slug)) > 0
     );
+  }
+
+  /** Appends one audit entry to the skill ledger (append-only). */
+  appendSkillLedger(slug: string, action: string, detail: Record<string, unknown> = {}): void {
+    this.stmt(`INSERT INTO ${this.t.skillLedger} (slug, action, detail, created_at) VALUES (?, ?, ?, ?)`).run(
+      slug,
+      action,
+      JSON.stringify(detail),
+      Date.now(),
+    );
+  }
+
+  /** Ledger entries newest-first, optionally restricted to one skill. */
+  listSkillLedger(slug: string | null, limit: number): SkillLedgerEntry[] {
+    const bounded = Math.max(1, Math.min(10000, Math.floor(limit) || 100));
+    const rows = slug
+      ? this.stmt(`SELECT seq, slug, action, detail, created_at FROM ${this.t.skillLedger} WHERE slug = ? ORDER BY seq DESC LIMIT ?`)
+          .all<{ seq: number; slug: string; action: string; detail: string; created_at: number }>(slug, bounded)
+      : this.stmt(`SELECT seq, slug, action, detail, created_at FROM ${this.t.skillLedger} ORDER BY seq DESC LIMIT ?`)
+          .all<{ seq: number; slug: string; action: string; detail: string; created_at: number }>(bounded);
+    return rows.map((r) => ({
+      id: r.seq,
+      slug: r.slug,
+      action: r.action,
+      detail: JSON.parse(r.detail) as Record<string, unknown>,
+      createdAt: r.created_at,
+    }));
+  }
+
+  /** Mean non-parent chunk vector per skill slug (for skill similarity). */
+  skillMeanVectors(): Array<{ slug: string; vector: number[] }> {
+    const rows = this.stmt(
+      `SELECT document_id, embedding FROM ${this.t.chunks} WHERE is_parent = 0 AND embedding IS NOT NULL`,
+    ).all<{ document_id: string; embedding: Uint8Array }>();
+    const sums = new Map<string, { sum: number[]; count: number }>();
+    for (const row of rows) {
+      if (!row.document_id.startsWith('skill/')) continue;
+      const slug = row.document_id.split('/')[1];
+      if (!slug) continue;
+      let vector: Float32Array;
+      try {
+        vector = decodeVector(row.embedding);
+      } catch {
+        continue;
+      }
+      const entry = sums.get(slug) ?? { sum: new Array<number>(vector.length).fill(0), count: 0 };
+      for (let i = 0; i < vector.length; i++) entry.sum[i] += vector[i];
+      entry.count++;
+      sums.set(slug, entry);
+    }
+    return [...sums.entries()].map(([slug, entry]) => ({ slug, vector: entry.sum.map((v) => v / entry.count) }));
   }
 
   private toSkillRecord(row: { slug: string; name: string; source_path: string; content_hash: string; file_count: number; total_bytes: number; usage_count?: number; approved?: number; indexed_at: number; updated_at: number }): SkillRecord {

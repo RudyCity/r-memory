@@ -9,6 +9,7 @@ import type {
   ExportEntry,
   FullExport,
   FullImportResult,
+  ImportJsonlOptions,
   ImportResult,
   PrivacyMode,
   Room,
@@ -70,12 +71,12 @@ function applyPrivacyToImportedText(text: string, mode: PrivacyMode): { text: st
   export async function importMemoriesJSONL(
     deps: PortabilityDeps,
     text: string,
-    options: { deferEmbed?: boolean } = {},
+    options: ImportJsonlOptions = {},
   ): Promise<ImportResult> {
-    const result: ImportResult = { imported: 0, skippedDuplicates: 0, skippedTombstoned: 0, skippedSecrets: 0, errors: [] };
+    const result: ImportResult = { imported: 0, skippedDuplicates: 0, skippedTombstoned: 0, skippedSecrets: 0, skippedDeprecated: 0, errors: [] };
     const lines = text.split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {
-      await importJSONLLine(deps, lines[i], i + 1, result, options.deferEmbed === true);
+      await importJSONLLine(deps, lines[i], i + 1, result, options);
     }
     return result;
   }
@@ -88,13 +89,13 @@ function applyPrivacyToImportedText(text: string, mode: PrivacyMode): { text: st
   export async function importMemoriesJSONLStream(
     deps: PortabilityDeps,
     lines: Iterable<string> | AsyncIterable<string>,
-    options: { deferEmbed?: boolean } = {},
+    options: ImportJsonlOptions = {},
   ): Promise<ImportResult> {
-    const result: ImportResult = { imported: 0, skippedDuplicates: 0, skippedTombstoned: 0, skippedSecrets: 0, errors: [] };
+    const result: ImportResult = { imported: 0, skippedDuplicates: 0, skippedTombstoned: 0, skippedSecrets: 0, skippedDeprecated: 0, errors: [] };
     let lineNo = 0;
     for await (const raw of lines) {
       lineNo++;
-      await importJSONLLine(deps, raw, lineNo, result, options.deferEmbed === true);
+      await importJSONLLine(deps, raw, lineNo, result, options);
     }
     return result;
   }
@@ -104,8 +105,9 @@ function applyPrivacyToImportedText(text: string, mode: PrivacyMode): { text: st
     rawLine: string,
     lineNo: number,
     result: ImportResult,
-    deferEmbed = false,
+    options: ImportJsonlOptions = {},
   ): Promise<void> {
+      const deferEmbed = options.deferEmbed === true;
       const line = rawLine.trim();
       if (!line) return;
       let entry: Partial<ExportEntry>;
@@ -123,6 +125,13 @@ function applyPrivacyToImportedText(text: string, mode: PrivacyMode): { text: st
       if (deps.store.hasTombstone(contentValueHash(content))) {
         result.skippedTombstoned++;
         return;
+      }
+      if (options.skipDeprecatedCopies === true) {
+        const byId = typeof entry.id === 'string' && entry.id ? deps.store.getMemory(entry.id) : null;
+        if ((byId && byId.deprecatedAt !== null) || deps.store.findDeprecatedIdByContentHash(contentValueHash(content))) {
+          result.skippedDeprecated++;
+          return;
+        }
       }
       if (typeof entry.id === 'string' && entry.id && deps.store.getMemory(entry.id)) {
         result.skippedDuplicates++;

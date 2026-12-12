@@ -11,7 +11,8 @@
 import { createHash } from 'node:crypto';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { basename, join, relative, resolve } from 'node:path';
-import type { DocumentSearchResult, EmbeddingProvider, PrivacyMode, SkillDetail, SkillIndexResult, SkillRecord } from './types.js';
+import type { DocumentSearchResult, EmbeddingProvider, PrivacyMode, SkillDetail, SkillIndexResult, SkillLintIssue, SkillRecord, SkillSimilarityResult } from './types.js';
+import { cosineDistance } from './scoring.js';
 import type { SQLiteStore } from './store.js';
 import { chunkTextDetailed } from './documents.js';
 import { capChunkSize, searchDocumentChunks } from './engine-documents.js';
@@ -159,7 +160,76 @@ export async function indexSkillDirectoryOf(deps: SkillDeps, dirPath: string): P
     updatedAt: now,
   });
 
+  deps.store.appendSkillLedger(slug, 'indexed', { fileCount: files.length, totalBytes, contentHash });
+
   return { slug, fileCount: files.length, totalBytes, contentHash, files: files.map((f) => f.rel) };
+}
+
+/** Structural lint over indexed skill files (entry point, empties, size, redactions, duplicates). */
+export function lintSkillsOf(store: SQLiteStore, slugInput?: string): SkillLintIssue[] {
+  const records = slugInput
+    ? [store.getSkillRecord(skillSlugFromName(slugInput))].filter((r): r is SkillRecord => r !== null)
+    : store.listSkillRecords();
+  const issues: SkillLintIssue[] = [];
+  for (const skill of records) {
+    const files = store
+      .documentIdsWithPrefix(`skill/${skill.slug}/`)
+      .map((id) => store.getDocument(id))
+      .filter((doc): doc is NonNullable<typeof doc> => doc !== null);
+    if (!files.some((f) => basename(f.title).toLowerCase() === 'skill.md')) {
+      issues.push({ slug: skill.slug, kind: 'missing-entry', path: null, message: 'no SKILL.md entry file indexed' });
+    }
+    const seenContent = new Map<string, string>();
+    for (const file of files) {
+      const path = typeof file.metadata.path === 'string' ? file.metadata.path : file.title;
+      if (file.content.trim().length === 0) {
+        issues.push({ slug: skill.slug, kind: 'empty-file', path, message: 'file is empty' });
+      }
+      if (file.content.length > 200_000) {
+        issues.push({ slug: skill.slug, kind: 'large-file', path, message: `file exceeds 200k chars (${file.content.length})` });
+      }
+      if (file.metadata.redacted !== undefined) {
+        issues.push({ slug: skill.slug, kind: 'secret-redacted', path, message: 'secrets were masked at index time; review redacted kinds in metadata' });
+      }
+      const hash = createHash('sha256').update(file.content).digest('hex');
+      const prior = seenContent.get(hash);
+      if (prior !== undefined && prior !== path) {
+        issues.push({ slug: skill.slug, kind: 'duplicate-content', path, message: `identical content to ${prior}` });
+      } else {
+        seenContent.set(hash, path);
+      }
+    }
+  }
+  return issues;
+}
+
+/** Skills most similar to a slug (by mean chunk vector) or to free text. */
+export async function similarSkillsOf(
+  deps: SkillDeps,
+  target: string,
+  options: { limit?: number; threshold?: number } = {},
+): Promise<SkillSimilarityResult[]> {
+  const means = deps.store.skillMeanVectors();
+  if (means.length === 0) return [];
+  const targetSlug = skillSlugFromName(target);
+  const bySlug = new Map(means.map((m) => [m.slug, m.vector] as const));
+  let targetVector = bySlug.get(targetSlug);
+  const exclude = targetVector !== undefined ? targetSlug : null;
+  if (targetVector === undefined) {
+    targetVector = await deps.provider.embedText(target, 'query');
+  }
+  const threshold = options.threshold ?? 0;
+  const limit = Math.max(1, Math.min(100, Math.floor(options.limit ?? 5) || 5));
+  return means
+    .filter((m) => m.slug !== exclude)
+    .map((m) => ({
+      slug: m.slug,
+      name: deps.store.getSkillRecord(m.slug)?.name ?? m.slug,
+      similarity: 1 - cosineDistance(targetVector as number[], m.vector),
+    }))
+    .filter((r) => r.similarity >= threshold)
+    .sort((a, b) => b.similarity - a.similarity)
+    .slice(0, limit);
 }
 
 export function listSkillsOf(store: SQLiteStore): SkillRecord[] {

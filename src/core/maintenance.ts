@@ -146,6 +146,9 @@ function assertLimit(limit: number): void {
     if (segmentChars !== undefined && (!Number.isSafeInteger(segmentChars) || segmentChars < 100)) {
       throw new RangeError('segmentChars must be an integer >= 100');
     }
+    if (options.segmentPlanner === true && segmentChars === undefined) {
+      throw new RangeError('segmentPlanner requires segmentChars');
+    }
     const pairAllowed = (seed: Memory, candidate: Memory): boolean => {
       if (options.decidePair === undefined) return true;
       try {
@@ -206,6 +209,112 @@ function assertLimit(limit: number): void {
     const totalAtStart = deps.store.countMemories(scope);
     if (totalAtStart <= 1) {
       if (jobName !== undefined) deps.store.clearMaintenanceCheckpoint(jobName);
+      return result;
+    }
+
+    if (options.segmentPlanner === true) {
+      if (segmentChars === undefined) throw new RangeError('segmentPlanner requires segmentChars');
+      // (validated again implicitly: segmentTexts uses segmentChars)
+      const abortCheck = (): void => {
+        if (options.signal?.aborted) throw maintenanceAbortError('Consolidate');
+      };
+      interface SegmentUnit { memory: Memory; segIdx: number; text: string; vector: number[] }
+      const units: SegmentUnit[] = [];
+      const segmentsByMemory = new Map<string, number>();
+      const memoryById = new Map<string, Memory>();
+      for (const batch of deps.store.iterateWithEmbeddings(options.filter, batchSize)) {
+        abortCheck();
+        for (const memory of batch) {
+          if (memory.metadata._isConsolidated === true) continue;
+          if (minTrust !== undefined && memory.trustScore < minTrust) continue;
+          const segments = segmentTexts(memory.content);
+          if (segments.length === 0) continue;
+          let vectors: number[][];
+          try {
+            vectors = await deps.provider.embedTexts(segments, 'passage');
+          } catch (error) {
+            onError(error);
+            continue;
+          }
+          memoryById.set(memory.id, memory);
+          segmentsByMemory.set(memory.id, segments.length);
+          segments.forEach((text, segIdx) => {
+            units.push({ memory, segIdx, text, vector: normalizeVector(vectors[segIdx]) });
+          });
+          if (units.length > 50000) {
+            throw new RangeError('segmentPlanner unit cap (50000) exceeded; narrow with filter');
+          }
+        }
+      }
+      const visitedUnits = new Set<number>();
+      const clusters: SegmentUnit[][] = [];
+      for (let i = 0; i < units.length; i++) {
+        if (visitedUnits.has(i)) continue;
+        abortCheck();
+        const seed = units[i];
+        const members: SegmentUnit[] = [seed];
+        visitedUnits.add(i);
+        for (let j = 0; j < units.length && members.length < maxNeighbors; j++) {
+          if (j === i || visitedUnits.has(j)) continue;
+          const candidate = units[j];
+          if (cosineDistance(seed.vector, candidate.vector) > threshold) continue;
+          if (!pairAllowed(seed.memory, candidate.memory)) continue;
+          members.push(candidate);
+          visitedUnits.add(j);
+        }
+        if (new Set(members.map((m) => m.memory.id)).size >= 2) clusters.push(members);
+      }
+      const consumedByMemory = new Map<string, number>();
+      for (const cluster of clusters) {
+        for (const unit of cluster) {
+          consumedByMemory.set(unit.memory.id, (consumedByMemory.get(unit.memory.id) ?? 0) + 1);
+        }
+      }
+      const fullyConsumed = new Set(
+        [...segmentsByMemory.entries()]
+          .filter(([id, total]) => (consumedByMemory.get(id) ?? 0) >= total)
+          .map(([id]) => id),
+      );
+      if (dryRun) {
+        for (const cluster of clusters) {
+          plannedClusters.push({ memberIds: [...new Set(cluster.map((u) => u.memory.id))] });
+        }
+        result.clustersMerged = clusters.length;
+        result.memoriesRemoved = fullyConsumed.size;
+        result.dryRun = true;
+        result.plannedClusters = plannedClusters;
+        return result;
+      }
+      const summaries: Array<{ summaryId: string; sourceIds: string[] }> = [];
+      for (const cluster of clusters) {
+        abortCheck();
+        try {
+          const summary = await summarizer(cluster.map((u) => u.text));
+          const sourceIds = [...new Set(cluster.map((u) => u.memory.id))];
+          const mergedMetadata: Record<string, unknown> = {};
+          for (const id of sourceIds) Object.assign(mergedMetadata, memoryById.get(id)?.metadata ?? {});
+          delete mergedMetadata._parentId;
+          delete mergedMetadata._documentId;
+          mergedMetadata._isConsolidated = true;
+          mergedMetadata._segmentedPlanner = true;
+          mergedMetadata._segmentProvenance = cluster.map((u) => `${u.memory.id}#${u.segIdx}`);
+          mergedMetadata._sourceIds = sourceIds;
+          const summaryId = await deps.remember({ id: randomUUID(), content: summary, metadata: mergedMetadata });
+          result.memoriesAdded += 1;
+          result.clustersMerged += 1;
+          summaries.push({ summaryId, sourceIds });
+        } catch (error) {
+          onError(error);
+        }
+      }
+      for (const sourceId of fullyConsumed) {
+        const covering = summaries.filter((s) => s.sourceIds.includes(sourceId));
+        if (covering.length === 0) continue;
+        for (const summary of covering) deps.store.addEdge(summary.summaryId, sourceId, 'derived_from');
+        deps.store.appendTimeline(sourceId, 'consolidated', { replacedBy: covering[0].summaryId, segmentPlanner: true });
+        deps.store.deleteMemory(sourceId);
+        result.memoriesRemoved += 1;
+      }
       return result;
     }
 

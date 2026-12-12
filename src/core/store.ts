@@ -642,6 +642,14 @@ export class SQLiteStore {
   }
 
   /** Id of the active memory whose normalized content hashes to `hash`, or null. */
+  /** Id of a soft-deleted memory with this content hash, or null. */
+  findDeprecatedIdByContentHash(hash: string): string | null {
+    const row = this.stmt(
+      `SELECT id FROM ${this.t.memories} WHERE content_hash = ? AND deprecated_at IS NOT NULL ORDER BY rowid ASC LIMIT 1`,
+    ).get<{ id: string }>(hash);
+    return row?.id ?? null;
+  }
+
   findIdByContentHash(hash: string): string | null {
     const row = this.stmt(
       `SELECT id FROM ${this.t.memories} WHERE content_hash = ? AND deprecated_at IS NULL LIMIT 1`,
@@ -1196,6 +1204,10 @@ export class SQLiteStore {
     return this.graph.roomsForMemory(memoryId);
   }
 
+  roomsForMemories(memoryIds: string[]): Map<string, string[]> {
+    return this.graph.roomsForMemories(memoryIds);
+  }
+
   /** Count of rows stored without an embedding (deferred embed). */
   countPendingEmbeddings(): number {
     return this.stmt(`SELECT COUNT(*) AS c FROM ${this.t.memories} WHERE embedding IS NULL`)?.get<{ c: number }>()?.c ?? 0;
@@ -1281,6 +1293,18 @@ export class SQLiteStore {
 
   setSkillApproved(slug: string, approved: boolean): boolean {
     return this.documents.setSkillApproved(slug, approved);
+  }
+
+  appendSkillLedger(slug: string, action: string, detail: Record<string, unknown> = {}): void {
+    this.documents.appendSkillLedger(slug, action, detail);
+  }
+
+  listSkillLedger(slug: string | null, limit: number): import('./types.js').SkillLedgerEntry[] {
+    return this.documents.listSkillLedger(slug, limit);
+  }
+
+  skillMeanVectors(): Array<{ slug: string; vector: number[] }> {
+    return this.documents.skillMeanVectors();
   }
 
   listDocumentChunks(documentId: string): DocumentChunk[] {
@@ -1382,6 +1406,14 @@ export class SQLiteStore {
 
   insertObservationRow(row: ObservationInsert & { status: ObservationStatus; attempts: number; claimedAt: number | null; finishedAt: number | null; memoryIds: string[]; error: string | null }): void {
     this.capture.insertObservationRow(row);
+  }
+
+  listCaptureSessions(): import('./types.js').CaptureSessionSummary[] {
+    return this.capture.listCaptureSessions();
+  }
+
+  listSessionTurns(sessionId: string, limit = 200): Observation[] {
+    return this.capture.listSessionTurns(sessionId, limit);
   }
 
   observationCounts(): CaptureStatus {

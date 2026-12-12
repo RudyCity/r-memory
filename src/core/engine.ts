@@ -46,6 +46,7 @@ import type {
   ListPageResult,
   Memory,
   MemoryEdge,
+  Observation,
   OrphanInfo,
   OrphanOptions,
   PrivacyMode,
@@ -156,8 +157,8 @@ import {
   saveRoomSummaryDocument,
   type EngineDeps,
 } from './maintenance.js';
-import { captureStatusOf, captureTurnOf, extractQueueRunOf } from './capture.js';
-import { getSkillOf, indexSkillDirectoryOf, listSkillsOf, searchSkillsOf } from './skills.js';
+import { captureStatusOf, captureTurnOf, extractQueueRunOf, offlineExtract } from './capture.js';
+import { getSkillOf, indexSkillDirectoryOf, listSkillsOf, lintSkillsOf, searchSkillsOf, similarSkillsOf } from './skills.js';
 import {
   applyFullImport,
   buildFullExport,
@@ -179,6 +180,7 @@ export class RMemory {
   private readOnlyFlag = false;
   private captureMaxPending?: number;
   private dedupeOnInsert = false;
+  private requireRoomCategoryTitle = false;
   private dedupeThreshold = 0.95;
 
   constructor(config: RMemoryConfig) {
@@ -203,6 +205,7 @@ export class RMemory {
     }
     this.captureMaxPending = config.captureMaxPending;
     this.dedupeOnInsert = config.dedupeOnInsert === true;
+    this.requireRoomCategoryTitle = config.requireRoomCategoryTitle === true;
     if (config.dedupeThreshold !== undefined) {
       const t = config.dedupeThreshold;
       if (typeof t !== 'number' || Number.isNaN(t) || t < 0 || t > 1) throw new RangeError('dedupeThreshold must be in [0, 1]');
@@ -294,6 +297,7 @@ export class RMemory {
 
   private ensureRoom(slugInput: string, title?: string): Room {
     const slug = this.store.resolveRoomSlug(validateRoomSlug(slugInput));
+    this.assertRoomCategoryTitle(slug);
     return this.store.createRoom(slug, title ?? slug, null);
   }
 
@@ -515,7 +519,21 @@ export class RMemory {
   async recall(options: RecallOptions): Promise<QueryResult[]> {
     const hits = await executeRecall(this.recallDeps(), options);
     if (options.enrich === true) this.attachEnrichedDocuments(hits);
+    this.attachRooms(hits);
     return hits;
+  }
+
+  /** Populates `rooms` on hits from a single batched room-membership lookup. */
+  private attachRooms<T extends { memory: Memory; rooms?: string[] }>(hits: T[]): void {
+    if (hits.length === 0) return;
+    const roomsById = this.store.roomsForMemories(hits.map((h) => h.memory.id));
+    for (const hit of hits) hit.rooms = roomsById.get(hit.memory.id) ?? [];
+  }
+
+  private assertRoomCategoryTitle(slug: string): void {
+    if (this.requireRoomCategoryTitle && !/^[^:\s]+:\S+$/.test(slug)) {
+      throw new TypeError(`Room id must be in category:title form, got: ${slug}`);
+    }
   }
 
   /** Attaches wikilinked document excerpts to hits that carry resolved wikilinks. */
@@ -538,7 +556,9 @@ export class RMemory {
    * Keyword-only search (FTS5 phrase match, token-OR fallback), same boosts as `recall({ strategy: 'fts5' })`.
    */
   async search(query: string, options: SearchOptions = {}): Promise<QueryResult[]> {
-    return executeSearch(this.recallDeps(), query, options);
+    const hits = await executeSearch(this.recallDeps(), query, options);
+    this.attachRooms(hits);
+    return hits;
   }
 
   /**
@@ -798,6 +818,7 @@ export class RMemory {
   /** Creates a room (idempotent). The slug is normalized to lowercase. */
   createRoom(slug: string, title?: string, description?: string | null): Room {
     this.assertWritable('create a room');
+    this.assertRoomCategoryTitle(validateRoomSlug(slug));
     return createRoomOf(this.store, slug, title, description);
   }
 
@@ -822,6 +843,7 @@ export class RMemory {
    */
   renameRoom(oldSlug: string, newSlug: string): boolean {
     this.assertWritable('rename a room');
+    this.assertRoomCategoryTitle(validateRoomSlug(newSlug));
     const renamed = this.store.renameRoom(validateRoomSlug(oldSlug), validateRoomSlug(newSlug));
     if (renamed) this.invalidateRecallCache();
     return renamed;
@@ -995,6 +1017,16 @@ export class RMemory {
     return captureStatusOf(this.store);
   }
 
+  /** Capture sessions with turn counts and time bounds, most recent first. */
+  captureSessions(): import('./types.js').CaptureSessionSummary[] {
+    return this.store.listCaptureSessions();
+  }
+
+  /** Turns of one capture session, oldest first (viewer session timeline). */
+  captureSessionTurns(sessionId: string, limit = 200): Observation[] {
+    return this.store.listSessionTurns(sessionId, limit);
+  }
+
   /**
    * Extracts queued turns into memories under a budget. Default extractor
    * is offline sentence splitting; pass `extractor` to customize (e.g. an
@@ -1030,6 +1062,21 @@ export class RMemory {
   /** Semantic + keyword search restricted to indexed skill files. */
   async searchSkills(query: string, options: { limit?: number } = {}): Promise<DocumentSearchResult[]> {
     return searchSkillsOf({ store: this.store, provider: this.provider, privacyMode: this.privacyMode }, query, options);
+  }
+
+  /** Structural lint over one skill (or all skills): entry file, empties, size, redactions, duplicates. */
+  skillLint(slug?: string): import('./types.js').SkillLintIssue[] {
+    return lintSkillsOf(this.store, slug);
+  }
+
+  /** Skills most similar to a slug (mean chunk vectors) or to free text. */
+  async skillSimilar(target: string, options: { limit?: number; threshold?: number } = {}): Promise<import('./types.js').SkillSimilarityResult[]> {
+    return similarSkillsOf({ store: this.store, provider: this.provider, privacyMode: this.privacyMode }, target, options);
+  }
+
+  /** Append-only skill audit ledger (indexed/approved/used), newest first. */
+  skillLedger(slug?: string, limit = 100): import('./types.js').SkillLedgerEntry[] {
+    return this.store.listSkillLedger(slug ?? null, limit);
   }
 
   // ------------------------------------------------------- batch & bulk verbs
@@ -1107,7 +1154,10 @@ export class RMemory {
 
   /** Fused recall across memories and document chunks (see `executeUnifiedRecall`). */
   async recallUnified(options: UnifiedRecallOptions): Promise<UnifiedSearchResult[]> {
-    return executeUnifiedRecall(this.recallDeps(), options);
+    const results = await executeUnifiedRecall(this.recallDeps(), options);
+    const memoryHits = results.filter((r) => r.memory !== undefined) as Array<UnifiedSearchResult & { memory: Memory }>;
+    this.attachRooms(memoryHits);
+    return results;
   }
 
   // --------------------------------------------------------- document hierarchy
@@ -1152,13 +1202,17 @@ export class RMemory {
   /** Increments a skill's usage counter. Returns false for unknown skills. */
   recordSkillUsage(slug: string): boolean {
     this.assertWritable('record skill usage');
-    return this.store.recordSkillUsage(slug);
+    const updated = this.store.recordSkillUsage(slug);
+    if (updated) this.store.appendSkillLedger(slug, 'used', {});
+    return updated;
   }
 
   /** Marks a skill approved/unapproved. Returns false for unknown skills. */
   approveSkill(slug: string, approved = true): boolean {
     this.assertWritable('approve a skill');
-    return this.store.setSkillApproved(slug, approved);
+    const updated = this.store.setSkillApproved(slug, approved);
+    if (updated) this.store.appendSkillLedger(slug, approved ? 'approved' : 'unapproved', {});
+    return updated;
   }
 
   // ------------------------------------------------------------- export/import
@@ -1180,7 +1234,7 @@ export class RMemory {
   /** Streaming JSONL import from any sync/async line iterable (see portability layer). */
   async importJSONLStream(
     lines: Iterable<string> | AsyncIterable<string>,
-    options: { deferEmbed?: boolean } = {},
+    options: import('./types.js').ImportJsonlOptions = {},
   ): Promise<ImportResult> {
     this.assertWritable('import memories');
     const result = await importMemoriesJSONLStream(this.portabilityDeps(), lines, options);
@@ -1188,11 +1242,68 @@ export class RMemory {
     return result;
   }
 
-  async importJSONL(text: string, options: { deferEmbed?: boolean } = {}): Promise<ImportResult> {
+  async importJSONL(text: string, options: import('./types.js').ImportJsonlOptions = {}): Promise<ImportResult> {
     this.assertWritable('import memories');
     const result = await importMemoriesJSONL(this.portabilityDeps(), text, options);
     if (result.imported > 0) this.invalidateRecallCache();
     return result;
+  }
+
+  /**
+   * Extracts atomic facts from free text and stores each as a memory.
+   * Text is split into scenes (paragraph groups up to `chunkChars`),
+   * the extractor (offline sentence splitting by default, or an
+   * LLM-backed function) turns scenes into facts, and each fact goes
+   * through the normal `remember` path (privacy, dedup, auto-link).
+   */
+  async extractAndRemember(
+    text: string,
+    options: {
+      extractor?: (texts: string[]) => Promise<string[]>;
+      room?: string;
+      author?: string;
+      source?: string;
+      sourceType?: SourceType;
+      deferEmbed?: boolean;
+      autoLink?: boolean;
+      chunkChars?: number;
+    } = {},
+  ): Promise<{ memoriesCreated: number; memoryIds: string[] }> {
+    this.assertWritable('extract facts into memories');
+    const chunkChars = options.chunkChars ?? 4000;
+    if (!Number.isSafeInteger(chunkChars) || chunkChars < 100) throw new RangeError('chunkChars must be an integer >= 100');
+    const scenes: string[] = [];
+    let current = '';
+    for (const paragraph of text.split(/\n\s*\n/)) {
+      const piece = paragraph.trim();
+      if (!piece) continue;
+      if (current && current.length + 1 + piece.length > chunkChars) {
+        scenes.push(current);
+        current = piece.length > chunkChars ? piece.slice(0, chunkChars) : piece;
+      } else {
+        current = current ? `${current}\n${piece}` : piece;
+      }
+    }
+    if (current) scenes.push(current);
+    const facts = options.extractor
+      ? await options.extractor(scenes)
+      : scenes.flatMap((s) => offlineExtract(s));
+    const memoryIds: string[] = [];
+    for (const fact of facts) {
+      const trimmed = fact.trim();
+      if (!trimmed) continue;
+      const id = await this.remember({
+        content: trimmed,
+        room: options.room,
+        author: options.author,
+        source: options.source,
+        sourceType: options.sourceType,
+        deferEmbed: options.deferEmbed,
+        autoLink: options.autoLink,
+      });
+      if (!memoryIds.includes(id)) memoryIds.push(id);
+    }
+    return { memoriesCreated: memoryIds.length, memoryIds };
   }
 
   /**
