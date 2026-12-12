@@ -88,6 +88,12 @@ export class RecallCache {
 
   set(key: string, value: RecallCandidateSet): void {
     if (!this.enabled) return;
+    // Reap expired entries opportunistically: without this, stale sets
+    // linger until their exact key is queried again or LRU evicts them.
+    const now = Date.now();
+    for (const [k, entry] of this.entries) {
+      if (entry.expiresAt <= now) this.entries.delete(k);
+    }
     this.entries.delete(key);
     this.entries.set(key, {
       value: {

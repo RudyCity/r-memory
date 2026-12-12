@@ -2,24 +2,76 @@ import type { EmbeddingProvider, LocalEmbeddingConfig } from '../core/types.js';
 import { normalizeVector, splitBatchEmbeddings, assertFiniteVector } from './shared.js';
 
 /** Minimal structural view of the transformers.js surface used below. */
-interface FeatureExtractionOutput { data: Float32Array }
-type FeatureExtractor = (input: string[], options: { pooling: 'mean'; normalize: true }) => Promise<FeatureExtractionOutput>;
+interface DisposableTensor {
+  data: Float32Array;
+  dims?: number[];
+  /** Frees the underlying ONNX tensor (native heap / GPU buffer). */
+  dispose?: () => void;
+}
+interface FeatureExtractionOutput extends DisposableTensor {}
+type FeatureExtractorModel = (inputs: Record<string, unknown>) => Promise<Record<string, unknown>>;
+type FeatureExtractor = ((
+  input: string[],
+  options: { pooling: 'mean'; normalize: true },
+) => Promise<FeatureExtractionOutput>) & {
+  dispose?: () => Promise<void>;
+  /** The pipeline's model/tokenizer, exposed so callers can run inference directly and dispose every intermediate tensor. */
+  model?: FeatureExtractorModel;
+  tokenizer?: (
+    texts: string[],
+    options: { padding: boolean | 'max_length'; truncation: boolean },
+  ) => Record<string, DisposableTensor>;
+};
 type TokenizerFn = (
   texts: string[],
   options: { padding: boolean | 'max_length'; truncation: boolean }
-) => { input_ids: unknown; attention_mask: unknown };
-type ProcessorFn = (image: unknown) => Promise<{ pixel_values: unknown }>;
+) => { input_ids: DisposableTensor; attention_mask: DisposableTensor };
+type ProcessorFn = (image: unknown) => Promise<{ pixel_values: DisposableTensor }>;
 interface SiglipOutputs {
-  text_embeds: { data: Float32Array };
-  image_embeds: { data: Float32Array };
+  text_embeds: DisposableTensor;
+  image_embeds: DisposableTensor;
 }
-type SiglipModelFn = (inputs: {
+type SiglipModelFn = ((inputs: {
   input_ids: unknown;
   attention_mask: unknown;
   pixel_values: unknown;
-}) => Promise<SiglipOutputs>;
+}) => Promise<SiglipOutputs>) & { dispose?: () => Promise<unknown[]> };
 interface Pretrained<T> {
-  from_pretrained(model: string, options?: { device: string; dtype: string }): Promise<T>;
+  from_pretrained(model: string, options?: { device: string; dtype: string; session_options?: Record<string, unknown> }): Promise<T>;
+}
+
+/**
+ * Max texts per ONNX session run. Document ingest and embedPending can
+ * hand us thousands of texts at once; a single run would allocate a
+ * batch×seq×hidden tensor of many GB (an apparent OOM/leak). Sub-batching
+ * bounds the peak to one batch's activations.
+ */
+const MAX_EMBED_BATCH = 32;
+
+/** Best-effort tensor release: dispose errors (e.g. double-dispose) never fail an embed. */
+function disposeTensor(tensor: unknown): void {
+  try {
+    const dispose = (tensor as { dispose?: unknown } | null | undefined)?.dispose;
+    if (typeof dispose === 'function') dispose.call(tensor);
+  } catch {
+    /* already released */
+  }
+}
+
+/** Disposes every tensor reachable from a model/tokenizer IO object (values or nested groups). */
+function disposeDeep(value: unknown, seen = new Set<object>()): void {
+  if (!value || typeof value !== 'object' || seen.has(value)) return;
+  seen.add(value);
+  const disp = (value as { dispose?: unknown }).dispose;
+  if (typeof disp === 'function') {
+    disposeTensor(value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const entry of value) disposeDeep(entry, seen);
+  } else {
+    for (const entry of Object.values(value as Record<string, unknown>)) disposeDeep(entry, seen);
+  }
 }
 interface TransformersModule {
   pipeline(
@@ -108,16 +160,107 @@ export class LocalTextEmbeddingProvider implements EmbeddingProvider {
     return embeddings[0];
   }
 
+  /**
+   * Direct tokenizer→model inference with JS-side mean pooling.
+   *
+   * The pipeline's `_call` never disposes its intermediate tensors
+   * (tokenizer inputs, `last_hidden_state`, the pooled tensor), each of
+   * which is a native/GPU allocation retained by the runtime — measured
+   * at ~4 MB per long text, growing linearly for the life of the
+   * process. Owning the inference here lets us dispose every tensor.
+   * Returns null when the pipeline object does not expose model/tokenizer
+   * or the output shape is unexpected, so the caller can fall back to
+   * the pipeline call.
+   */
+  private async embedTextsDirect(
+    extractor: FeatureExtractor,
+    texts: string[],
+    context: 'query' | 'passage',
+  ): Promise<number[][] | null> {
+    const { model, tokenizer } = extractor;
+    if (!model || !tokenizer) return null;
+    const inputs = tokenizer(this.withPrefix(texts, context), { padding: true, truncation: true });
+    let outputs: Record<string, unknown> | null = null;
+    try {
+      outputs = await model(inputs);
+      const hidden = (outputs.last_hidden_state ?? outputs.logits ?? outputs.token_embeddings) as DisposableTensor | undefined;
+      const mask = inputs.attention_mask;
+      if (!hidden?.data || !hidden.dims || hidden.dims.length !== 3 || !mask?.data) return null;
+      const [batch, seq, hiddenSize] = hidden.dims;
+      if (batch !== texts.length) return null;
+      if (hiddenSize !== this.dimensions) {
+        throw new Error(
+          `Embedding model returned ${hiddenSize} dimensions per token; expected ${this.dimensions}. ` +
+          'The configured model dimensions do not match this provider.',
+        );
+      }
+      const data = hidden.data;
+      const maskData = mask.data as ArrayLike<number | bigint>;
+      const results: number[][] = new Array<number[]>(batch);
+      for (let b = 0; b < batch; b++) {
+        const pooled = new Array<number>(hiddenSize).fill(0);
+        let count = 0;
+        for (let t = 0; t < seq; t++) {
+          const attn = Number(maskData[b * seq + t]);
+          if (attn === 0) continue;
+          count += attn;
+          const base = (b * seq + t) * hiddenSize;
+          for (let h = 0; h < hiddenSize; h++) pooled[h] += data[base + h] * attn;
+        }
+        for (let h = 0; h < hiddenSize; h++) pooled[h] /= count;
+        results[b] = normalizeVector(pooled);
+      }
+      results.forEach((r) => assertFiniteVector(r, 'local text embedding'));
+      return results;
+    } finally {
+      if (outputs) disposeDeep(outputs);
+      disposeDeep(inputs);
+    }
+  }
+
   async embedTexts(texts: string[], context: 'query' | 'passage' = 'passage'): Promise<number[][]> {
     if (texts.length === 0) return [];
+    if (texts.length > MAX_EMBED_BATCH) {
+      const out: number[][] = new Array<number[]>(texts.length);
+      for (let start = 0; start < texts.length; start += MAX_EMBED_BATCH) {
+        const part = await this.embedTexts(texts.slice(start, start + MAX_EMBED_BATCH), context);
+        for (let i = 0; i < part.length; i++) out[start + i] = part[i];
+      }
+      return out;
+    }
     const extractor = await this.getExtractor();
+    const direct = await this.embedTextsDirect(extractor, texts, context);
+    if (direct) return direct;
     const output = await extractor(this.withPrefix(texts, context), {
       pooling: 'mean',
       normalize: true,
     });
-    const results = splitBatchEmbeddings(output.data, this.dimensions, texts.length);
-    results.forEach((r) => assertFiniteVector(r, 'local text embedding'));
-    return results;
+    try {
+      const results = splitBatchEmbeddings(output.data, this.dimensions, texts.length);
+      results.forEach((r) => assertFiniteVector(r, 'local text embedding'));
+      return results;
+    } finally {
+      // The ONNX output tensor holds native (or GPU) memory until disposed;
+      // without this every embed leaks until GC finalizes it.
+      disposeTensor(output);
+    }
+  }
+
+  /**
+   * Releases the ONNX session (weights, thread pools, GPU buffers).
+   * The next embed reloads the model lazily, so a disposed provider
+   * stays usable. Safe to call when no model was ever loaded.
+   */
+  async dispose(): Promise<void> {
+    const pending = this.extractorPromise;
+    this.extractorPromise = null;
+    if (!pending) return;
+    try {
+      const extractor = await pending;
+      await extractor.dispose?.();
+    } catch {
+      /* load failed or already disposed: nothing to release */
+    }
   }
 
   async embedImage(_image: string | Buffer | Uint8Array): Promise<number[]> {
@@ -142,12 +285,19 @@ export class LocalSiglipEmbeddingProvider implements EmbeddingProvider {
   private modelId: string;
   private device: string;
   private dtype: string;
+  private threads?: number;
   private initPromise: Promise<SiglipRuntime> | null = null;
 
   constructor(config: LocalEmbeddingConfig = {}) {
     this.modelId = config.modelName || 'Xenova/siglip-base-patch16-224';
     this.device = config.device || 'cpu';
     this.dtype = config.dtype || 'fp32';
+    if (config.threads !== undefined) {
+      if (!Number.isSafeInteger(config.threads) || config.threads < 1) {
+        throw new RangeError('threads must be a positive integer');
+      }
+      this.threads = config.threads;
+    }
     this.dimensions = config.dimensions ?? 768;
     if (!Number.isSafeInteger(this.dimensions) || this.dimensions < 1) {
       throw new RangeError('dimensions must be a positive integer');
@@ -164,6 +314,9 @@ export class LocalSiglipEmbeddingProvider implements EmbeddingProvider {
         const model = await SiglipModel.from_pretrained(this.modelId, {
           device: this.device,
           dtype: this.dtype,
+          ...(this.threads !== undefined
+            ? { session_options: { intraOpNumThreads: this.threads, interOpNumThreads: 1 } }
+            : {}),
         });
         // SiglipModel requires both towers in every call in this runtime,
         // so cache dummy counterpart inputs for single-modality embeds.
@@ -186,17 +339,36 @@ export class LocalSiglipEmbeddingProvider implements EmbeddingProvider {
 
   async embedTexts(texts: string[], _context?: 'query' | 'passage'): Promise<number[][]> {
     if (texts.length === 0) return [];
+    if (texts.length > MAX_EMBED_BATCH) {
+      const out: number[][] = new Array<number[]>(texts.length);
+      for (let start = 0; start < texts.length; start += MAX_EMBED_BATCH) {
+        const part = await this.embedTexts(texts.slice(start, start + MAX_EMBED_BATCH), _context);
+        for (let i = 0; i < part.length; i++) out[start + i] = part[i];
+      }
+      return out;
+    }
     const { tokenizer, model, dummyPixelValues } = await this.init();
     const inputs = tokenizer(texts, { padding: 'max_length', truncation: true });
-    const out = await model({
-      input_ids: inputs.input_ids,
-      attention_mask: inputs.attention_mask,
-      pixel_values: dummyPixelValues,
-    });
-    const results = splitBatchEmbeddings(out.text_embeds.data, this.dimensions, texts.length)
-      .map((vector) => normalizeVector(vector));
-    results.forEach((r) => assertFiniteVector(r, 'local image-provider text embedding'));
-    return results;
+    let out: SiglipOutputs | null = null;
+    try {
+      out = await model({
+        input_ids: inputs.input_ids,
+        attention_mask: inputs.attention_mask,
+        // dummyPixelValues is cached and reused across calls: never dispose it.
+        pixel_values: dummyPixelValues,
+      });
+      const results = splitBatchEmbeddings(out.text_embeds.data, this.dimensions, texts.length)
+        .map((vector) => normalizeVector(vector));
+      results.forEach((r) => assertFiniteVector(r, 'local image-provider text embedding'));
+      return results;
+    } finally {
+      if (out) {
+        disposeTensor(out.text_embeds);
+        disposeTensor(out.image_embeds);
+      }
+      disposeTensor(inputs.input_ids);
+      disposeTensor(inputs.attention_mask);
+    }
   }
 
   async embedImage(imageInput: string | Buffer | Uint8Array): Promise<number[]> {
@@ -208,12 +380,47 @@ export class LocalSiglipEmbeddingProvider implements EmbeddingProvider {
       rawImage = await RawImage.read(new Blob([imageInput]));
     }
     const { pixel_values } = await processor(rawImage);
-    const out = await model({
-      input_ids: dummyTextInputs.input_ids,
-      attention_mask: dummyTextInputs.attention_mask,
-      pixel_values,
-    });
-    assertFiniteVector(out.image_embeds.data, 'local image embedding');
-    return normalizeVector(out.image_embeds.data);
+    let out: SiglipOutputs | null = null;
+    try {
+      out = await model({
+        // dummyTextInputs is cached and reused across calls: never dispose it.
+        input_ids: dummyTextInputs.input_ids,
+        attention_mask: dummyTextInputs.attention_mask,
+        pixel_values,
+      });
+      assertFiniteVector(out.image_embeds.data, 'local image embedding');
+      return normalizeVector(out.image_embeds.data);
+    } finally {
+      if (out) {
+        disposeTensor(out.image_embeds);
+        disposeTensor(out.text_embeds);
+      }
+      disposeTensor(pixel_values);
+    }
+  }
+
+  /**
+   * Releases the SigLIP ONNX sessions (weights, thread pools, GPU
+   * buffers) and the cached dummy counterpart inputs. The next embed
+   * reloads lazily; safe to call when nothing was ever loaded.
+   */
+  async dispose(): Promise<void> {
+    const pending = this.initPromise;
+    this.initPromise = null;
+    if (!pending) return;
+    let runtime: SiglipRuntime | null = null;
+    try {
+      runtime = await pending;
+    } catch {
+      return;
+    }
+    disposeTensor(runtime.dummyPixelValues);
+    disposeTensor(runtime.dummyTextInputs.input_ids);
+    disposeTensor(runtime.dummyTextInputs.attention_mask);
+    try {
+      await runtime.model.dispose?.();
+    } catch {
+      /* already disposed */
+    }
   }
 }

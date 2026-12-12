@@ -51,6 +51,11 @@ export class DocumentStore {
     if (!statement) {
       statement = this.db.prepare(sql);
       this.stmts.set(sql, statement);
+      while (this.stmts.size > 512) {
+        const oldest = this.stmts.keys().next().value;
+        if (oldest === undefined) break;
+        this.stmts.delete(oldest);
+      }
     }
     return statement;
   }
@@ -193,6 +198,14 @@ export class DocumentStore {
       .all<{ id: string; title: string; content: string; metadata: string; content_type: string; parent_id: string | null; sort_order: number; created_at: number; updated_at: number; c: number; has_children: number }>(limit, offset)
       .map((row) => this.toDocumentRecord(row, row.c));
     return this.fillDepths(rows);
+  }
+
+  /** Lightweight id/title projection (link resolution scans titles without hauling full document content). */
+  listDocumentRefs(limit = 1000): Array<{ id: string; title: string }> {
+    this.requireLimit(limit);
+    return this.stmt(
+      `SELECT d.id AS id, d.title AS title FROM ${this.t.documents} d ORDER BY d.updated_at DESC LIMIT ?`,
+    ).all<{ id: string; title: string }>(limit);
   }
 
   listDocumentChildren(parentId: string | null, limit = 100, offset = 0): DocumentRecord[] {

@@ -14,12 +14,16 @@ import type { AnnQuantization } from './types.js';
 
 interface UsearchIndex {
   add(key: bigint | number, vector: Float32Array): void;
-  remove(key: bigint | number): number;
+  remove(key: bigint | number | Array<bigint | number>): number | number[];
   search(query: Float32Array, count: number): { keys: Iterable<bigint | number>; distances: Iterable<number> };
   save(path: string): void;
   load(path: string): void;
   size(): number;
-  clear(): void;
+  // NOTE: the usearch JS binding exposes neither clear() nor dispose();
+  // a discarded Index's native arena is only reclaimed by GC finalizers,
+  // which runtimes may not run promptly. Rebuilds therefore reuse the
+  // same native index (remove-all + re-add) instead of allocating a new
+  // one per rebuild — allocating fresh leaked ~index-size per rebuild.
 }
 
 interface UsearchModule {
@@ -50,6 +54,17 @@ export class AnnIndex {
   private dirty = 0;
   private readonly saveEveryOps: number;
   private loadedVersion: number | null = null;
+  /**
+   * Keys currently in the native index, when known. Tracked so rebuilds
+   * and clears can empty the SAME native index via remove() instead of
+   * allocating a fresh one (the binding has no dispose/clear, and a
+   * discarded index's arena is only reclaimed by GC finalizers).
+   * Unknown after loading from disk (keys are not persisted separately);
+   * the first rebuild then falls back to a fresh index and starts
+   * tracking.
+   */
+  private keys = new Set<bigint>();
+  private keysKnown = false;
 
   private constructor(
     readonly dimensions: number,
@@ -141,7 +156,9 @@ export class AnnIndex {
         const fresh = new module.Index({ dimensions: options.dimensions, metric: 'cos', quantization, efConstruction: 128 });
         for (const row of options.loadAll()) {
           fresh.add(row.rowid, row.vector);
+          ann.keys.add(row.rowid);
         }
+        ann.keysKnown = true;
         ann.index = fresh;
         ann.dirty = 1;
         ann.flush(true);
@@ -166,12 +183,41 @@ export class AnnIndex {
     );
   }
 
-  /** Rebuilds the in-memory index from stored rows and persists it. */
+  /** Removes many keys from the native index (batched; the binding accepts key arrays). */
+  private removeKeys(keys: bigint[]): void {
+    if (!this.index || keys.length === 0) return;
+    for (let i = 0; i < keys.length; i += 8192) {
+      try {
+        this.index.remove(keys.slice(i, i + 8192));
+      } catch {
+        /* best effort: missing keys are fine */
+      }
+    }
+  }
+
+  /**
+   * Rebuilds the in-memory index from stored rows and persists it.
+   * Reuses the existing native index (remove-all + re-add) when its keys
+   * are tracked: allocating a fresh Index per rebuild leaked roughly
+   * one index-size of native memory each time, because the usearch JS
+   * binding offers no dispose/clear to release the discarded index.
+   */
   rebuild(rows: Array<{ rowid: bigint; vector: Float32Array }>): void {
     if (!usearchModule || !this.index) return;
-    const fresh = new usearchModule.Index({ dimensions: this.dimensions, metric: 'cos', quantization: this.quantization, efConstruction: 128 });
-    for (const row of rows) fresh.add(row.rowid, row.vector);
-    this.index = fresh;
+    if (this.keysKnown) {
+      this.removeKeys([...this.keys]);
+      this.keys.clear();
+      for (const row of rows) {
+        this.index.add(row.rowid, row.vector);
+        this.keys.add(row.rowid);
+      }
+    } else {
+      const fresh = new usearchModule.Index({ dimensions: this.dimensions, metric: 'cos', quantization: this.quantization, efConstruction: 128 });
+      for (const row of rows) fresh.add(row.rowid, row.vector);
+      this.index = fresh;
+      this.keys = new Set(rows.map((r) => r.rowid));
+      this.keysKnown = true;
+    }
     this.dirty = 1;
     this.loadedVersion = this.dataVersionProvider?.() ?? null;
     this.flush(true);
@@ -185,13 +231,19 @@ export class AnnIndex {
       /* not present yet */
     }
     this.index.add(rowid, vector);
+    if (this.keysKnown) this.keys.add(rowid);
     this.markDirty();
   }
 
   remove(rowid: bigint): void {
     if (!this.index) return;
     try {
-      if (this.index.remove(rowid) > 0) this.markDirty();
+      const result = this.index.remove(rowid);
+      const removed = Array.isArray(result) ? result.reduce((sum, n) => sum + n, 0) : result;
+      if (removed > 0) {
+        this.markDirty();
+        if (this.keysKnown) this.keys.delete(rowid);
+      }
     } catch {
       /* absent */
     }
@@ -199,7 +251,16 @@ export class AnnIndex {
 
   clear(): void {
     if (!this.index) return;
-    this.index.clear();
+    if (this.keysKnown) {
+      this.removeKeys([...this.keys]);
+      this.keys.clear();
+    } else if (usearchModule) {
+      // Keys unknown (loaded from disk): no way to empty in place, so
+      // swap in a fresh empty index (a rare path; one arena per clear).
+      this.index = new usearchModule.Index({ dimensions: this.dimensions, metric: 'cos', quantization: this.quantization, efConstruction: 128 });
+      this.keys = new Set();
+      this.keysKnown = true;
+    }
     this.markDirty();
     this.flush(true);
   }

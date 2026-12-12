@@ -38,6 +38,11 @@ export class HealthStore {
     if (!statement) {
       statement = this.db.prepare(sql);
       this.stmts.set(sql, statement);
+      while (this.stmts.size > 512) {
+        const oldest = this.stmts.keys().next().value;
+        if (oldest === undefined) break;
+        this.stmts.delete(oldest);
+      }
     }
     return statement;
   }

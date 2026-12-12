@@ -69,6 +69,14 @@ export class FallbackEmbeddingProvider implements EmbeddingProvider {
       return this.fallback.embedImage(image);
     }
   }
+
+  /** Disposes both legs (native sessions reload lazily on next use). */
+  async dispose(): Promise<void> {
+    await Promise.allSettled([
+      Promise.resolve().then(() => this.primary.dispose?.()),
+      Promise.resolve().then(() => this.fallback.dispose?.()),
+    ]);
+  }
 }
 
 export { HashEmbeddingProvider };

@@ -83,7 +83,13 @@ const PAGE = `<!doctype html>
       box.append(hit);
     }
   }
-  document.getElementById('q').addEventListener('input', () => { runSearch().catch(showErr); });
+  let searchTimer;
+  document.getElementById('q').addEventListener('input', () => {
+    // Debounce: every search runs a full model inference + recall, so
+    // firing per keystroke pins CPU/GPU while the user is still typing.
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => { runSearch().catch(showErr); }, 250);
+  });
   function showErr(e) { const box = document.getElementById('results'); box.replaceChildren(el('div', 'err', String(e.message || e))); }
   loadStats().catch(showErr);
   runSearch().catch(showErr);

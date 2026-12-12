@@ -297,12 +297,14 @@ async function main(): Promise<number> {
       }
       console.log(`${sample.sample_id}: ingested ${turns.length} turns, ${sample.qa.length} questions`);
     } finally {
-      mem.close();
+      // The provider is shared across all samples: keep its session loaded.
+      mem.close({ disposeProvider: false });
       rmSync(dbPath, { force: true });
       rmSync(`${dbPath}-wal`, { force: true });
       rmSync(`${dbPath}-shm`, { force: true });
     }
   }
+  await provider.dispose?.();
 
   const rows = existsSync(resultsPath)
     ? readFileSync(resultsPath, 'utf8').split(/\r?\n/).filter((l) => l.trim()).map((l) => JSON.parse(l) as RawResult)

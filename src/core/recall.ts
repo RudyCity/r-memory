@@ -41,6 +41,8 @@ export interface RecallDeps {
   cache: RecallCache;
   /** SQLite data_version probe for cross-instance cache freshness (optional). */
   getDataVersion?: () => number;
+  /** Memoized query-text embedding (optional; falls back to provider.embedText). */
+  embedQueryText?: (text: string) => Promise<number[]>;
 }
 
 const RECALL_STRATEGIES: readonly RecallStrategy[] = ['fusion', 'vector', 'fts5', 'hybrid', 'graph'];
@@ -230,8 +232,13 @@ export async function executeRecall(deps: RecallDeps, options: RecallOptions): P
   if (!candidateSet) {
     let queryEmbedding: number[] | undefined;
     if (needsVector && !pastDeadline()) {
+      // Memoized embedding only without a deadline: deadline semantics are
+      // wall-clock based (legs skipped once the budget expires), and an
+      // instant memo hit would change which legs run under the budget.
       queryEmbedding = isTextQuery
-        ? await deps.provider.embedText(options.query as string, 'query')
+        ? await (deps.embedQueryText && options.deadlineMs === undefined
+            ? deps.embedQueryText(options.query as string)
+            : deps.provider.embedText(options.query as string, 'query'))
         : await deps.provider.embedImage(options.query as Buffer | Uint8Array);
     }
     const vectorHits: CachedHit[] = needsVector && queryEmbedding && !pastDeadline()
@@ -243,7 +250,10 @@ export async function executeRecall(deps: RecallDeps, options: RecallOptions): P
     candidateSet = { vectorHits, lexicalHits };
     // Never cache a deadline-truncated set: it is incomplete by
     // construction and would poison later identical-mode calls.
-    if (!pastDeadline()) deps.cache.set(key, candidateSet);
+    // Also skip very large candidate sets: each cached entry retains
+    // full Memory objects, so caching a limit=10000 recall (40k+
+    // candidates) would pin tens of MB per entry for the TTL window.
+    if (!pastDeadline() && candidateLimit <= 1024) deps.cache.set(key, candidateSet);
   }
 
   const candidates = new Map<string, Candidate>();

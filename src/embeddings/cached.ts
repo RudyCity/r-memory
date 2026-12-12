@@ -35,6 +35,9 @@ export class CachedEmbeddingProvider implements EmbeddingProvider {
   private db: SqliteDriver;
   private getStmt: PreparedStatement;
   private setStmt: PreparedStatement;
+  private deleteStmt: PreparedStatement;
+  private evictStmt: PreparedStatement;
+  private countStmt: PreparedStatement;
   private inflight = new Map<string, Promise<number[]>>();
   private closed = false;
   private maxEntries: number;
@@ -60,13 +63,16 @@ export class CachedEmbeddingProvider implements EmbeddingProvider {
     this.setStmt = this.db.prepare(
       'INSERT INTO embedding_cache (cache_key, embedding, created_at) VALUES (?, ?, ?) ON CONFLICT(cache_key) DO UPDATE SET embedding = excluded.embedding, created_at = excluded.created_at',
     );
+    this.deleteStmt = this.db.prepare('DELETE FROM embedding_cache WHERE cache_key = ?');
+    this.evictStmt = this.db.prepare('DELETE FROM embedding_cache WHERE cache_key IN (SELECT cache_key FROM embedding_cache ORDER BY created_at ASC LIMIT ?)');
+    this.countStmt = this.db.prepare('SELECT COUNT(*) AS c FROM embedding_cache');
   }
 
   private read(key: string): number[] | undefined {
     const row = this.getStmt.get<{ embedding: Uint8Array; created_at: number }>(key);
     if (!row?.embedding) return undefined;
     if (this.ttlMs > 0 && Date.now() - row.created_at > this.ttlMs) {
-      this.db.prepare('DELETE FROM embedding_cache WHERE cache_key = ?').run(key);
+      this.deleteStmt.run(key);
       return undefined;
     }
     const bytes = row.embedding;
@@ -80,7 +86,7 @@ export class CachedEmbeddingProvider implements EmbeddingProvider {
     if (this.maxEntries > 0) {
       const excess = this.size() - this.maxEntries;
       if (excess > 0) {
-        this.db.prepare('DELETE FROM embedding_cache WHERE cache_key IN (SELECT cache_key FROM embedding_cache ORDER BY created_at ASC LIMIT ?)').run(excess);
+        this.evictStmt.run(excess);
       }
     }
   }
@@ -150,7 +156,7 @@ export class CachedEmbeddingProvider implements EmbeddingProvider {
 
   /** Number of cached embeddings. */
   size(): number {
-    const row = this.db.prepare('SELECT COUNT(*) AS c FROM embedding_cache').get<{ c: number }>();
+    const row = this.countStmt.get<{ c: number }>();
     return row?.c ?? 0;
   }
 
@@ -162,5 +168,10 @@ export class CachedEmbeddingProvider implements EmbeddingProvider {
     if (this.closed) return;
     this.closed = true;
     this.db.close();
+  }
+
+  /** Releases the inner provider's native resources. The cache database itself is released by `close()`. */
+  async dispose(): Promise<void> {
+    await this.inner.dispose?.();
   }
 }

@@ -22,6 +22,11 @@ export class AuditStore {
     if (!statement) {
       statement = this.db.prepare(sql);
       this.stmts.set(sql, statement);
+      while (this.stmts.size > 512) {
+        const oldest = this.stmts.keys().next().value;
+        if (oldest === undefined) break;
+        this.stmts.delete(oldest);
+      }
     }
     return statement;
   }
@@ -167,6 +172,12 @@ export class AuditStore {
 
   hasTombstone(hash: string): boolean {
     return this.stmt(`SELECT 1 AS one FROM ${this.t.tombstones} WHERE hash = ?`).get(hash) !== undefined;
+  }
+
+  /** One tombstone by content hash (indexed lookup; avoids materializing every tombstone on the write path). */
+  getTombstone(hash: string): { reason: string | null } | null {
+    const row = this.stmt(`SELECT reason FROM ${this.t.tombstones} WHERE hash = ?`).get<{ reason: string | null }>(hash);
+    return row ? { reason: row.reason } : null;
   }
 
   listTombstones(): Tombstone[] {

@@ -233,4 +233,49 @@ describe('ANN (usearch HNSW) backend', () => {
       engine.cleanup();
     }
   });
+
+  it("ann: 'auto' enables at the default 2,000-row threshold", async () => {
+    if (!(await usearchAvailable())) return;
+    const dir = mkdtempSync(join(tmpdir(), 'rmemory-ann-'));
+    const dbPath = join(dir, 'ann.db');
+    try {
+      const seed = new SQLiteStore(dbPath, 'memories', 8, { ann: false });
+      const rows = Array.from({ length: 2100 }, (_, i) => ({
+        id: `d-${i}`,
+        content: `default threshold ${i}`,
+        embedding: unitVector(i % 8, 8),
+        metadata: {},
+      }));
+      for (let base = 0; base < rows.length; base += 700) seed.insertMemories(rows.slice(base, base + 700));
+      seed.close();
+
+      const auto = new SQLiteStore(dbPath, 'memories', 8, { ann: 'auto' });
+      expect(auto.getIsAnnEnabled()).toBe(true);
+      auto.close();
+    } finally {
+      removeDir(dir);
+    }
+  }, 60_000);
+
+  it('clear() empties the ANN index without throwing (binding has no clear())', async () => {
+    if (!(await usearchAvailable())) return;
+    const dir = mkdtempSync(join(tmpdir(), 'rmemory-ann-'));
+    const dbPath = join(dir, 'ann.db');
+    try {
+      const store = new SQLiteStore(dbPath, 'memories', 8, { ann: true });
+      store.insertMemories([
+        { id: 'a', content: 'alpha', embedding: [1, 0, 0, 0, 0, 0, 0, 0], metadata: {} },
+        { id: 'b', content: 'beta', embedding: [0, 1, 0, 0, 0, 0, 0, 0], metadata: {} },
+      ]);
+      expect(store.getIsAnnEnabled()).toBe(true);
+      expect(() => store.clear()).not.toThrow();
+      expect(store.queryVector([1, 0, 0, 0, 0, 0, 0, 0], 5)).toEqual([]);
+      // Index stays usable after clear + reinsert (same native index reused).
+      store.insertMemories([{ id: 'c', content: 'gamma', embedding: [1, 0, 0, 0, 0, 0, 0, 0], metadata: {} }]);
+      expect(store.queryVector([1, 0, 0, 0, 0, 0, 0, 0], 5).map((h) => h.memory.id)).toEqual(['c']);
+      store.close();
+    } finally {
+      removeDir(dir);
+    }
+  }, 30_000);
 });

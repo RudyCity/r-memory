@@ -210,10 +210,17 @@ const DEFAULT_SCHEDULER: Required<SchedulerOptions> = {
  */
 export function startScheduler(mem: RMemory, options: SchedulerOptions): () => void {
   const timers: ReturnType<typeof setInterval>[] = [];
+  const running = new Set<string>();
   const run = (label: string, fn: () => Promise<unknown>): void => {
-    void fn().catch((error: unknown) => {
-      console.error(`r-memory-serve scheduler ${label} failed:`, error instanceof Error ? error.message : String(error));
-    });
+    // A tick slower than its interval must not stack concurrent runs of
+    // the same job (each extract/dream pass embeds and scans the store).
+    if (running.has(label)) return;
+    running.add(label);
+    void fn()
+      .catch((error: unknown) => {
+        console.error(`r-memory-serve scheduler ${label} failed:`, error instanceof Error ? error.message : String(error));
+      })
+      .finally(() => running.delete(label));
   };
   const every = (ms: number | undefined, label: string, fn: () => Promise<unknown>): void => {
     if (ms !== undefined && Number.isFinite(ms) && ms > 0) {
@@ -256,7 +263,9 @@ export function createMemoryServer(mem: RMemory, options: MemoryServerOptions = 
       }
 
       if (path === '/health' && method === 'GET') {
-        sendJson(res, 200, { ok: true, version: mem.stats().dimensions > 0 ? 'ready' : 'starting' });
+        // Cheap liveness answer: stats() runs a dozen COUNT(*) queries and
+        // health is polled constantly by agents/monitors.
+        sendJson(res, 200, { ok: true, version: 'ready' });
         return;
       }
       let role: 'admin' | 'readonly' = 'admin';

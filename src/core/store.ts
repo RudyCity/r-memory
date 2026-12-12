@@ -216,7 +216,12 @@ export class SQLiteStore {
   private annRef: { current: AnnIndex | null } = { current: null };
   private annRequested = false;
   private annAuto = false;
-  private annAutoThreshold = 20000;
+  // Default auto-enable threshold. At 2,000 rows the exact vec0 scan
+  // already costs tens of ms per query (measured ~27ms at 10k×384d)
+  // while ANN candidate generation is ~0.1ms with exact rescoring;
+  // measured top-10 overlap vs exact at 2,000 vectors was 1.000.
+  private annAutoThreshold = 2000;
+  private annOpsSinceCheck = 0;
   private annQuantization: import('./types.js').AnnQuantization = 'i8';
   private secureFilePermissions = true;
   private dbPathStr: string;
@@ -231,7 +236,7 @@ export class SQLiteStore {
     this.readOnly = options.readOnly === true;
     this.annRequested = options.ann === true;
     this.annAuto = options.ann === 'auto';
-    this.annAutoThreshold = options.annAutoThreshold ?? 20000;
+    this.annAutoThreshold = options.annAutoThreshold ?? 2000;
     this.annQuantization = options.annQuantization ?? 'i8';
     this.secureFilePermissions = options.secureFilePermissions !== false;
     this.dbPathStr = dbPath;
@@ -270,6 +275,14 @@ export class SQLiteStore {
     if (!statement) {
       statement = this.db.prepare(sql);
       this.stmts.set(sql, statement);
+      // Bound the cache: SQL strings embeds the arity of IN-lists, so an
+      // unbounded map grows (and pins native statements) for the life of
+      // a long-running process. Evict oldest-first beyond the cap.
+      while (this.stmts.size > 512) {
+        const oldest = this.stmts.keys().next().value;
+        if (oldest === undefined) break;
+        this.stmts.delete(oldest);
+      }
     }
     return statement;
   }
@@ -821,6 +834,14 @@ export class SQLiteStore {
    * for the rows returned; only candidate generation is approximate.
    */
   queryVector(queryEmbedding: number[], limit: number, scope: MemoryScope = {}): QueryResult[] {
+    // Lazy auto-promotion: a long-lived store opened below the ANN
+    // threshold starts using the index once the corpus grows past it,
+    // without needing a reopen. The recount inside initAnn() runs at
+    // most once per 1024 vector queries.
+    if (this.annAuto && !this.annIndex && ++this.annOpsSinceCheck >= 1024) {
+      this.annOpsSinceCheck = 0;
+      this.initAnn();
+    }
     if (this.annIndex && this.annIndex.size > 0) {
       try {
         if (this.annIndex.isStale()) {
@@ -1028,15 +1049,22 @@ export class SQLiteStore {
     this.query.attachTagsTo(results);
   }
 
-  recordAccess(ids: string[], kind: 'get' | 'recall'): void {
-    if (ids.length === 0 || this.readOnly) return;
-    const column = kind === 'get' ? 'access_count' : 'recall_count';
+  /** Increments access/recall counters for the given ids; returns the timestamp used. */
+  recordAccess(ids: string[], kind: 'get' | 'recall'): number {
     const now = Date.now();
+    if (ids.length === 0 || this.readOnly) return now;
+    const column = kind === 'get' ? 'access_count' : 'recall_count';
+    const unique = [...new Set(ids)];
     const runTx = this.db.transaction(() => {
-      const update = this.db.prepare(`UPDATE ${this.t.memories} SET ${column} = ${column} + 1, last_accessed_at = ? WHERE id = ?`);
-      for (const id of ids) update.run(now, id);
+      for (let base = 0; base < unique.length; base += 500) {
+        const chunk = unique.slice(base, base + 500);
+        this.stmt(
+          `UPDATE ${this.t.memories} SET ${column} = ${column} + 1, last_accessed_at = ? WHERE id IN (${chunk.map(() => '?').join(', ')})`,
+        ).run(now, ...chunk);
+      }
     });
     runTx();
+    return now;
   }
 
   /**
@@ -1117,6 +1145,10 @@ export class SQLiteStore {
 
   hasTombstone(hash: string): boolean {
     return this.audit.hasTombstone(hash);
+  }
+
+  getTombstone(hash: string): { reason: string | null } | null {
+    return this.audit.getTombstone(hash);
   }
 
   listTombstones(): Tombstone[] {
@@ -1228,6 +1260,10 @@ export class SQLiteStore {
 
   listDocuments(limit = 100, offset = 0): DocumentRecord[] {
     return this.documents.listDocuments(limit, offset);
+  }
+
+  listDocumentRefs(limit = 1000): Array<{ id: string; title: string }> {
+    return this.documents.listDocumentRefs(limit);
   }
 
   deleteDocument(id: string): boolean {

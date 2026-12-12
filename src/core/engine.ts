@@ -8,7 +8,7 @@
  * `SQLiteStore`; all scoring math lives in `scoring.ts`.
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type {
   AgingCleanupResult,
   AgingOptions,
@@ -168,9 +168,19 @@ import {
   type PortabilityDeps,
 } from './portability.js';
 
+/**
+ * Live-engine count per user-supplied provider instance. Several engines
+ * may share one provider (e.g. benchmark harnesses creating one engine
+ * per sample over a single model); the provider's native session must
+ * only be released when the last sharing engine closes.
+ */
+const providerRefCounts = new WeakMap<EmbeddingProvider, number>();
+
 export class RMemory {
   private store: SQLiteStore;
   private provider: EmbeddingProvider;
+  private rootProvider: EmbeddingProvider;
+  private closedFlag = false;
   private collectionName: string;
   private privacyMode: PrivacyMode;
   private boostConfig: BoostConfig;
@@ -180,9 +190,13 @@ export class RMemory {
   private captureMaxPending?: number;
   private dedupeOnInsert = false;
   private dedupeThreshold = 0.95;
+  /** Memoized query embeddings (sha256(text) → vector), capped FIFO. Same query text under different scopes/limits embeds once. */
+  private queryEmbeddingMemo = new Map<string, number[]>();
 
   constructor(config: RMemoryConfig) {
     if (!config || !config.embeddingProvider) throw new TypeError('RMemory requires an embeddingProvider');
+    this.rootProvider = config.embeddingProvider;
+    providerRefCounts.set(config.embeddingProvider, (providerRefCounts.get(config.embeddingProvider) ?? 0) + 1);
     this.provider =
       config.embeddingFallback === true
         ? new FallbackEmbeddingProvider(config.embeddingProvider, new HashEmbeddingProvider(config.embeddingProvider.dimensions))
@@ -208,13 +222,18 @@ export class RMemory {
       if (typeof t !== 'number' || Number.isNaN(t) || t < 0 || t > 1) throw new RangeError('dedupeThreshold must be in [0, 1]');
       this.dedupeThreshold = t;
     }
-    this.store = new SQLiteStore(config.dbPath, this.collectionName, this.provider.dimensions, {
-      readOnly: this.readOnlyFlag,
-      ann: config.ann ?? 'auto',
-      annAutoThreshold: config.annAutoThreshold,
-      annQuantization: config.annQuantization,
-      secureFilePermissions: config.secureFilePermissions,
-    });
+    try {
+      this.store = new SQLiteStore(config.dbPath, this.collectionName, this.provider.dimensions, {
+        readOnly: this.readOnlyFlag,
+        ann: config.ann ?? 'auto',
+        annAutoThreshold: config.annAutoThreshold,
+        annQuantization: config.annQuantization,
+        secureFilePermissions: config.secureFilePermissions,
+      });
+    } catch (error) {
+      providerRefCounts.set(this.rootProvider, Math.max(0, (providerRefCounts.get(this.rootProvider) ?? 1) - 1));
+      throw error;
+    }
   }
 
   private assertWritable(operation: string): void {
@@ -257,6 +276,49 @@ export class RMemory {
       boostConfig: this.boostConfig,
       cache: this.recallCache,
       getDataVersion: () => this.store.dataVersion(),
+      embedQueryText: (text) => this.embedQueryText(text),
+    };
+  }
+
+  /**
+   * Embeds a query text with memoization: repeated recalls of the same
+   * query under different scopes (e.g. room-by-room search) or limits
+   * pay the model inference once. Embeddings are treated as immutable
+   * downstream (encode/decode always copy), so sharing is safe.
+   */
+  private async embedQueryText(text: string): Promise<number[]> {
+    // The memo is part of the recall cache: disabling the cache (or
+    // clearing it) disables/clears memoization too.
+    if (!this.recallCache.enabled) return this.provider.embedText(text, 'query');
+    const key = createHash('sha256').update(text).digest('hex');
+    const hit = this.queryEmbeddingMemo.get(key);
+    if (hit) {
+      // LRU refresh.
+      this.queryEmbeddingMemo.delete(key);
+      this.queryEmbeddingMemo.set(key, hit);
+      return hit;
+    }
+    const embedding = await this.provider.embedText(text, 'query');
+    this.queryEmbeddingMemo.set(key, embedding);
+    while (this.queryEmbeddingMemo.size > 256) {
+      const oldest = this.queryEmbeddingMemo.keys().next().value;
+      if (oldest === undefined) break;
+      this.queryEmbeddingMemo.delete(oldest);
+    }
+    return embedding;
+  }
+
+  /** Provider facade whose query-context embedText goes through the memo (passage embeds pass through). */
+  private queryMemoProvider(): EmbeddingProvider {
+    const inner = this.provider;
+    return {
+      dimensions: inner.dimensions,
+      identity: inner.identity,
+      maxSeqLen: inner.maxSeqLen,
+      embedText: (text, context) => (context === 'query' ? this.embedQueryText(text) : inner.embedText(text, context)),
+      embedTexts: (texts, context) => inner.embedTexts(texts, context),
+      embedImage: (image) => inner.embedImage(image),
+      dispose: () => inner.dispose?.(),
     };
   }
 
@@ -269,9 +331,10 @@ export class RMemory {
     return this.recallCache.stats();
   }
 
-  /** Drops all cached recall candidate sets. */
+  /** Drops all cached recall candidate sets (and memoized query embeddings). */
   clearRecallCache(): void {
     this.recallCache.clear();
+    this.queryEmbeddingMemo.clear();
   }
 
   // --------------------------------------------------------------- write path
@@ -287,9 +350,9 @@ export class RMemory {
 
   private assertNotTombstoned(content: string): void {
     const hash = contentValueHash(content);
-    if (!this.store.hasTombstone(hash)) return;
-    const tombstone = this.store.listTombstones().find((t) => t.hash === hash);
-    throw new RejectedValueError(tombstone?.reason ?? null);
+    const tombstone = this.store.getTombstone(hash);
+    if (!tombstone) return;
+    throw new RejectedValueError(tombstone.reason);
   }
 
   private ensureRoom(slugInput: string, title?: string): Room {
@@ -318,7 +381,7 @@ export class RMemory {
   private resolveWikilinks(content: string): WikilinkRef[] {
     const targets = parseWikilinks(content);
     if (targets.length === 0) return [];
-    const docs = this.listDocuments({ limit: 1000 });
+    const docs = this.store.listDocumentRefs(1000);
     return targets.map((target) => {
       const wanted = slugifyTitle(target);
       const hit =
@@ -549,8 +612,14 @@ export class RMemory {
   get(id: string): Memory | null {
     const existing = this.store.getMemory(id);
     if (!existing) return null;
-    this.store.recordAccess([id], 'get');
-    return this.store.getMemory(id) ?? existing;
+    const now = this.store.recordAccess([id], 'get');
+    // Reflect the just-recorded access without a second fetch
+    // (recordAccess is a no-op for read-only engines, so don't mutate then).
+    if (!this.readOnlyFlag) {
+      existing.accessCount += 1;
+      existing.lastAccessedAt = now;
+    }
+    return existing;
   }
 
   /** Lists memories (active by default) with optional room/tag/type filters. */
@@ -862,7 +931,7 @@ export class RMemory {
   }
 
   async searchDocuments(query: string, options: { limit?: number } = {}): Promise<DocumentSearchResult[]> {
-    return searchDocumentChunks(this.store, this.provider, query, options);
+    return searchDocumentChunks(this.store, this.queryMemoProvider(), query, options);
   }
 
   getDocument(id: string): import('./types.js').DocumentRecord | null {
@@ -1029,7 +1098,7 @@ export class RMemory {
 
   /** Semantic + keyword search restricted to indexed skill files. */
   async searchSkills(query: string, options: { limit?: number } = {}): Promise<DocumentSearchResult[]> {
-    return searchSkillsOf({ store: this.store, provider: this.provider, privacyMode: this.privacyMode }, query, options);
+    return searchSkillsOf({ store: this.store, provider: this.queryMemoProvider(), privacyMode: this.privacyMode }, query, options);
   }
 
   // ------------------------------------------------------- batch & bulk verbs
@@ -1141,7 +1210,7 @@ export class RMemory {
 
   /** Documents most similar to a target document (by id) or to free text, using mean chunk vectors. */
   async documentSimilar(target: string, options: { limit?: number; threshold?: number } = {}): Promise<DocumentSimilarityResult[]> {
-    return documentSimilarOf(this.store, this.provider, target, options);
+    return documentSimilarOf(this.store, this.queryMemoProvider(), target, options);
   }
 
   /** Pairs of documents whose mean vectors are near-duplicates (default cosine = 0.92). */
@@ -1292,13 +1361,13 @@ export class RMemory {
 
   /** Semantic-cache lookup by query similarity within a distance threshold. */
   async getSemanticCache(queryText: string, threshold = 0.05): Promise<string | null> {
-    const queryEmbedding = await this.provider.embedText(queryText, 'query');
+    const queryEmbedding = await this.embedQueryText(queryText);
     return this.store.getCache(queryEmbedding, threshold);
   }
 
   async setSemanticCache(queryText: string, responseText: string, ttlSeconds = 3600): Promise<void> {
 
-    this.assertWritable('write the semantic cache');    const queryEmbedding = await this.provider.embedText(queryText, 'query');
+    this.assertWritable('write the semantic cache');    const queryEmbedding = await this.embedQueryText(queryText);
     this.store.setCache(queryText, responseText, queryEmbedding, ttlSeconds);
   }
 
@@ -1314,10 +1383,34 @@ export class RMemory {
     this.store.clear();
   }
 
-  /** Idempotent: safe to call more than once. */
-  close(): void {
+  /**
+   * Idempotent: safe to call more than once. Closes the store and,
+   * unless `{ disposeProvider: false }` is passed, releases the
+   * embedding provider's native resources (ONNX sessions, GPU buffers,
+   * thread pools) when this was the last live engine sharing that
+   * provider instance. Engines that share one provider across many
+   * short-lived instances (benchmark harnesses creating an engine per
+   * sample) should pass `{ disposeProvider: false }` per engine and
+   * call `provider.dispose()` once when done — otherwise the model
+   * reloads on every engine. Disposal is fire-and-forget because
+   * `close()` is synchronous; local providers reload lazily if the
+   * same instance is reused afterwards.
+   */
+  close(options: { disposeProvider?: boolean } = {}): void {
+    if (this.closedFlag) return;
+    this.closedFlag = true;
     this.store.close();
     this.embeddingCache?.close();
+    if (options.disposeProvider === false) return;
+    const remaining = Math.max(0, (providerRefCounts.get(this.rootProvider) ?? 1) - 1);
+    providerRefCounts.set(this.rootProvider, remaining);
+    if (remaining > 0) return;
+    try {
+      const disposed = this.provider.dispose?.();
+      if (disposed) void Promise.resolve(disposed).catch(() => {});
+    } catch {
+      /* provider disposal is best-effort */
+    }
   }
 
   isVectorExtensionLoaded(): boolean {
