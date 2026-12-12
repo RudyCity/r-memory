@@ -30,10 +30,30 @@ interface UsearchModule {
   Index: new (options: { dimensions: number; metric: 'cos'; quantization: AnnQuantization; efConstruction?: number }) => UsearchIndex;
 }
 
-/** Loaded once at module init (top-level await, same pattern as the SQLite driver); null when unavailable. */
-export const usearchModule: UsearchModule | null = await import('usearch')
-  .then((m) => m as unknown as UsearchModule)
-  .catch(() => null);
+/**
+ * Lazily loaded usearch binding; null until `loadUsearchModule()`
+ * resolves (and permanently null when unavailable). Loading is
+ * deliberately NOT a top-level await: it deadlocks `bun build
+ * --compile` binaries at startup and taxes every CLI invocation
+ * (e.g. `--help`) with a native-module import it may not need.
+ * Callers that need the binding await `loadUsearchModule()` first;
+ * `AnnIndex.open` returns null while it is still null.
+ */
+export let usearchModule: UsearchModule | null = null;
+let usearchLoadPromise: Promise<UsearchModule | null> | null = null;
+
+export function loadUsearchModule(): Promise<UsearchModule | null> {
+  usearchLoadPromise ??= import('usearch')
+    .then((m) => {
+      usearchModule = m as unknown as UsearchModule;
+      return usearchModule;
+    })
+    .catch(() => {
+      usearchModule = null;
+      return null;
+    });
+  return usearchLoadPromise;
+}
 
 export interface AnnSearchHit {
   rowid: bigint;

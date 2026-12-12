@@ -650,9 +650,17 @@ Beyond-uteke improvements (not just parity):
 - **Single-binary experiment (negative result)**: `bun build
   --compile` produces a 90 MB binary but it hangs at startup
   (top-level `await import('usearch')` in `ann.ts` deadlocks under
-  `--compile`; even `--help` never returns). Shipping single
-  binaries needs the usearch load made lazy/async first — deferred,
-  documented here rather than silently dropped.
+  `--compile`; even `--help` never returns). The usearch load was
+  since made lazy/async (no top-level await; `loadUsearchModule()`),
+  which fixes the compiled `--help` hang and speeds normal CLI
+  startup, but store-opening commands still hang in the compiled
+  binary (native `usearch`/`sqlite-vec` bindings cannot load from
+  the compiled context — verified in-repo and isolated alike).
+  Shipping true single binaries needs those bindings loaded
+  differently (e.g. stripped-down JS-fallback-only builds); deferred
+  and documented here rather than silently dropped. The supported
+  distribution paths remain npm/bun packages, the Docker image, and
+  the install scripts.
 - **Mutation-lite expansion**: `privacy.ts` run added (10/11 killed,
   90.9%; sole survivor is a proven-equivalent guard flip), and the
   mutation finder now skips comment lines (operators inside JSDoc

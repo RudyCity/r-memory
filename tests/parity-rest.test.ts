@@ -219,6 +219,9 @@ describe('ANN quantization option', () => {
       { id: 'q1', content: 'alpha', embedding: unitVector(0, 8), metadata: {} },
       { id: 'q2', content: 'beta', embedding: unitVector(1, 8), metadata: {} },
     ]);
+    for (let i = 0; i < 300 && !store.getIsAnnEnabled(); i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
     expect(store.getIsAnnEnabled()).toBe(true);
     const hits = store.queryVector(unitVector(0, 8), 2);
     expect(hits.map((h) => h.memory.id)).toContain('q1');

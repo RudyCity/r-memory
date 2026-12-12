@@ -27,6 +27,14 @@ async function usearchAvailable(): Promise<boolean> {
   }
 }
 
+/** ANN now loads lazily (async): poll until the index reports enabled. */
+async function waitForAnn(check: () => boolean): Promise<void> {
+  for (let i = 0; i < 300; i++) {
+    if (check()) return;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
 /** Deterministic pseudo-random unit vectors (mulberry32). */
 function randomUnitVector(rand: () => number, dims: number): number[] {
   const vector = Array.from({ length: dims }, () => rand() * 2 - 1);
@@ -68,6 +76,7 @@ describe('ANN (usearch HNSW) backend', () => {
       for (let base = 0; base < rows.length; base += batch) {
         store.insertMemories(rows.slice(base, base + batch));
       }
+      await waitForAnn(() => store.getIsAnnEnabled());
       expect(store.getIsAnnEnabled()).toBe(true);
 
       const annHits = store.queryVector(query, 5);
@@ -102,6 +111,7 @@ describe('ANN (usearch HNSW) backend', () => {
       first.close();
 
       const second = new SQLiteStore(dbPath, 'memories', 8, { ann: true });
+      await waitForAnn(() => second.getIsAnnEnabled());
       expect(second.getIsAnnEnabled()).toBe(true);
       expect(second.queryVector([1, 0, 0, 0, 0, 0, 0, 0], 1)[0].memory.id).toBe('a');
       second.close();
@@ -123,6 +133,7 @@ describe('ANN (usearch HNSW) backend', () => {
       const { mem } = engine;
       const a = await mem.remember({ content: 'ann engine anchor ferrycrossing', embedding: unitVector(0, 32) });
       const b = await mem.remember({ content: 'ann engine duplicate ferrycrossing', embedding: unitVector(0, 32) });
+      await waitForAnn(() => mem.stats().annEnabled === true);
       expect(mem.stats().annEnabled).toBe(true);
       expect(mem.edgesFor(b).some((e) => e.relation === 'possible_duplicate' && (e.targetId === a || e.sourceId === a))).toBe(true);
       const hits = await mem.recall({ query: 'ferrycrossing', strategy: 'vector', limit: 2 });
@@ -214,6 +225,7 @@ describe('ANN (usearch HNSW) backend', () => {
       below.close();
 
       const above = new SQLiteStore(dbPath, 'memories', 8, { ann: 'auto', annAutoThreshold: 10 });
+      await waitForAnn(() => above.getIsAnnEnabled());
       expect(above.getIsAnnEnabled()).toBe(true);
       above.close();
     } finally {
@@ -250,6 +262,7 @@ describe('ANN (usearch HNSW) backend', () => {
       seed.close();
 
       const auto = new SQLiteStore(dbPath, 'memories', 8, { ann: 'auto' });
+      await waitForAnn(() => auto.getIsAnnEnabled());
       expect(auto.getIsAnnEnabled()).toBe(true);
       auto.close();
     } finally {
@@ -267,6 +280,7 @@ describe('ANN (usearch HNSW) backend', () => {
         { id: 'a', content: 'alpha', embedding: [1, 0, 0, 0, 0, 0, 0, 0], metadata: {} },
         { id: 'b', content: 'beta', embedding: [0, 1, 0, 0, 0, 0, 0, 0], metadata: {} },
       ]);
+      await waitForAnn(() => store.getIsAnnEnabled());
       expect(store.getIsAnnEnabled()).toBe(true);
       expect(() => store.clear()).not.toThrow();
       expect(store.queryVector([1, 0, 0, 0, 0, 0, 0, 0], 5)).toEqual([]);
