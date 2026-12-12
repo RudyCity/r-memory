@@ -232,6 +232,21 @@ export class GraphStore {
       .map((r) => r.room_slug);
   }
 
+  /** Batch room lookup for hit decoration (rooms-on-hits). */
+  roomsForMemories(memoryIds: string[]): Map<string, string[]> {
+    const out = new Map<string, string[]>();
+    if (memoryIds.length === 0) return out;
+    const rows = this.stmt(
+      `SELECT memory_id, room_slug FROM ${this.t.roomMemories} WHERE memory_id IN (${memoryIds.map(() => '?').join(', ')}) ORDER BY memory_id ASC, room_slug ASC`,
+    ).all<{ memory_id: string; room_slug: string }>(...memoryIds);
+    for (const row of rows) {
+      const list = out.get(row.memory_id) ?? [];
+      list.push(row.room_slug);
+      out.set(row.memory_id, list);
+    }
+    return out;
+  }
+
   deleteRoom(slug: string): boolean {
     const canonical = this.resolveRoomSlug(slug);
     const runTx = this.db.transaction(() => {

@@ -66,8 +66,12 @@ export function validateAuthor(author: unknown): string {
 export function validateRoomSlug(slug: unknown): string {
   if (typeof slug !== 'string') throw new TypeError('room slug must be a string');
   const normalized = slug.trim().toLowerCase();
+  // Optional `category:title` form (category: a-z0-9-, title: slug body).
+  if (/^[a-z0-9][a-z0-9-]{0,31}:[a-z0-9][a-z0-9._-]{0,62}$/.test(normalized) && normalized.length <= 64) {
+    return normalized;
+  }
   if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(normalized)) {
-    throw new TypeError('Invalid room slug: use up to 64 chars of a-z, 0-9, dot, underscore or hyphen, starting alphanumeric');
+    throw new TypeError('Invalid room slug: use up to 64 chars of a-z, 0-9, dot, underscore or hyphen, starting alphanumeric (optionally category:title)');
   }
   return normalized;
 }

@@ -34,6 +34,7 @@ export interface StoreTables {
   chunksFts: string;
   observations: string;
   skills: string;
+  skillLedger: string;
 }
 
 /** Raw memories-table row as read back from SQLite. */
@@ -90,6 +91,7 @@ export function buildStoreTables(collectionName: string): StoreTables {
     chunksFts: `documents_fts_${collectionName}`,
     observations: `observations_${collectionName}`,
     skills: `skills_${collectionName}`,
+    skillLedger: `skill_ledger_${collectionName}`,
   };
 }
   export function schemaVersionOf(db: SqliteDriver, collection: string): number {
@@ -184,6 +186,11 @@ export function buildStoreTables(collectionName: string): StoreTables {
         usage_count INTEGER NOT NULL DEFAULT 0, approved INTEGER NOT NULL DEFAULT 0,
         indexed_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS ${t.skillLedger} (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL, action TEXT NOT NULL,
+        detail TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_${t.skillLedger}_slug ON ${t.skillLedger}(slug, seq);
       CREATE TABLE IF NOT EXISTS rmemory_maintenance_checkpoints (
         job TEXT PRIMARY KEY, cursor_rowid INTEGER NOT NULL, updated_at INTEGER NOT NULL
       );

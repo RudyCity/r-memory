@@ -4,7 +4,7 @@
  * an attempts counter; extraction itself lives in capture.ts.
  */
 
-import type { CaptureStatus, Observation, ObservationStatus } from './types.js';
+import type { CaptureSessionSummary, CaptureStatus, Observation, ObservationStatus } from './types.js';
 import type { PreparedStatement, SqliteDriver } from '../database/driver.js';
 import type { StoreTables } from './store-schema.js';
 
@@ -195,6 +195,37 @@ export class CaptureStore {
   /** Returns a claimed observation to pending (attempts already incremented at claim). */
   releaseObservation(id: string, error: string | null): void {
     this.stmt(`UPDATE ${this.t.observations} SET status = 'pending', error = ? WHERE id = ?`).run(error, id);
+  }
+
+  /** Per-session turn counts and time bounds, most recent session first. */
+  listCaptureSessions(): CaptureSessionSummary[] {
+    return this.stmt(
+      `SELECT session_id,
+         COUNT(*) AS turns,
+         MIN(captured_at) AS first_at,
+         MAX(captured_at) AS last_at,
+         SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) AS done,
+         SUM(CASE WHEN status = 'pending' OR status = 'extracting' THEN 1 ELSE 0 END) AS pending,
+         SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed
+       FROM ${this.t.observations} GROUP BY session_id ORDER BY last_at DESC, session_id ASC`,
+    ).all<{ session_id: string; turns: number; first_at: number; last_at: number; done: number; pending: number; failed: number }>()
+      .map((r) => ({
+        sessionId: r.session_id,
+        turns: r.turns,
+        firstCapturedAt: r.first_at,
+        lastCapturedAt: r.last_at,
+        done: r.done,
+        pending: r.pending,
+        failed: r.failed,
+      }));
+  }
+
+  /** Turns of one capture session, oldest first (viewer timeline). */
+  listSessionTurns(sessionId: string, limit = 200): Observation[] {
+    const bounded = Math.max(1, Math.min(10000, Math.floor(limit) || 200));
+    return this.stmt(
+      `SELECT ${OBS_COLUMNS} FROM ${this.t.observations} WHERE session_id = ? ORDER BY captured_at ASC, rowid ASC LIMIT ?`,
+    ).all<ObservationRow>(sessionId, bounded).map((row) => this.toObservation(row));
   }
 
   statusCounts(): CaptureStatus {

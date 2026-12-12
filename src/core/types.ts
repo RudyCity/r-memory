@@ -122,6 +122,8 @@ export interface QueryResult {
   score?: number;
   similarity?: number;
   explain?: RecallExplanation;
+  /** Room slugs this memory is filed in (populated on recall/search hits). */
+  rooms?: string[];
   /** Documents linked from the hit memory via `[[wikilinks]]`; only with `recall({ enrich: true })`. */
   enrichedDocuments?: EnrichedDocumentRef[];
 }
@@ -254,6 +256,11 @@ export interface RMemoryConfig {
   annQuantization?: AnnQuantization;
   /** Owner-only (0600) permissions on database/sidecar files, best-effort (default: true). */
   secureFilePermissions?: boolean;
+  /**
+   * Require room ids in `category:title` form on create/rename/first
+   * write (default: false — plain slugs and category:title both pass).
+   */
+  requireRoomCategoryTitle?: boolean;
   /**
    * Capture-queue backpressure: when set, `capture()` throws once
    * pending+extracting observations reach this cap (duplicate turns are
@@ -423,6 +430,8 @@ export interface UnifiedSearchResult {
   distance: number;
   similarity?: number;
   memory?: Memory;
+  /** Room slugs for memory-kind hits (populated like QueryResult.rooms). */
+  rooms?: string[];
   document?: DocumentRecord;
   chunk?: DocumentChunk;
   parentContent?: string | null;
@@ -799,6 +808,17 @@ export interface ConsolidateOptions {
    * semantics are unchanged.
    */
   segmentChars?: number;
+  /**
+   * Segment-level planner: cluster individual segments (from
+   * `segmentChars` splitting) across memories instead of whole
+   * memories. A source memory is deleted only when every one of its
+   * segments was consumed by a merged cluster; partially consumed
+   * sources are kept. Requires embeddings for segment texts; the
+   * whole-corpus unit set is materialized in memory (capped), so use
+   * `filter` to scope large corpora. Checkpoint/resume does not apply
+   * to this path.
+   */
+  segmentPlanner?: boolean;
 }
 
 export interface ConsolidateProgress {
@@ -932,7 +952,16 @@ export interface ImportResult {
   skippedDuplicates: number;
   skippedTombstoned: number;
   skippedSecrets: number;
+  /** Rows skipped because a soft-deleted copy exists (only with skipDeprecatedCopies). */
+  skippedDeprecated: number;
   errors: string[];
+}
+
+export interface ImportJsonlOptions {
+  /** Store rows without embeddings; fill later with embedPending(). */
+  deferEmbed?: boolean;
+  /** Skip rows whose content/id matches a soft-deleted memory instead of resurrecting it. */
+  skipDeprecatedCopies?: boolean;
 }
 
 /** Structural bundle moved by `exportAll()` / `importAll()` (vectors are rebuilt on import). Version 4 adds tombstones, timeline, observations, and the skill registry; version 3 bundles import unchanged. */
@@ -1061,6 +1090,17 @@ export interface CaptureTurnInput {
   source?: string;
 }
 
+/** Per-session capture-queue summary (viewer session timeline). */
+export interface CaptureSessionSummary {
+  sessionId: string;
+  turns: number;
+  firstCapturedAt: number;
+  lastCapturedAt: number;
+  done: number;
+  pending: number;
+  failed: number;
+}
+
 export interface CaptureStatus {
   pending: number;
   extracting: number;
@@ -1109,6 +1149,30 @@ export interface ExtractQueueResult {
   remainingPending: number;
   /** Wall-clock duration of the run in ms. */
   durationMs: number;
+}
+
+/** One append-only audit entry for a skill (indexed/approved/used). */
+export interface SkillLedgerEntry {
+  id: number;
+  slug: string;
+  action: string;
+  detail: Record<string, unknown>;
+  createdAt: number;
+}
+
+/** One problem found by `skillLint`. */
+export interface SkillLintIssue {
+  slug: string;
+  kind: 'missing-entry' | 'empty-file' | 'large-file' | 'secret-redacted' | 'duplicate-content';
+  path: string | null;
+  message: string;
+}
+
+/** One similar-skill hit (mean chunk-vector cosine). */
+export interface SkillSimilarityResult {
+  slug: string;
+  name: string;
+  similarity: number;
 }
 
 export interface SkillRecord {
