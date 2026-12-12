@@ -13,6 +13,12 @@ WS3–WS7 completion pass on top of the scaling work (see `docs/scaling.md` for 
 * **Capture queue concurrency**: `extractQueueRun({ concurrency, maxPendingExtracting })` worker pool + claim gate; results carry `remainingPending`/`durationMs`. Enqueue backpressure via `captureMaxPending` config (duplicates exempt).
 * **Streaming edges**: `store.iterateEdges()` / `store.hasEdge()`; dream backlinks/dedup and `contradictionsOf` stream instead of materializing `MAX_LIMIT` edges. `findContradictions` uses exact-preserving tag-posting blocking.
 * **Stats sizes**: `stats()` reports `databaseBytes` and `indexBytes` (dbstat, null when unavailable).
+* **Segment consolidation planner**: `consolidate({ segmentPlanner: true, segmentChars })` clusters individual segments across memories; a source is deleted only when every segment was consumed, with per-segment provenance on the summary.
+* **Skill governance**: append-only skill ledger (`skillLedger()`; indexed/approved/used entries), `skillLint()` structural checks, and `skillSimilar()` by slug or free text. Exposed via CLI (`skill lint|similar|ledger`), MCP, and HTTP (`/skills/*`).
+* **Rooms on hits**: recall/search/unified hits carry `rooms` (batched lookup). Room ids may use `category:title` form; `requireRoomCategoryTitle` config enforces it on create/rename/first write.
+* **Viewer capture timeline**: `captureSessions()` / `captureSessionTurns()` plus viewer APIs and a sessions panel (read-only).
+* **Cloud embed fallback**: surfaces honor `RMEM_EMBED_FALLBACK=cloud` (OpenAI-compatible fallback at the primary's dimensions).
+* **Import options**: `skipDeprecatedCopies` for JSONL import (skips rows matching soft-deleted copies, counted separately); `extractAndRemember()` turns free text into memories via offline or LLM extraction (`r-memory import <txt> --extract [--llm]`, `RMEM_LLM_*` env).
 
 ### Fixed
 * Fresh-database opens no longer fail in pre-v9 migration steps (`no such column: entities`): v9 columns are guaranteed before `migrateToV3` runs.

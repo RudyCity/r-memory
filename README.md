@@ -126,6 +126,9 @@ findable as keywords too.
 | `capture(input)` / `captureStatus()` / `extractQueueRun(options?)` | Queue raw conversation turns, then extract them into memories later (offline sentence splitting by default, or a custom extractor) under a budget with retries. |
 | `provenance(id)` | Tamper-evidence report: stored `sourceHash` vs recomputed, wikilinks, timeline, edges, rooms. |
 | `embedPending(limit?)` / `importDirectory(dir, options?)` | Fill deferred embeddings in portions; batch-import a directory tree (`.md`/pdf/docx/xlsx → documents, `.txt` → sentence extraction, `.jsonl` → importer) with `dryRun`/`asDoc`/`asMemory`/`deferEmbed`. |
+| `skillLint(slug?)` / `skillSimilar(target, options?)` / `skillLedger(slug?, limit?)` | Structural skill checks (entry file, empties, duplicates, redactions), similar skills by mean chunk vectors, and the append-only skill audit ledger. |
+| `captureSessions()` / `captureSessionTurns(sessionId)` | Capture-session summaries and per-session turn timelines (viewer-backed). |
+| `extractAndRemember(text, options?)` | Extract atomic facts from free text (offline sentence splitting or a custom/LLM extractor) and store each as a memory. |
 
 ### Memory fields
 

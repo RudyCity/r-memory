@@ -588,3 +588,36 @@ cosign signing. Still open by design/user action: npm publish
 (needs `npm login` or trusted-publisher setup) and the full-500
 LongMemEval run (4 shards in progress; ~450 s/question/shard under
 4-way CPU contention on this machine).
+
+## Post-v3.9 parity completion (formerly-partial items)
+
+- **Segment-level consolidation planner**: `segmentPlanner: true`
+  (requires `segmentChars`) clusters individual segments across
+  memories with per-segment embeddings; sources are deleted only when
+  every segment was consumed; summaries carry `_segmentProvenance`.
+  Provenance trust (`minTrust`) and per-pair vetoes apply at memory
+  level. Whole-corpus unit set is capped at 50k units.
+- **Skill governance**: append-only `skill_ledger` table (indexed/
+  approved/unapproved/used), `skillLint` (missing-entry, empty-file,
+  large-file, secret-redacted, duplicate-content), and
+  `skillSimilar` by slug or free text over mean chunk vectors.
+- **Rooms on hits + category:title**: recall/search/unified hits
+  carry `rooms` via one batched lookup; room slugs accept
+  `category:title`, with opt-in `requireRoomCategoryTitle`
+  enforcement on create/rename/first write.
+- **Viewer session timeline**: `captureSessions()` /
+  `captureSessionTurns()` store+engine APIs, viewer `/api/capture-*`
+  routes, and a sessions panel in the page.
+- **Cloud embed fallback**: `RMEM_EMBED_FALLBACK=cloud` wires an
+  OpenAI-compatible provider (at the primary's dimensions) as the
+  fallback on the surfaces.
+- **Import completeness**: `skipDeprecatedCopies` JSONL option
+  (counted as `skippedDeprecated`), and `extractAndRemember()` —
+  scene-split text extraction with offline default or LLM extractor
+  (`RMEM_LLM_*`, OpenAI-compatible chat completions); CLI
+  `import <txt> --extract [--llm]`.
+
+Suite: 269 tests pass (13 new in `tests/parity-partials.test.ts`);
+strict tsc clean; Node smoke PASS. The full-500 LongMemEval run was
+restarted on DirectML (~50 s/question/shard vs ~305–450 s CPU) after
+archiving CPU partials; results land separately when it completes.
